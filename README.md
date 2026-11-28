@@ -48,13 +48,15 @@ cargo run --release --bin tt-zkml -- verify --proof /tmp/demo/proof.bin --commit
 A model is a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`) and the weights
 as little-endian f32 (`[in, out]` row-major); the input is a little-endian f32 file (`[batch, in]` row-major). All sizes are multiples of 32.
 
-Activations of a layer: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"` and `{"leaky_relu": 0.01}`. The ReLU is exact on the integer
-accumulator. The others are lookup tables on the requantized int8 output of the layer, the same tables on the device (a pass over the output bytes
-in the kernel) and in the circuit (a lookup argument), so they are proven like everything else. The softmax is not supported.
+Activations of a layer: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}` and `"softmax"`. The ReLU is exact on
+the integer accumulator. The next five are lookup tables on the requantized int8 output of the layer, the same tables on the device (a pass over
+the output bytes in the kernel) and in the circuit (a lookup argument), so they are proven like everything else. The softmax works on each row of
+the batch (at most 1024 classes): a table of exp, an integer sum and a division, again the same integers on the device and in the circuit; its
+output is a probability in units of 1/128.
 
 ```bash
 # an example with other activations (one per layer), proven and verified the same way
-cargo run --release --bin tt-zkml -- example --out /tmp/demo2 --dims 64,128,64,32 --activation gelu,leaky_relu,sigmoid --leaky-slope 0.2
+cargo run --release --bin tt-zkml -- example --out /tmp/demo2 --dims 64,128,64,32 --activation gelu,leaky_relu,softmax --leaky-slope 0.2
 ```
 
 ### Rust library
@@ -68,7 +70,7 @@ use tt_zkml::witness::PublicInputs;
 use tt_zkml::{device, proof, Activation, Device, Dtype, Layer, Model};
 
 // A model: float weights `[in, out]` row-major per layer, and a float input `[batch, in]`.
-let layers = vec![Layer::new(64, 128, Activation::Relu), Layer::new(128, 32, Activation::None)];   // or Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.01)
+let layers = vec![Layer::new(64, 128, Activation::Relu), Layer::new(128, 32, Activation::None)];   // or Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.01), Softmax
 let model_file = ModelFile { dtype: Dtype::Bf16, layers, weights };   // weights: Vec<Vec<f32>>, input: Vec<f32> (batch 32)
 
 // 1. Run it on the device: the trace holds the output, and the int32 accumulators and the scalers of every layer.

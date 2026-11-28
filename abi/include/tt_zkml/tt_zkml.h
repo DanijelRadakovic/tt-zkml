@@ -84,7 +84,8 @@ typedef enum ttzk_activation {
     TTZK_ACT_TANH = 3,
     TTZK_ACT_SWISH = 4,     /**< x * sigmoid(x) (SiLU) */
     TTZK_ACT_GELU = 5,      /**< 0.5 x (1 + tanh(0.7978845608 x (1 + 0.044715 x^2))) */
-    TTZK_ACT_LEAKY_RELU = 6 /**< x for x >= 0, leaky_slope * x otherwise */
+    TTZK_ACT_LEAKY_RELU = 6, /**< x for x >= 0, leaky_slope * x otherwise */
+    TTZK_ACT_SOFTMAX = 7     /**< exp(x_j) / sum_k exp(x_k) over the output features of every row; at most 1024 features; e_out = 7 */
 } ttzk_activation;
 
 /** A fully connected layer `y = activation(x @ W)` with `W` of shape `[in_features, out_features]`. Sizes are multiples of 32. */

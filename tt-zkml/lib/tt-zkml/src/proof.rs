@@ -648,8 +648,16 @@ mod tests {
                     Activation::Swish => *v * sig(*v),
                     Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
                     Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
+                    Activation::Softmax => *v, // row-wise: below
                 }
             });
+            if s.act == Activation::Softmax {
+                for row in y.chunks_mut(s.n) {
+                    let top = row.iter().fold(f32::MIN, |a, v| a.max(*v));
+                    let z: f32 = row.iter().map(|v| (v - top).exp()).sum();
+                    row.iter_mut().for_each(|v| *v = (*v - top).exp() / z);
+                }
+            }
             x = y;
         }
         x
@@ -688,6 +696,127 @@ mod tests {
         let x = floats(4 * 8, 1, -2.0, 2.0);
         let w = vec![floats(8 * 16, 2, -1.0, 1.0), floats(16 * 4, 3, -1.0, 1.0)];
         check(&NetworkWitness::simulate_with(4, &[8, 16, 4], &[Gelu, Sigmoid], &x, &w, Dtype::Bf16).unwrap());
+    }
+
+    #[test]
+    fn prove_and_verify_softmax() {
+        use Activation::*;
+        // as the output of the network: 1 to 40 classes, batches that are and are not a power of two, one and several layers
+        for (m, dims) in [(1, vec![3, 1]), (3, vec![5, 2]), (4, vec![8, 5]), (5, vec![6, 9, 16]), (2, vec![7, 6, 40]), (16, vec![8, 32])] {
+            let mut acts = vec![Relu; dims.len() - 1];
+            *acts.last_mut().unwrap() = Softmax;
+            let original = network_with(m, &dims, &acts, 13);
+            let n = *dims.last().unwrap();
+            for row in original.output().chunks(n) {
+                assert!(row.iter().all(|v| (0..=127).contains(v)));
+                assert!(if n == 1 { row == [127] } else { (128 - n as i32 / 2 - 1..=128 + n as i32 / 2 + 1).contains(&row.iter().sum::<i32>()) }, "{row:?}");
+            }
+            let proof = check(&original);
+            assert_eq!(spec::exponents(&proof.specs).last().unwrap().1, 7);
+        }
+        // inside the network (the next layer reads probabilities), twice, next to table activations, and in bf16
+        check(&network_with(4, &[8, 12, 6], &[Softmax, None], 5));
+        check(&network_with(3, &[6, 6, 6, 6, 4], &[Softmax, Tanh, Softmax, Softmax], 6));
+        check(&network_with(3, &[6, 8, 5], &[Gelu, Softmax], 7));
+        let kinds = layout(&network_with(3, &[6, 6, 6, 6, 4], &[Softmax, Tanh, Softmax, Softmax], 6).specs);
+        assert_eq!(kinds.iter().filter(|k| matches!(k, Kind::Softmax { .. })).count(), 3);
+        assert_eq!(kinds.iter().filter(|k| matches!(k, Kind::ActTable { .. })).count(), 2, "one table of exp for all the softmax layers, one for the tanh");
+        let x = floats(4 * 8, 1, -2.0, 2.0);
+        let w = vec![floats(8 * 16, 2, -1.0, 1.0), floats(16 * 4, 3, -1.0, 1.0)];
+        check(&NetworkWitness::simulate_with(4, &[8, 16, 4], &[Sigmoid, Softmax], &x, &w, Dtype::Bf16).unwrap());
+        // rows with a dominant element (the quotient is 128, clamped to 127), with equal elements, and of an all-zero layer (128 / n everywhere)
+        let dominant = NetworkWitness::simulate_with(2, &[2, 3], &[Softmax], &[4.0, 0.0, 0.0, 4.0], &[vec![4.0, -4.0, 0.0, -4.0, 4.0, 0.0]], Dtype::F32).unwrap();
+        assert!(dominant.output().contains(&127), "{:?}", dominant.output());
+        check(&dominant);
+        let equal = NetworkWitness::simulate_with(2, &[2, 4], &[Softmax], &[1.0, 1.0, 0.5, 0.5], &[vec![1.0; 8]], Dtype::F32).unwrap();
+        assert_eq!(equal.output(), &[32; 8]);
+        check(&equal);
+        let zero = NetworkWitness::simulate_with(2, &[2, 4, 2], &[Softmax, Softmax], &[0.0; 4], &[vec![0.5; 8], vec![0.25; 8]], Dtype::F32).unwrap();
+        assert_eq!((zero.specs[0].ko, &zero.out[0]), (127, &vec![32; 8]));
+        check(&zero);
+    }
+
+    #[test]
+    fn softmax_verifies_at_every_exponent() {
+        use crate::air::act::tables::{SOFTMAX_E_MAX, SOFTMAX_E_MIN, SOFTMAX_N_E};
+        let w = vec![floats(6 * 5, 2, -1.0, 1.0)];
+        let mut seen = vec![false; SOFTMAX_N_E];
+        let (mut below, mut above) = (false, false);
+        for p in -30..=14 {
+            let x: Vec<f32> = floats(3 * 6, 40, -1.0, 1.0).iter().map(|v| v * 2f32.powi(p)).collect();
+            let original = NetworkWitness::simulate_with(3, &[6, 5], &[Activation::Softmax], &x, &w, Dtype::F32).unwrap();
+            let e = spec::exponents(&original.specs)[0].0;
+            below |= e < SOFTMAX_E_MIN as i64;
+            above |= e > SOFTMAX_E_MAX as i64;
+            seen[Activation::Softmax.table_index(e)] = true;
+            check(&original);
+        }
+        assert!(below && above && seen.iter().all(|s| *s), "below {below} above {above} seen {seen:?}");
+    }
+
+    #[test]
+    fn reject_forged_softmax() {
+        use Activation::*;
+        for (dims, acts) in [(vec![8usize, 6], vec![Softmax]), (vec![8, 6, 5], vec![Softmax, None]), (vec![8, 6, 5], vec![Relu, Softmax])] {
+            let original = network_with(4, &dims, &acts, 9);
+            let public = original.public_inputs();
+            let l = acts.iter().position(|a| *a == Softmax).unwrap();
+            let n = original.specs[l].n;
+            let e = spec::exponents(&original.specs)[l].0;
+            let forge = |edit: &dyn Fn(&mut NetworkWitness)| {
+                let mut forged = original.clone();
+                edit(&mut forged);
+                assert_ne!(forged.out[l], original.out[l], "the forgery changes the output");
+                recompute_from(&mut forged, l + 1);
+                refuse(&forged, &public);
+            };
+            // one probability off by one, in either direction, with everything after it recomputed honestly
+            forge(&|w| w.out[l][2] += if w.out[l][2] < 127 { 1 } else { -1 });
+            forge(&|w| w.out[l][n + 1] = (w.out[l][n + 1] - 1).max(0) + if w.out[l][n + 1] == 0 { 2 } else { 0 });
+            // two probabilities of a row exchanged (the sum of the row is unchanged)
+            forge(&|w| {
+                let row = &mut w.out[l][0..n];
+                let (a, b) = (0, (1..n).find(|&j| row[j] != row[0]).expect("a row with two different probabilities"));
+                row.swap(a, b);
+            });
+            // the softmax with the table of exp of another exponent; a "hard" maximum; the uniform distribution; the activation skipped
+            for d in [-3i64, -1, 1, 3] {
+                let mut forged = original.clone();
+                forged.out[l] = Softmax.apply_layer(e + d, n, &forged.pre[l]);
+                if forged.out[l] != original.out[l] {
+                    recompute_from(&mut forged, l + 1);
+                    refuse(&forged, &public);
+                }
+            }
+            forge(&|w| {
+                for (r, o) in w.pre[l].chunks(n).zip(w.out[l].chunks_mut(n)) {
+                    let top = *r.iter().max().unwrap();
+                    o.iter_mut().zip(r).for_each(|(o, r)| *o = if *r == top { 127 } else { 0 });
+                }
+            });
+            forge(&|w| w.out[l].iter_mut().for_each(|o| *o = (128 / n) as i32));
+            forge(&|w| w.out[l] = w.pre[l].clone());
+            // the requantized values changed, their softmax computed honestly
+            forge(&|w| {
+                w.pre[l][1] = if w.pre[l][1] == 20 { 21 } else { 20 };
+                w.out[l] = Softmax.apply_layer(e, n, &w.pre[l]);
+            });
+            // the statement or the commitment with another activation
+            let proof = prove_witness(&original).unwrap();
+            for other in [None, Relu, Sigmoid, LeakyRelu(0.5)] {
+                let mut forged = proof.clone();
+                forged.specs[l].act = other;
+                assert!(verify(&forged, &public).is_err());
+                let mut model = public.clone();
+                model.model.layers[l].activation = other;
+                assert_ne!(model.model.id(), public.model.id());
+                assert!(verify(&proof, &model).is_err());
+                assert!(verify(&forged, &model).is_err());
+            }
+        }
+        // a softmax over more features than the constraints allow is refused when the model is committed and when a statement names it
+        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax }];
+        assert!(ModelCommitment::from_floats(Dtype::F32, wide, &[vec![0.5; 2 * 1025]]).is_err());
     }
 
     #[test]
@@ -735,6 +864,8 @@ mod tests {
             (8, vec![64, 32], vec![Tanh], 6),
             (4, vec![16, 32, 32, 8], vec![Swish, Gelu, LeakyRelu(0.1)], 7),
             (4, vec![16, 32, 8], vec![Sigmoid, Swish], 8),
+            (8, vec![32, 16], vec![Softmax], 9),
+            (8, vec![32, 64, 16], vec![Relu, Softmax], 10),
         ] {
             let original = network_with(m, &dims, &acts, seed);
             let proof = prove_witness(&original).unwrap();

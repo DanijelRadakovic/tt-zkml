@@ -208,7 +208,7 @@ TEST(Abi, ForwardOnDevice) {
         ttzk_trace_destroy(trace);
         ttzk_model_destroy(model);
         ttzk_model* none = nullptr;
-        const ttzk_layer unknown = {32, 32, 7, 0.0f};
+        const ttzk_layer unknown = {32, 32, 8, 0.0f};
         EXPECT_EQ(ttzk_model_create(dev, &unknown, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
         const ttzk_layer steep = {32, 32, TTZK_ACT_LEAKY_RELU, 1.5f};
         EXPECT_EQ(ttzk_model_create(dev, &steep, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);

@@ -44,6 +44,33 @@ fn main() {
     forged_traces(&net, &trace);
     forged_activations(&net, &proof);
     println!("mixed activations: ok");
+    // The softmax: as the output of the network for several numbers of classes and batch sizes (one and several tiles of a row, several bands of
+    // the batch), after other activations, and inside the network; in both float formats.
+    for (dims, acts, batch, dtype) in [
+        (vec![32, 32], vec![Softmax], 32, Dtype::F32),
+        (vec![64, 128, 96], vec![Relu, Softmax], 64, Dtype::Bf16),
+        (vec![64, 96, 64, 160], vec![Gelu, Tanh, Softmax], 96, Dtype::F32),
+        (vec![32, 64, 32], vec![Softmax, None], 32, Dtype::Bf16),
+        (vec![32, 64, 96, 32], vec![Softmax, LeakyRelu(0.2), Softmax], 64, Dtype::F32),
+    ] {
+        let net = Network::with_activations(dtype, &dims, &acts, batch, 31);
+        let (trace, proof) = honest_proof(&device, &net);
+        if acts.last() == Some(&Softmax) {
+            let n = *dims.last().unwrap() as usize;
+            assert_eq!(trace.output_exponent, 7);
+            for row in trace.output_values().chunks(n) {
+                assert!(row.iter().all(|v| (0..=127).contains(v)));
+                let sum: i32 = row.iter().sum();
+                assert!((128 - n as i32 / 2 - 1..=128 + n as i32 / 2 + 1).contains(&sum), "a row of probabilities sums to {sum}/128");
+            }
+        }
+        forged_traces(&net, &trace);
+        if dims.len() > 2 {
+            forged_proofs(&net, &proof); // (edits the second layer of the statement)
+        }
+        forged_activations(&net, &proof);
+        println!("softmax {acts:?} {dims:?} batch {batch} {dtype:?}: ok");
+    }
     drop(device);
     println!("all tests passed");
 }
@@ -117,8 +144,16 @@ fn float_forward(net: &Network) -> Vec<f32> {
                 Activation::Swish => *v * sig(*v),
                 Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
                 Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
+                Activation::Softmax => *v, // row-wise: below
             }
         });
+        if layer.activation == Activation::Softmax {
+            for row in y.chunks_mut(n) {
+                let top = row.iter().fold(f32::MIN, |a, v| a.max(*v));
+                let z: f32 = row.iter().map(|v| (v - top).exp()).sum();
+                row.iter_mut().for_each(|v| *v = (*v - top).exp() / z);
+            }
+        }
         x = y;
     }
     x
@@ -150,7 +185,7 @@ fn honest_proof(device: &Device, net: &Network) -> (Trace, Proof) {
     let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
     let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
     let mean = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).sum::<f32>() / got.len() as f32;
-    if net.model.layers.iter().any(|l| l.activation.is_table()) {
+    if net.model.layers.iter().any(|l| l.activation.has_table()) {
         // 7 bits for the whole range of the accumulators in front of a table activation, and the errors of the layers add up: where a saturating
         // function is steep a single output can be far from the float network (even on the other side of zero in a deep random tanh network). Only
         // the mean is asserted; the worst element is printed.
@@ -297,7 +332,7 @@ fn forged_activations(net: &Network, proof: &Proof) {
     let public = net.public();
     let rejected = |p: &Proof, public: &PublicInputs, what: &str| assert!(proof::verify(p, public).is_err(), "the verifier accepted {what}");
     for (l, layer) in net.model.layers.iter().enumerate() {
-        if !layer.activation.is_table() {
+        if !layer.activation.has_table() {
             continue;
         }
         let others = [Activation::None, Activation::Relu, Activation::LeakyRelu(0.37), if layer.activation == Activation::Tanh { Activation::Gelu } else { Activation::Tanh }];

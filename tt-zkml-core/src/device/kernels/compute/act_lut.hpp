@@ -38,6 +38,7 @@ struct State {
     int32_t kw = 0;                  // the exponent of the weights of the current layer
     const uint8_t* bank = nullptr;   // the tables in L1
     const uint8_t* table = nullptr;  // the table of the current layer, or null
+    bool softmax = false;            // the current layer is a softmax: `table` is its table of exp (255 entries of 16 bits)
 };
 inline State state;
 
@@ -68,11 +69,13 @@ inline void begin(uint32_t cb_lut, uint32_t tiles) {
 }
 
 // The table of the layer whose requantization scaler was noted last: `base` its first table (or `no_lut`), `count` its number of tables (one per
-// exponent from `e_min`, or 1), `fixed`: its output has the exponent 7. Also moves the running exponent to the output of the layer.
-inline void select(uint32_t base, uint32_t count, bool fixed, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes) {
+// exponent from `e_min`, or 1), `fixed`: its output has the exponent 7, `softmax`: the tables are the softmax's tables of exp, two faces each. Also
+// moves the running exponent to the output of the layer.
+inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes) {
     const int32_t e = state.e + state.kw + state.last;
     state.e = e;
     state.table = nullptr;
+    state.softmax = softmax;
     if (base == no_lut) {
         return;
     }
@@ -81,7 +84,7 @@ inline void select(uint32_t base, uint32_t count, bool fixed, int32_t e_min, uin
         const int32_t e_max = e_min + static_cast<int32_t>(count) - 1;
         idx = static_cast<uint32_t>((e < e_min ? e_min : (e > e_max ? e_max : e)) - e_min);
     }
-    state.table = state.bank + lut_bytes * (base + idx);
+    state.table = state.bank + lut_bytes * (base + (softmax ? 2 * idx : idx));
     if (fixed) {
         state.e = 7;
     }
@@ -90,7 +93,7 @@ inline void select(uint32_t base, uint32_t count, bool fixed, int32_t e_min, uin
 // Replaces every byte of the `tiles` tiles just packed to `cb` (not yet pushed) by its table entry, if the layer has a table.
 inline void apply(uint32_t cb, uint32_t tiles) {
     const uint8_t* t = state.table;
-    if (t == nullptr) {
+    if (t == nullptr || state.softmax) {
         return;
     }
     ckernel::tensix_sync();
@@ -109,6 +112,50 @@ inline void apply(uint32_t cb, uint32_t tiles) {
         const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(p + n - 4);
         [[maybe_unused]] const uint32_t settled = *last;
     }
+}
+
+// The softmax of the 32 rows of the band of `nt` tiles just packed to `cb` (not yet pushed): row r of the band is the bytes r of every tile of the
+// band, a tile being four 16x16 faces. Per row: the largest value m, the sum S of E_j = exp_table[m - r_j], and
+// out_j = min(127, (256 * E_j + S) / (2 * S)), see common/activation.hpp. The requantized bytes are sign-magnitude; the results are not negative.
+inline void softmax(uint32_t cb, uint32_t nt) {
+    ckernel::tensix_sync();
+    invalidate_l1_cache();
+    uint8_t* base = reserved_bytes(cb);
+    const uint32_t tile_bytes = static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift;
+    const uint16_t* t = reinterpret_cast<const uint16_t*>(state.table);  // the bank is 16-byte aligned
+    const uint32_t chunks = 2 * nt;  // a row is 2 * nt runs of 16 bytes: the left and the right face of every tile
+    for (uint32_t row = 0; row < 32; row++) {
+        // the 16 bytes of the row in face `half` of tile `tile`
+        const uint32_t in_tile = (row >> 4) * 512 + (row & 15) * 16;
+        auto run = [&](uint32_t c) { return base + (c >> 1) * tile_bytes + in_tile + (c & 1) * 256; };
+        auto value = [](uint8_t b) { return (b & 0x80) ? -static_cast<int32_t>(b & 0x7f) : static_cast<int32_t>(b); };
+        int32_t m = -127;
+        for (uint32_t c = 0; c < chunks; c++) {
+            const uint8_t* p = run(c);
+            for (uint32_t k = 0; k < 16; k++) {
+                const int32_t v = value(p[k]);
+                m = v > m ? v : m;
+            }
+        }
+        uint32_t sum = 0;
+        for (uint32_t c = 0; c < chunks; c++) {
+            const uint8_t* p = run(c);
+            for (uint32_t k = 0; k < 16; k++) {
+                sum += t[m - value(p[k])];
+            }
+        }
+        const uint32_t twice = 2 * sum;
+        for (uint32_t c = 0; c < chunks; c++) {
+            uint8_t* p = run(c);
+            for (uint32_t k = 0; k < 16; k++) {
+                const uint32_t q = (256u * t[m - value(p[k])] + sum) / twice;
+                p[k] = static_cast<uint8_t>(q > 127 ? 127 : q);
+            }
+        }
+    }
+    // read the last word back: the stores above are in L1 before the caller issues the push
+    const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(base + nt * tile_bytes - 4);
+    [[maybe_unused]] const uint32_t settled = *last;
 }
 
 #endif  // TRISC_PACK

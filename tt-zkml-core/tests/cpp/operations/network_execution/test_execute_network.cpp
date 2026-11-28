@@ -117,7 +117,20 @@ NetModel host_model(
         // A table activation: every requantized value r becomes T[r], the table of the exponent e = e_in + kw + ko of the layer.
         e += kw + ko;
         net.exponents.push_back(e);
-        if (const auto lut = zkml::prim::lut_of(acts[l])) {
+        if (acts[l] == Activation::Softmax) {
+            // row by row: the table of exp of the exponent, the integer sum and the division (common/activation.hpp)
+            std::vector<int32_t> r(N);
+            for (uint32_t i = 0; i < M; i++) {
+                for (uint32_t j = 0; j < N; j++) {
+                    r[j] = decode_byte(lm.out[i * N + j]);
+                }
+                const auto o = zkml::activation::softmax_row(r.data(), N, zkml::activation::softmax_exponent_index(e));
+                for (uint32_t j = 0; j < N; j++) {
+                    lm.out[i * N + j] = static_cast<uint8_t>(o[j]);
+                }
+            }
+            e = zkml::activation::fixed_output_exponent;
+        } else if (const auto lut = zkml::prim::lut_of(acts[l])) {
             const auto t = zkml::activation::table(*lut, zkml::activation::exponent_index(e), l < slopes.size() ? slopes[l] : 0.0f);
             for (auto& b : lm.out) {
                 const int32_t v = t[decode_byte(b) + 127];
@@ -452,6 +465,7 @@ const char* name_of(Activation a) {
         case Activation::Swish: return "swish";
         case Activation::Gelu: return "gelu";
         case Activation::LeakyReLU: return "leaky_relu";
+        case Activation::Softmax: return "softmax";
     }
     return "?";
 }
@@ -666,4 +680,133 @@ TEST_F(ExecuteNetworkBf16, TableActivations) {
         Ns,
         {Activation::Gelu, Activation::Tanh, Activation::LeakyReLU, Activation::Swish, Activation::Sigmoid},
         {0, 0, 0.125f, 0, 0});
+}
+
+// ---- the softmax ----
+
+// Host only: the table of exp against the formula in long double, the checksum, and the integer softmax of a row against the real one.
+TEST(ActivationTables, Softmax) {
+    namespace at = zkml::activation_tables;
+    EXPECT_EQ(zkml::activation::softmax_checksum(), at::SOFTMAX_CHECKSUM);
+    size_t compared = 0;
+    for (int32_t e = at::SOFTMAX_E_MIN; e <= at::SOFTMAX_E_MAX; e++) {
+        for (int32_t d = 0; d < 255; d++) {
+            const long double v = 4096.0L * std::exp(-std::ldexp(static_cast<long double>(d), -e));
+            if (std::fabs(v - std::floor(v) - 0.5L) < 1e-9L) {
+                continue;
+            }
+            ASSERT_EQ(static_cast<long double>(at::SOFTMAX_TABLES[e - at::SOFTMAX_E_MIN][d]), std::nearbyintl(v)) << "e " << e << " d " << d;
+            compared++;
+        }
+    }
+    EXPECT_GT(compared, 6600u);
+    EXPECT_EQ(zkml::activation::softmax_exponent_index(-100), 0u);
+    EXPECT_EQ(zkml::activation::softmax_exponent_index(1000), at::SOFTMAX_N_E - 1);
+    // rows: the result is within 1.5/128 of the real softmax of the values the bytes stand for, sums to about 128, and is 127 for a lone maximum
+    std::mt19937 rng(5);
+    for (const int32_t e : {-6, -2, 0, 3, 5, 9, 14, 25}) {
+        for (const size_t n : {1u, 2u, 7u, 32u, 96u, 1024u}) {
+            std::vector<int32_t> r(n);
+            for (auto& v : r) {
+                v = static_cast<int32_t>(rng() % 255) - 127;
+            }
+            const auto out = zkml::activation::softmax_row(r.data(), n, zkml::activation::softmax_exponent_index(e));
+            long double z = 0;
+            for (const int32_t v : r) {
+                z += std::exp(std::ldexp(static_cast<long double>(v), -e));
+            }
+            for (size_t j = 0; j < n; j++) {
+                const long double want = 128.0L * std::exp(std::ldexp(static_cast<long double>(r[j]), -e)) / z;
+                ASSERT_GE(out[j], 0);
+                ASSERT_LE(out[j], 127);
+                ASSERT_LE(std::fabs(out[j] - std::min(want, 127.0L)), 1.5L) << "e " << e << " n " << n << " j " << j;
+            }
+        }
+    }
+    const std::vector<int32_t> lone = {-127, 127, -127, -127};
+    EXPECT_EQ(zkml::activation::softmax_row(lone.data(), 4, zkml::activation::softmax_exponent_index(0)), (std::vector<int32_t>{0, 127, 0, 0}));
+    const std::vector<int32_t> flat(4, 9);
+    EXPECT_EQ(zkml::activation::softmax_row(flat.data(), 4, 3), (std::vector<int32_t>{32, 32, 32, 32}));
+}
+
+TEST_F(ExecuteNetwork, SoftmaxOutput) {
+    // The softmax as the output of the network, for several numbers of classes and batch sizes: one tile, several tiles of a row, several bands
+    // of the batch (the output ring holds whole bands), the widest layer, and after other activations.
+    for (const auto& [M, K, N] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{
+             {32, 32, 32}, {64, 64, 32}, {32, 64, 96}, {96, 64, 160}, {160, 32, 64}, {64, 32, 1024}, {32, 64, 288}}) {
+        run("softmax, one layer", uniform(static_cast<size_t>(M) * K, 50, -2.f, 2.f), make_weights(K, {N}, 5000), M, K, {N}, {Activation::Softmax});
+    }
+    const uint32_t M = 64, K = 64;
+    const std::vector<uint32_t> Ns = {128, 96, 64};
+    for (const Activation a : {Activation::ReLU, Activation::Tanh, Activation::Gelu, Activation::LeakyReLU}) {
+        run(std::string("softmax after ") + name_of(a),
+            uniform(static_cast<size_t>(M) * K, 51, -2.f, 2.f),
+            make_weights(K, Ns, 5100),
+            M,
+            K,
+            Ns,
+            {a, a, Activation::Softmax},
+            {0.1f, 0.1f});
+    }
+}
+
+TEST_F(ExecuteNetwork, SoftmaxBetweenLayers) {
+    // A softmax inside the network: its output (probabilities in units of 1/128) is the quantized input of the next layer; an even and an odd
+    // position (the two activation buffers), twice in one network, and with the integer requantizer (K > 1024).
+    const uint32_t M = 64, K = 32;
+    run("softmax, layer 0 of 2", uniform(M * K, 52, -2.f, 2.f), make_weights(K, {96, 32}, 5200), M, K, {96, 32}, {Activation::Softmax, Activation::None});
+    run("softmax, layer 1 of 3",
+        uniform(M * K, 53, -2.f, 2.f),
+        make_weights(K, {64, 160, 32}, 5300),
+        M,
+        K,
+        {64, 160, 32},
+        {Activation::ReLU, Activation::Softmax, Activation::Sigmoid});
+    run("softmax twice",
+        uniform(M * K, 54, -2.f, 2.f),
+        make_weights(K, {64, 96, 64, 32}, 5400),
+        M,
+        K,
+        {64, 96, 64, 32},
+        {Activation::Softmax, Activation::Swish, Activation::Softmax, Activation::Softmax});
+    run("softmax, K = 1088", uniform(32 * 1088, 55, -2.f, 2.f), make_weights(1088, {64, 32}, 5500), 32, 1088, {64, 32}, {Activation::Softmax, Activation::Softmax});
+}
+
+TEST_F(ExecuteNetwork, SoftmaxOverTheExponents) {
+    // The table of exp depends on the exponent of the layer: scale the input so that every table (and the clamping on both sides) is used.
+    const uint32_t M = 32, K = 32;
+    std::vector<bool> seen(zkml::activation_tables::SOFTMAX_N_E, false);
+    bool below = false, above = false;
+    for (int p = -28; p <= 12; p++) {
+        auto x = uniform(static_cast<size_t>(M) * K, 56, -1.f, 1.f);
+        for (auto& v : x) {
+            v = std::ldexp(v, p);
+        }
+        std::vector<int64_t> exps;
+        run(std::string("softmax, scale 2^") + std::to_string(p), x, make_weights(K, {64}, 5600), M, K, {64}, {Activation::Softmax}, {}, &exps);
+        below = below || exps[0] < zkml::activation_tables::SOFTMAX_E_MIN;
+        above = above || exps[0] > zkml::activation_tables::SOFTMAX_E_MAX;
+        seen[zkml::activation::softmax_exponent_index(exps[0])] = true;
+    }
+    EXPECT_TRUE(below && above);
+    EXPECT_TRUE(std::all_of(seen.begin(), seen.end(), [](bool b) { return b; })) << "not every table of exp was used";
+}
+
+TEST_F(ExecuteNetwork, SoftmaxEdges) {
+    const uint32_t M = 32, K = 32;
+    // all-zero accumulators: every element of a row is the largest, the result is 128 / N everywhere
+    const std::vector<float> zeros(static_cast<size_t>(M) * K, 0.0f);
+    run("softmax of zeros", zeros, make_weights(K, {64}, 5700), M, K, {64}, {Activation::Softmax});
+    // a second run of the cached program with other data; bf16 is in the Bf16 fixture
+    run("softmax, cache hit", uniform(M * K, 57, -3.f, 3.f), make_weights(K, {64}, 5800), M, K, {64}, {Activation::Softmax});
+    // more than 1024 features is refused
+    Tensor tx = to_device(uniform(M * K, 58, -1.f, 1.f), M, K);
+    Tensor w = to_device(uniform(K * 1056, 59, -1.f, 1.f), K, 1056);
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, {w}, std::vector<Activation>{Activation::Softmax}));
+}
+
+TEST_F(ExecuteNetworkBf16, Softmax) {
+    const uint32_t M = 64, K = 64;
+    const std::vector<uint32_t> Ns = {128, 64, 96};
+    run("bf16, softmax", uniform(static_cast<size_t>(M) * K, 60, -2.f, 2.f), make_weights(K, Ns, 6000), M, K, Ns, {Activation::Tanh, Activation::Softmax, Activation::Softmax});
 }

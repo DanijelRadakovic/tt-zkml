@@ -118,13 +118,30 @@ class OnDevice(unittest.TestCase):
         self.assertTrue(all(-1.0 < v < 1.0 for v in values))
         self.assertTrue(any(v < 0 for v in values) and any(v > 0 for v in values))
         with self.assertRaises(ValueError):
-            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="softmax")])
+            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="hardswish")])
         with self.assertRaises(ValueError):
             tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, relu=True, activation="tanh")])
         with self.assertRaises(TypeError):  # the third positional argument is `relu`, not the activation
             tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, "tanh")])
         with self.assertRaises(tt_zkml.TtZkmlError):
             tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="leaky_relu", leaky_slope=2.0)])
+
+    def test_softmax(self):
+        rng = random.Random(4)
+        layers = [tt_zkml.Layer(64, 64, relu=True), tt_zkml.Layer(64, 96, activation="softmax")]
+        ws = [[rng.uniform(-1, 1) for _ in range(l.in_features * l.out_features)] for l in layers]
+        x = [rng.uniform(-2, 2) for _ in range(64 * 64)]
+        with tt_zkml.Model(self.dev, layers, dtype="bf16") as model:
+            model.load_parameters(ws)
+            t = model.forward(x, 64)
+        self.assertEqual(t.output_exponent, 7)
+        probabilities = t.dequantized_output()
+        for i in range(64):
+            row = probabilities[i * 96 : (i + 1) * 96]
+            self.assertTrue(all(0.0 <= p < 1.0 for p in row))
+            self.assertAlmostEqual(sum(row), 1.0, delta=0.4)  # 96 values rounded to 1/128 each
+        with self.assertRaises(tt_zkml.TtZkmlError):  # at most 1024 classes
+            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 1056, activation="softmax")])
 
     def test_bad_chain(self):
         with self.assertRaises(tt_zkml.TtZkmlError):

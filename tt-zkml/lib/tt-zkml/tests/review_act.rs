@@ -220,3 +220,87 @@ fn r6_activation_table_constants_and_budget() {
         assert_eq!(tt_zkml::air::range_lookups(&kinds), tt_zkml::air::range_lookups(&plain) + 16);
     }
 }
+
+// ---- the softmax (added after the review above; written by the author of the feature) ----
+
+/// A softmax network whose output is the softmax of its only layer: 5 rows of 6 classes (8 rows in the component, 3 of them padding).
+fn softmax_network() -> (NetworkWitness, PublicInputs) {
+    let honest = NetworkWitness::simulate_with(5, &[7, 6], &[Activation::Softmax], &floats(5 * 7, 81, -2.0, 2.0), &[floats(7 * 6, 82, -1.0, 1.0)], Dtype::F32).unwrap();
+    honest.check().unwrap();
+    let public = honest.public_inputs();
+    proof::verify(&prove_witness(&honest).unwrap(), &public).unwrap();
+    (honest, public)
+}
+
+/// S1: a prover that controls the columns of the softmax component: every single column of a real row and of a padding row moved by one (the
+/// maximum, the sum, a selector, a distance, an entry of exp, a clamp bit, an output, a remainder limb) is rejected, with the public output as the
+/// honest one and as the forged one.
+#[test]
+fn s1_every_column_of_a_softmax_row_is_bound() {
+    use tt_zkml::air::SmCols;
+    let (honest, public) = softmax_network();
+    let c = SmCols::new(6);
+    let f = c.feature(2);
+    for row in [1usize, 6] {
+        for col in [c.mx, c.s, f.r, f.d, f.z, f.e, f.c, f.out, f.g, f.rem[0], f.rb[0], c.feature(0).z, c.feature(5).out] {
+            for delta in [1u32, 2147483646] {
+                set_hook(move |kind, cols| {
+                    if let Kind::Softmax { .. } = kind {
+                        let v = cols[col].at(row) + BaseField::from(delta);
+                        cols[col].set(row, v);
+                    }
+                });
+                assert_rejected(prove_unchecked(&honest), &public, "a changed column of a softmax row");
+                if row == 1 && col == f.out {
+                    // with the public output changed to match
+                    let mut forged = honest.clone();
+                    forged.out[0][6 + 2] += if delta == 1 { 1 } else { -1 };
+                    set_hook(move |kind, cols| {
+                        if let Kind::Softmax { .. } = kind {
+                            let g = cols[f.g].at(row) - BaseField::from(delta);
+                            cols[f.g].set(row, g);
+                        }
+                    });
+                    assert_rejected(prove_unchecked(&forged), &public, "a changed probability with a consistent public output");
+                }
+            }
+        }
+    }
+}
+
+/// S2: the softmax of other values than the requantization's: a complete, internally consistent softmax row for requantized values that the
+/// requantization component did not produce (the link between the two components is the tuple of the requantized value).
+#[test]
+fn s2_the_softmax_is_of_the_requantized_values() {
+    use tt_zkml::air::trace::softmax_columns;
+    use tt_zkml::air::SmCols;
+    let (honest, public) = softmax_network();
+    let e = Activation::Softmax.table_index(exponents(&honest.specs)[0].0);
+    let mut other: Vec<i32> = honest.pre[0][6..12].to_vec();
+    other[3] = if other[3] > 0 { other[3] - 9 } else { other[3] + 9 };
+    let outs = tt_zkml::air::act::softmax_row(e, &other).unwrap();
+    assert_ne!(outs, honest.out[0][6..12]);
+    let mut forged = honest.clone();
+    forged.out[0][6..12].copy_from_slice(&outs);
+    let row = softmax_columns(&SmCols::new(6), e, &other, None).unwrap();
+    set_hook(move |kind, cols| {
+        if let Kind::Softmax { .. } = kind {
+            for (i, v) in row.iter().enumerate() {
+                cols[i].set(1, *v);
+            }
+        }
+    });
+    assert_rejected(prove_unchecked(&forged), &public, "the softmax of other values than the requantized ones");
+    // and the honest row written the same way is accepted (the hook itself is not what is rejected)
+    let row = softmax_columns(&SmCols::new(6), e, &honest.pre[0][6..12], None).unwrap();
+    set_hook(move |kind, cols| {
+        if let Kind::Softmax { .. } = kind {
+            for (i, v) in row.iter().enumerate() {
+                cols[i].set(1, *v);
+            }
+        }
+    });
+    let proof = prove_unchecked(&honest).unwrap();
+    clear_hook();
+    proof::verify(&proof, &public).unwrap();
+}

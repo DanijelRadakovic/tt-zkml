@@ -191,6 +191,56 @@ ALWI void quant_pass(uint32_t tiles, uint32_t out_pages) {
     quant_pass_rt<acc_in, relu, int8_pack_view>(cb_in, cb_out, tiles, out_pages);
 }
 
+// The requantization of a softmax layer: as `quant_pass_rt` with `acc_in` and no ReLU, but a band of the batch (the `Nt` tiles of 32 rows) is packed
+// completely before anything is pushed, the pack RISC-V computes the softmax of its 32 rows in place (act_lut.hpp), and the band is pushed as one.
+// `cb_out` must hold a whole number of bands from its current position (an activation buffer at its start, or an output ring sized for it).
+template <bool acc_float>
+ALWI void requant_softmax_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t Mt, uint32_t Nt) {
+    CircularBuffer in(cb_in), out(cb_out);
+    reconfig_data_format_srca(cb_in);
+    if constexpr (acc_float) {
+        MATH((zkml::sfpu::requant_lm_init()));
+    } else {
+        MATH((zkml::sfpu::requant_init<false>()));
+    }
+    copy_init(cb_in);
+    pack_reconfig_data_format(cb_out);
+    if constexpr (acc_float) {
+        pack_reconfig_int8_view(cb_out);
+    }
+    for (uint32_t mt = 0; mt < Mt; mt++) {
+        out.reserve_back(Nt);
+        for (uint32_t done = 0; done < Nt;) {
+            const uint32_t n = Nt - done < DST_TILES ? Nt - done : DST_TILES;
+            const uint32_t first = mt * Nt + done;
+            in.wait_front(first + n);
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; i++) {
+                copy_tile(cb_in, first + i, i);
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                if constexpr (acc_float) {
+                    MATH((zkml::sfpu::requant_lm_tile(i)));
+                } else {
+                    MATH((zkml::sfpu::requant_tile<false>(i)));
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < n; i++) {
+                pack_tile(i, cb_out);
+            }
+            tile_regs_release();
+            done += n;
+        }
+        {
+            ZKML_FZONE("QP_SOFTMAX");
+            PACK((zkml::act::softmax(cb_out, Nt)));
+        }
+        out.push_back(Nt);
+    }
+}
+
 // The unpacker treats a UInt8 buffer as unsigned (SrcAUnsigned) and the data as plain bytes, but the quantizer wrote
 // sign-magnitude bytes, which is what the FPU's Int8 format is. So srcA and srcB are configured for Int8 by hand, with
 // the geometry of the buffers: the same registers `reconfig_data_format` writes for an Int8 buffer, which also enables

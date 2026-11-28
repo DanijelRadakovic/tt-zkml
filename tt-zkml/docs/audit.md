@@ -464,3 +464,64 @@ never reaches its tie and the rounding at `e = 15` holds for every larger expone
   long-double / mpmath recomputation, not those tests.
 * Accuracy (section 10.4) is unchanged: it is a property of the quantization, not of the proof.
 
+## 12. The softmax (added after round 5; not independently audited)
+
+The softmax was added after the review of section 11. **No independent reviewer has looked at it**; what follows is the author's description and
+tests, and it should get the same treatment as section 10 got in round 5 before it is relied on.
+
+### 12.1 What it is
+
+A softmax layer works on each row of the batch, `r_0 .. r_{N-1}` (the requantized values, `N <= 1024`), in integers:
+`m = max r_j`, `d_j = m - r_j`, `E_j = exp_table_e[d_j] = RNE(4096 * exp(-d_j * 2^-e))`, `S = sum E_j`,
+`out_j = min(127, floor((256 E_j + S) / (2 S)))`; the output has the exponent 7. The table of exp is generated like the others (26 tables for
+`e` in `[-4, 21]`, constant outside by the same monotonicity argument: a hard maximum below, the uniform distribution above).
+
+| Piece | Change |
+|---|---|
+| device | the requantization of a softmax layer packs a whole band of the batch (the `Nt` tiles of 32 rows) before pushing; the pack RISC-V computes the rows in place (maximum, table, sum, one integer division per element); the output ring holds whole bands |
+| `Requant(l)` of a softmax layer | unchanged constraints; it yields its values under the new tag `pre_l = 2^21 + l` (once each) instead of as the next layer's input |
+| `Softmax(l)` | new component, one row per row of the batch, `2 + 15 N` columns: constraints S0-S7 and the lookups of section 8 of `zk-circuits.pdf` |
+| `ActTable` | also holds the softmax's tables of exp (`(e, d, exp_table[d])`, id 7); `Use::Act` got the position offset of its key (127 or 0), used only for booking multiplicities |
+| statement | activation id 7; `spec::validate` refuses a softmax layer with more than 1024 features |
+
+### 12.2 The argument
+
+* The values are the requantization's: the tuple `(pre_l, i, j, r_j)` is yielded only by `Requant(l)`, once per element, and its `out` column
+  is range checked, so `r_j` is an int8 on a real row.
+* `m` is the maximum: the lookup of `(d_j, E_j)` puts every `d_j = m - r_j` in `[0, 254]` (no wrap: both are small), so `m >= r_j`; `z_j d_j = 0` and
+  `sum z_j = 1` give an element with `d_j = 0`. (The bit check of `z_j` is redundant.)
+* `E_j` is the table entry of `d_j` at the exponent index of the layer, a circuit constant as in section 10; `S` is their sum, at least 4096 (the
+  marked element) and at most `1024 * 4096 = 2^22` as an integer.
+* The division holds in the integers: `256 E_j + S < 2^23`, `2 S q_j + rem_j < 2^30 + 2^23 < p` with `q_j = out_j + c_j <= 128` (range checks of
+  `out_j` and `127 - out_j`, `c_j` a bit) and `0 <= rem_j <= 2S - 1` (both limb checked), so `q_j` is the unique quotient.
+* `out_j = min(q_j, 127)`: `c_j` can only be set if `q_j = 128`, and `out_j <= 127` forces it then. Without the bit check a prover could write
+  `out_j = 128 - c_j` for any `c_j` when the quotient is 128 (found by mutation, see below): the bit check is necessary.
+* A padding row is the softmax of a row of zeros; it consumes and yields nothing.
+
+### 12.3 What was tested
+
+* Device against the host reference, bit for bit: 1 to 1024 classes, one to five bands of the batch, as the output and inside the network, after
+  every other activation, both requantizer paths, every table of exp and the clamping on both sides, zeros, f32 and bf16.
+* `tests/proof.rs`: device, witness, proof and verification for five softmax networks, with forged traces, proofs and activations.
+* Unit tests: honest proofs for 1 to 40 classes, a clamped quotient, equal elements, an all-zero layer, every exponent; forged witnesses (a
+  probability off by one in either direction, two probabilities of a row exchanged, the table of another exponent, a hard maximum, the uniform
+  distribution, the activation skipped, other requantized values), each with the following layers recomputed honestly.
+* `review_act::s1`, `s2`: every column of a softmax row moved by one on a real and on a padding row; a complete, consistent softmax row of other
+  values than the requantization's.
+* `row_exhaustive::softmax_rows`: the real constraint code on single rows of 2 and 3 features with every prover choice enumerated (12 million
+  candidate rows by default; a larger domain of 180 million was run once; the full `ROW_FULL=1` domain, an estimated 2 billion, was not run): only softmax rows are accepted.
+* The forgery fuzz draws softmax layers.
+* Mutation, 17 mutants of the component: 15 killed. The two survivors are the redundant constraints named above (the bit check of `z_j`, the
+  lower range check of `out_j`). Three mutants first survived because of gaps in the row test, not in the code (the bit check of `c_j`, the range
+  checks of the two remainder limb groups: the test never tried a non-bit clamp value or a limb outside the table); the test was extended and
+  kills them now.
+
+### 12.4 Open
+
+* No independent review of the circuit or of the kernel pass.
+* The component is wide (15 columns and 12 lookups per class per row of the batch): 1024 classes at batch 64 give a 12.8 MB proof and about 3 s
+  of proving for a 64-256-1024 network.
+* The device pass costs about 65 microseconds per output tile (1024 values), dominated by the integer division on the RISC-V.
+* Rounding: `out_j` is within about 1/128 of the softmax of the requantized values; the outputs of a row sum to 128 up to the rounding of each
+  element (not exactly 128).
+

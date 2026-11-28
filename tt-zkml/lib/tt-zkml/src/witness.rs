@@ -89,10 +89,9 @@ pub struct NetworkWitness {
     pub out: Vec<Vec<i32>>,
 }
 
-/// The table activation of every requantized value of a layer at the exponent `e` (the values themselves without one). A value outside the int8 range
-/// (only a forged witness has one) is kept as it is.
-fn apply_activation(act: &Activation, e: i64, pre: &[i32]) -> Vec<i32> {
-    pre.iter().map(|&r| act.apply(e, r).unwrap_or(r)).collect()
+/// The output of a layer from its requantized values at the exponent `e`: see [`Activation::apply_layer`].
+fn apply_activation(spec: &LayerSpec, e: i64, pre: &[i32]) -> Vec<i32> {
+    spec.act.apply_layer(e, spec.n, pre)
 }
 
 /// The reference matmul `[m, k] @ [k, n]` of int8 values in int32.
@@ -203,7 +202,7 @@ impl NetworkWitness {
             let spec = LayerSpec { m, k, n, act: acts[l], ko: choose_ko(&a), kw, kx };
             let r: Vec<i32> = a.iter().map(|&v| activate(v, &spec)).collect();
             let e = e_in + spec.kw as i64 + spec.ko as i64;
-            cur = apply_activation(&spec.act, e, &r);
+            cur = apply_activation(&spec, e, &r);
             e_in = spec.act.output_exponent(e);
             specs.push(spec);
             q_w.push(qw);
@@ -251,7 +250,7 @@ impl NetworkWitness {
             specs.push(spec);
         }
         // the table activations, at the exponents that follow from the device's scalers
-        let out = specs.iter().zip(exponents(&specs)).zip(&pre).map(|((s, (e, _)), r)| apply_activation(&s.act, e, r)).collect();
+        let out = specs.iter().zip(exponents(&specs)).zip(&pre).map(|((s, (e, _)), r)| apply_activation(s, e, r)).collect();
         let w = Self { specs, x0_float, w_float, q_x0, q_w, acc, pre, out };
         // the CPU's requantization must reproduce the device's output
         let device_out = trace.output_values();
@@ -318,10 +317,11 @@ impl NetworkWitness {
             if let Some(index) = expected.iter().zip(&self.acc[l]).position(|(e, a)| e != a) {
                 return Err(WitnessError::Accumulator { layer: l, index, expected: expected[index], found: self.acc[l][index] });
             }
-            // out = T[requant(relu?(acc))] at the exponent of the layer (T is the identity without a table activation)
-            let output = |a: i32| s.act.apply(exps[l].0, activate(a, s)).unwrap_or(i32::MAX);
-            if let Some(index) = self.acc[l].iter().zip(&self.out[l]).position(|(&a, &o)| output(a) != o) {
-                return Err(WitnessError::Output { layer: l, index, expected: output(self.acc[l][index]), found: self.out[l][index] });
+            // out = the activation of requant(relu?(acc)) at the exponent of the layer: the value itself, its table entry, or the softmax of its row
+            let requantized: Vec<i32> = self.acc[l].iter().map(|&a| activate(a, s)).collect();
+            let expected = apply_activation(s, exps[l].0, &requantized);
+            if let Some(index) = expected.iter().zip(&self.out[l]).position(|(e, o)| e != o) {
+                return Err(WitnessError::Output { layer: l, index, expected: expected[index], found: self.out[l][index] });
             }
             size(format!("pre[{l}]"), s.m * s.n, self.pre[l].len())?;
             if let Some(index) = self.acc[l].iter().zip(&self.pre[l]).position(|(&a, &r)| activate(a, s) != r) {
@@ -375,9 +375,33 @@ pub(crate) mod tests {
             let e = exponents(&w.specs)[l].0;
             let spec = w.specs[l];
             w.pre[l] = acc.iter().map(|&a| activate(a, &spec)).collect();
-            w.out[l] = apply_activation(&spec.act, e, &w.pre[l]);
+            w.out[l] = apply_activation(&spec, e, &w.pre[l]);
             w.acc[l] = acc;
         }
+    }
+
+    #[test]
+    fn the_softmax_is_applied_row_by_row() {
+        let w = network_with(4, &[8, 16, 8], &[Activation::Softmax, Activation::Softmax], 3);
+        w.check().unwrap();
+        let exps = exponents(&w.specs);
+        for l in 0..2 {
+            let n = w.specs[l].n;
+            for (r, o) in w.pre[l].chunks(n).zip(w.out[l].chunks(n)) {
+                assert_eq!(crate::air::act::softmax_row(Activation::Softmax.table_index(exps[l].0), r).unwrap(), o);
+                assert!(o.iter().all(|v| (0..=127).contains(v)) && (120..=136).contains(&o.iter().sum::<i32>()), "{o:?}");
+            }
+            assert_eq!(exps[l].1, 7);
+        }
+        let mut forged = w.clone();
+        forged.out[1][5] += 1;
+        assert!(matches!(forged.check(), Err(WitnessError::Output { layer: 1, index: 5, .. })));
+        let mut forged = w.clone();
+        forged.specs[0].n = 2000; // more features than a softmax may have (the shapes no longer chain either)
+        assert!(forged.check().is_err());
+        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0 };
+        assert!(wide.validate(0).is_err());
+        assert!(LayerSpec { n: 1024, ..wide }.validate(0).is_ok());
     }
 
     pub const TABLE_ACTIVATIONS: [Activation; 5] = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1)];

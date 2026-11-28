@@ -16,7 +16,7 @@ tt-zkml prove   --model model/ --input model/input.f32 [--proof proof.bin]   # e
 ```
 
 Model format: a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`;
-activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`; `tt-zkml example --activation ...` writes them) and the
+activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`; `tt-zkml example --activation ...` writes them) and the
 weights as little-endian f32, `[in, out]` row-major. Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8`,
 `acc_<layer>.u32` (little-endian raw sign-magnitude int32 bits) and `trace.json` (scalers and file names).
 
@@ -57,6 +57,10 @@ output, converts everything to M31 columns (`air/trace.rs`) and proves the const
   activation (sigmoid, tanh, swish, gelu, leaky ReLU) the requantized value `r` is followed by one more column `T[r]`, tied to it by a lookup
   `(table, exponent index, r, T[r])`, and that column is the output. The table is the one of the layer's exponent `e = e_in + kw + ko` (`r` stands for
   `r * 2^-e`); sigmoid and tanh results have the exponent 7, the others keep `e` (`air/act.rs`).
+- `Softmax(l)` (a softmax layer, at most 1024 classes): one row per row of the batch with the columns of all classes. It takes the requantized
+  values `r_j` from `Requant(l)` and proves the largest one `m` (every `m - r_j` is in `0 ..= 254`, one is 0), `E_j = exp_table[m - r_j]` (a lookup
+  into the table of exp of the layer's exponent), `S = sum E_j`, and `out_j = min(127, floor((256 E_j + S) / (2 S)))` (a division with a limb
+  checked remainder); `out_j` is the output of the layer, with the exponent 7.
 - Tables: the range table `0 ..= 254` (values and 7-bit limbs), the powers of two, and one `ActTable` per table activation (its tables for every
   exponent: constants of the statement, generated once with exact arithmetic and shared with the device).
 - Public statement: the layer shapes, activations and exponents, the network output, the model commitment and (known to the verifier, not in the proof)
@@ -66,7 +70,7 @@ output, converts everything to M31 columns (`air/trace.rs`) and proves the const
 Soundness: the constraints were audited (a manual review, an independent adversarial review, regression tests for every finding and mutation testing of
 those tests); see `docs/audit.md` for the findings (3 critical in the first version, all fixed), the argument for each component and the limits.
 The table activations were added later and audited in a fifth round (sections 10 and 11 of the audit document: one medium finding in the reading
-of old commitment files, several low ones, all fixed).
+of old commitment files, several low ones, all fixed). The softmax was added after that round and has not had an independent review (section 12).
 Supported ranges: scaler exponents in [-122, 127] (every finite f32), `K <= 8192`, at most 64 layers; the verifier takes the layers and activations from its own model.
 
 The circuits are documented in full (every column, constraint and lookup, with worked examples) in `lib/tt-zkml/docs/zk-circuits.pdf`

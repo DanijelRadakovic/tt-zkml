@@ -30,7 +30,7 @@ use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::SecureField;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, Relation};
 
-use tt_zkml::air::kind::{ActUse, QCols, RqCols, act_table_id, tag_acc, tag_fhit, tag_hit, tag_w, tag_x};
+use tt_zkml::air::kind::{ActUse, QCols, RqCols, SmCols, act_table_id, tag_acc, tag_fhit, tag_hit, tag_pre, tag_w, tag_x};
 use tt_zkml::air::spec::{Activation, LayerSpec, Mode, activate};
 use tt_zkml::air::{Kind, Lookups, NetEval, Which};
 
@@ -756,4 +756,128 @@ fn requantization_rows_with_a_table_activation() {
     oracle.act.borrow_mut().clear();
     println!("requantization rows with a table activation: {} candidates, {} accepted", count.candidates, count.accepted);
     assert!(count.accepted > 1000);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------
+// Softmax rows
+
+/// One row of a softmax component (the softmax of one row of the batch) for 2 and 3 features, with everything a prover chooses enumerated: the
+/// claimed maximum, the selector bits, the sum, and for one feature at a time every output in `-1 ..= 129` with either clamp bit (the other
+/// features honest); the remaining columns are forced (the distance to the maximum, the remainder limbs, `127 - out`) and are derived, with
+/// deviations of each. The table of exp is a lookup: the entry of the claimed distance, or a wrong value. An accepted row must be the softmax of
+/// its requantized values, consumed once and yielded once per consumer on a real row. (The full domain is an estimated 2 billion candidate rows and has not been run.)
+#[test]
+fn softmax_rows() {
+    use tt_zkml::air::act::{softmax_row, tables::SOFTMAX_TABLES};
+    let oracle = Oracle::new();
+    let aid = act_table_id(&Activation::Softmax, 0);
+    *oracle.act.borrow_mut() = (0..SOFTMAX_TABLES.len())
+        .flat_map(|e| (0..255usize).map(move |d| (e, d)))
+        .map(|(e, d)| oracle.lookups.act.combine(&[BaseField::from(aid), BaseField::from(e as u32), f(d as i64), f(SOFTMAX_TABLES[e][d] as i64)]))
+        .collect();
+    let mut count = Count::default();
+    let values: Vec<i64> = if full() { vec![-127, -126, -40, -3, -1, 0, 1, 2, 5, 60, 126, 127] } else { vec![-127, -3, 0, 1, 5, 127] };
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum SDev {
+        None,
+        D(i64),
+        E(i64),
+        G(i64),
+        Rem(i64),
+        Rb(i64),
+        /// the whole remainder (or the whole `2S - 1 - rem`) in its first limb, whatever it is: only the range check of the limb can refuse it
+        RawRem,
+        RawRb,
+    }
+    for n in [2usize, 3] {
+        for eidx in if full() { vec![0usize, 4, 6, 9, 25] } else if n == 2 { vec![4, 7] } else { vec![5] } {
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0 };
+            let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
+            let c = SmCols::new(n);
+            let t = &SOFTMAX_TABLES[eidx];
+            // (reduced domain: three features with three values each)
+            let values: Vec<i64> = if n == 3 && !full() { vec![-127, 0, 5] } else { values.clone() };
+            let mut rs: Vec<Vec<i64>> = vec![vec![]];
+            for _ in 0..n {
+                rs = rs.into_iter().flat_map(|r| values.iter().map(move |&v| [r.clone(), vec![v]].concat()).collect::<Vec<_>>()).collect();
+            }
+            for r in &rs {
+                let honest: Vec<i64> = softmax_row(eidx, &r.iter().map(|&v| v as i32).collect::<Vec<_>>()).unwrap().iter().map(|&v| v as i64).collect();
+                let top = *r.iter().max().unwrap();
+                let mut mxs: Vec<i64> = r.iter().copied().chain([top + 1, top - 1, 127, -127]).collect();
+                mxs.sort();
+                mxs.dedup();
+                let mut honest_accepted = false;
+                for real in [1u32, 0] {
+                    let pre = [BaseField::from(1u32), BaseField::from(real), BaseField::from(3 * real)];
+                    for &mx in &mxs {
+                        // the entries of the table for the claimed distances (0 where the distance is not in the table: the lookup then fails)
+                        let e: Vec<i64> = r.iter().map(|&v| usize::try_from(mx - v).ok().and_then(|d| t.get(d)).map_or(0, |&v| v as i64)).collect();
+                        let true_sum: i64 = e.iter().sum();
+                        for z_bits in 0..1u32 << n {
+                            for sum in [true_sum, true_sum + 1, true_sum - 1, 4096, e[0]] {
+                                for vary in 0..n {
+                                    // (reduced domain: around the honest output and at the edges; full: every value)
+                                    let mut out_values: Vec<i64> = if full() { (-1..=129).collect() } else { (honest[vary] - 2..=honest[vary] + 2).chain([-1, 0, 1, 126, 127, 128, 129]).collect() };
+                                    out_values.sort();
+                                    out_values.dedup();
+                                    for out_v in out_values {
+                                        // the clamp "bit": 0, 1, and values that are not bits (128 - out makes the quotient 128 for any output)
+                                        for carry in [0i64, 1, 2, 128 - out_v] {
+                                            let devs = if out_v == honest[vary] || out_v == honest[vary] + 1 {
+                                                vec![SDev::None, SDev::D(0), SDev::D(mx - r[vary] + 1), SDev::E(e[vary] + 1), SDev::E(4096), SDev::G(0), SDev::G(128 - out_v), SDev::Rem(0), SDev::Rb(0), SDev::RawRem, SDev::RawRb]
+                                            } else {
+                                                vec![SDev::None, SDev::RawRem, SDev::RawRb]
+                                            };
+                                            for dev in devs {
+                                                let mut cols = vec![BaseField::from(0u32); c.total];
+                                                cols[c.mx] = f(mx);
+                                                cols[c.s] = f(sum);
+                                                let mut outs = honest.clone();
+                                                outs[vary] = out_v;
+                                                for j in 0..n {
+                                                    let ft = c.feature(j);
+                                                    let (o, cy) = if j == vary { (out_v, carry) } else { (honest[j], ((256 * e[j] + sum) / (2 * sum.max(1)) == 128) as i64) };
+                                                    let mine = if j == vary { dev } else { SDev::None };
+                                                    cols[ft.r] = f(r[j]);
+                                                    cols[ft.d] = if let SDev::D(v) = mine { f(v) } else { f(mx - r[j]) };
+                                                    cols[ft.z] = BaseField::from((z_bits >> j) & 1);
+                                                    cols[ft.e] = if let SDev::E(v) = mine { f(v) } else { f(e[j]) };
+                                                    cols[ft.c] = f(cy);
+                                                    cols[ft.out] = f(o);
+                                                    cols[ft.g] = if let SDev::G(v) = mine { f(v) } else { f(127 - o) };
+                                                    let ej = if let SDev::E(v) = mine { v } else { e[j] };
+                                                    let rem = if let SDev::Rem(v) = mine { f(v) } else { f(256 * ej + sum) - f(sum) * f(2 * (o + cy)) };
+                                                    let rb = if let SDev::Rb(v) = mine { f(v) } else { f(2 * sum - 1) - rem };
+                                                    if mine == SDev::RawRem { cols[ft.rem[0]] = rem } else { put(&mut cols, &ft.rem, rem) }
+                                                    if mine == SDev::RawRb { cols[ft.rb[0]] = rb } else { put(&mut cols, &ft.rb, rb) }
+                                                }
+                                                count.candidates += 1;
+                                                let interface: Vec<SecureField> = (0..n)
+                                                    .flat_map(|j| [oracle.tensor(tag_pre(0), 1, j as u32, f(r[j])), oracle.tensor(tag_x(1), 1, j as u32, f(outs[j]))])
+                                                    .collect();
+                                                let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
+                                                count.accepted += 1;
+                                                let ctx = format!("n {n} table {eidx} real {real} r {r:?} mx {mx} z {z_bits:b} sum {sum} outs {outs:?} carry {carry} deviation {dev:?}");
+                                                assert_eq!(outs, honest, "SOUNDNESS: a row that is not the softmax of its values is accepted: {ctx}");
+                                                assert_eq!((mx, sum), (top, true_sum), "SOUNDNESS: a wrong maximum or sum is accepted: {ctx}");
+                                                for j in 0..n {
+                                                    assert_eq!(field_int(nums[2 * j]), Some(real as i64), "a real row consumes its values once: {ctx}");
+                                                    assert_eq!(field_int(nums[2 * j + 1]), Some(-(3 * real as i64)), "and yields its outputs once per consumer: {ctx}");
+                                                }
+                                                honest_accepted |= real == 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(honest_accepted, "COMPLETENESS: the honest softmax row of {r:?} is not accepted (n {n}, table {eidx})");
+            }
+        }
+    }
+    oracle.act.borrow_mut().clear();
+    println!("softmax rows: {} candidates, {} accepted", count.candidates, count.accepted);
 }

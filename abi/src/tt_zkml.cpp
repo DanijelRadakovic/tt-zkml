@@ -123,7 +123,7 @@ ttzk_status ttzk_model_create(ttzk_device* device, const ttzk_layer* layers, siz
     return guarded([&] {
         std::vector<zkml::LayerSpec> specs;
         for (size_t l = 0; l < n_layers; l++) {
-            if (layers[l].activation > TTZK_ACT_LEAKY_RELU) {
+            if (layers[l].activation > TTZK_ACT_SOFTMAX) {
                 throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
             }
             specs.push_back(

@@ -51,6 +51,9 @@ enum class Activation : uint32_t {
     Swish = 4,  ///< `x * sigmoid(x)` (SiLU)
     Gelu = 5,   ///< the tanh approximation
     LeakyReLU = 6,
+    /// `exp(x_j) / sum_k exp(x_k)` over the output features of every row of the batch: a table of exp, an integer sum and a division per row.
+    /// At most 1024 output features; the result is in units of 1/128.
+    Softmax = 7,
 };
 
 /// One fully connected layer `y = activation(x @ W)`, `W` of shape `[in_features, out_features]`.

@@ -12,6 +12,15 @@ e_in + kw + ko). The result is again an int8:
     swish     out = RNE(r * s(x))                        its exponent is e
     gelu      out = RNE(r * (1 + tanh(C1 * x * (1 + C2 * x^2))) / 2)   its exponent is e (the tanh form luminal / LuminAIR use)
 
+The softmax works on a whole row of requantized values r_j (one row of the batch): with m = max_j r_j and d_j = m - r_j in [0, 254],
+
+    E_j = SOFTMAX_TABLES[e][d_j] = RNE(4096 * exp(-d_j * 2^-e))        (4096 for the largest element)
+    S   = sum_j E_j
+    out_j = min(127, floor((256 * E_j + S) / (2 * S)))                 (128 * E_j / S rounded half up; its exponent is 7)
+
+Only the table of exp is generated here (for SOFTMAX_E_MIN <= e <= SOFTMAX_E_MAX, constant outside: below, every other element is 0; above,
+every element is 4096); the sum and the division are integer arithmetic on the device and in the circuit.
+
 RNE = round half to even. The tables are computed with 400 significant digits (mpmath); no value is closer than 1e-60 to a tie, so the result
 does not depend on the precision, the libm or the compiler. Outside [E_MIN, E_MAX] the tables do not change any more (checked here for
 -40 <= e < 90; beyond that the functions are saturated / linear), so the exponent is clamped to that range.
@@ -26,6 +35,7 @@ from mpmath import mp, mpf, exp, tanh, floor
 mp.dps = 400
 E_MIN, E_MAX = -3, 15
 KINDS = ["sigmoid", "tanh", "swish", "gelu"]
+SOFTMAX_E_MIN, SOFTMAX_E_MAX, SOFTMAX_BITS = -4, 21, 12
 C1, C2 = mpf("0.7978845608"), mpf("0.044715")
 HALF = mpf(1) / 2
 
@@ -69,6 +79,20 @@ def main():
         tables[kind] = [wide[e] for e in range(E_MIN, E_MAX + 1)]
         assert all(t[127] == tables[kind][0][127] for t in tables[kind])  # f(0) does not depend on e
 
+    def exp_table(e):
+        return [rne(mpf(2) ** SOFTMAX_BITS * exp(-mpf(d) * mpf(2) ** (-e))) for d in range(255)]
+
+    wide = {e: exp_table(e) for e in range(-40, 90)}
+    assert all(wide[e] == wide[SOFTMAX_E_MIN] for e in range(-40, SOFTMAX_E_MIN))
+    assert all(wide[e] == wide[SOFTMAX_E_MAX] for e in range(SOFTMAX_E_MAX, 90))
+    softmax = [wide[e] for e in range(SOFTMAX_E_MIN, SOFTMAX_E_MAX + 1)]
+    assert all(t[0] == 1 << SOFTMAX_BITS and all(0 <= v <= 1 << SOFTMAX_BITS for v in t) for t in softmax)
+    hs = 0xCBF29CE484222325
+    for t in softmax:
+        for v in t:
+            for byte in (v & 0xFF, v >> 8):
+                hs = ((hs ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+
     h = 0xCBF29CE484222325
     for kind in KINDS:
         for t in tables[kind]:
@@ -105,6 +129,12 @@ def main():
         f"constexpr uint32_t N_E = {n_e};",
         f"constexpr uint32_t N_KINDS = {len(KINDS)};",
         f"constexpr uint64_t CHECKSUM = 0x{h:016X}ull;",
+        "// The softmax: SOFTMAX_TABLES[e - SOFTMAX_E_MIN][d] = RNE(2^SOFTMAX_BITS * exp(-d * 2^-e)), d = max - r in [0, 254].",
+        f"constexpr int32_t SOFTMAX_E_MIN = {SOFTMAX_E_MIN};",
+        f"constexpr int32_t SOFTMAX_E_MAX = {SOFTMAX_E_MAX};",
+        f"constexpr uint32_t SOFTMAX_N_E = {SOFTMAX_E_MAX - SOFTMAX_E_MIN + 1};",
+        f"constexpr uint32_t SOFTMAX_BITS = {SOFTMAX_BITS};",
+        f"constexpr uint64_t SOFTMAX_CHECKSUM = 0x{hs:016X}ull;  // FNV-1a 64 of the entries as little-endian 16-bit values",
         "",
         "// clang-format off",
         "inline constexpr int8_t TABLES[N_KINDS][N_E][255] = {",
@@ -119,6 +149,12 @@ def main():
         f"pub const N_E: usize = {n_e};",
         f"pub const N_KINDS: usize = {len(KINDS)};",
         f"pub const CHECKSUM: u64 = 0x{h:016X};",
+        "/// The softmax: `SOFTMAX_TABLES[e - SOFTMAX_E_MIN][d] = RNE(2^SOFTMAX_BITS * exp(-d * 2^-e))`, `d = max - r` in `[0, 254]`.",
+        f"pub const SOFTMAX_E_MIN: i32 = {SOFTMAX_E_MIN};",
+        f"pub const SOFTMAX_E_MAX: i32 = {SOFTMAX_E_MAX};",
+        f"pub const SOFTMAX_N_E: usize = {SOFTMAX_E_MAX - SOFTMAX_E_MIN + 1};",
+        f"pub const SOFTMAX_BITS: u32 = {SOFTMAX_BITS};",
+        f"pub const SOFTMAX_CHECKSUM: u64 = 0x{hs:016X};",
         "",
         "#[rustfmt::skip]",
         "pub static TABLES: [[[i8; 255]; N_E]; N_KINDS] = [",
@@ -135,6 +171,11 @@ def main():
             rs.append("        ],")
         cpp.append("    },")
         rs.append("    ],")
+    cpp += ["};", "", "inline constexpr uint16_t SOFTMAX_TABLES[SOFTMAX_N_E][255] = {"]
+    rs += ["];", "", "#[rustfmt::skip]", "pub static SOFTMAX_TABLES: [[u16; 255]; SOFTMAX_N_E] = ["]
+    for i, t in enumerate(softmax):
+        cpp += [f"    {{  // e = {SOFTMAX_E_MIN + i}", rows(t, "        "), "    },"]
+        rs += [f"    [ // e = {SOFTMAX_E_MIN + i}", rows(t, "        "), "    ],"]
     cpp += ["};", "// clang-format on", "", "}  // namespace zkml::activation_tables", ""]
     rs += ["];", ""]
 

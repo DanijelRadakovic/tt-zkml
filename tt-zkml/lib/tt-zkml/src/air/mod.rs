@@ -17,6 +17,8 @@
 //!   even) and that the exponent `ko` is the largest one for which no output exceeds 127 (one row has `|acc| * 2^(ko+1) > 127`).
 //!   With a table activation (sigmoid, tanh, swish, gelu, leaky ReLU: [`act`]) the requantized value `r` is not the output yet: a further column holds
 //!   `T[r]`, tied to `r` by a lookup `(table, exponent index, r, T[r])` into the `ActTable` of the activation, and that column is what the next layer reads.
+//! * `Softmax(l)` (a softmax layer): one row per row of the batch with the columns of all its features; takes the requantized values from
+//!   `Requant(l)` and proves the largest one, the table of exp of every distance to it, their sum and the rounded division ([`act`]).
 //! * `Table`: the preprocessed range table `0 ..= 254` with the multiplicities of the range checks. `Pow2Table`: the powers of two `2^1 ..= 2^25`.
 //!   `ActTable`: the tables of one table activation for every exponent (constants, like the others), with the multiplicities of their rows.
 //!
@@ -39,6 +41,6 @@ pub mod trace;
 #[cfg(not(feature = "forgery"))]
 pub(crate) mod trace;
 
-pub use kind::{Kind, Lookups, NetEval, PreCol, Which, check_lookup_budget, layout, public_sum, range_lookups, table_pre_id, TABLE_LOG_SIZE};
+pub use kind::{SmCols, Kind, Lookups, NetEval, PreCol, Which, check_lookup_budget, layout, public_sum, range_lookups, table_pre_id, TABLE_LOG_SIZE};
 pub use spec::{ACC_LIMBS, Activation, LayerSpec, Mode, SpecError};
 pub use trace::{BuiltComponent, NetworkTrace, build, interaction_traces};

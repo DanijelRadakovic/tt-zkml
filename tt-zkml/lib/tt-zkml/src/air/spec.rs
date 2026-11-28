@@ -39,7 +39,14 @@ pub enum Activation {
     Gelu,
     /// `x` for `x >= 0`, `slope * x` otherwise; the slope is in `[0, 1]`.
     LeakyRelu(f32),
+    /// `exp(x_j) / sum_k exp(x_k)` over the output features of every row of the batch (at most [`MAX_SOFTMAX_FEATURES`]): not a table on one value
+    /// but a table of `exp`, a sum and a division per row ([`super::act`]).
+    Softmax,
 }
+
+/// The largest number of output features of a softmax layer: the sum of a row, at most `1024 * 4096 = 2^22`, keeps every product of the division
+/// constraint below the modulus.
+pub const MAX_SOFTMAX_FEATURES: usize = 1024;
 
 /// Two activations are the same if they are the same function bit for bit (the slope is compared by its bits).
 impl PartialEq for Activation {
@@ -67,6 +74,7 @@ impl Activation {
             Activation::Swish => 4,
             Activation::Gelu => 5,
             Activation::LeakyRelu(_) => 6,
+            Activation::Softmax => 7,
         }
     }
 
@@ -172,6 +180,9 @@ impl LayerSpec {
             return Err(SpecError::TooLarge { layer, k: self.k });
         }
         self.act.validate().map_err(|e| SpecError::Shape(format!("layer {layer}: {e}")))?;
+        if self.act == Activation::Softmax && self.n > MAX_SOFTMAX_FEATURES {
+            return Err(SpecError::Shape(format!("layer {layer}: a softmax layer has at most {MAX_SOFTMAX_FEATURES} output features")));
+        }
         for (what, k) in [("kw", self.kw), ("kx", self.kx)] {
             // -122 is the exponent of the largest finite f32 (127 * 2^-122 < f32::MAX < 127 * 2^-121); the shift of every float then stays in the range the
             // constraints check (`diff = raw - 25 <= 254`)
@@ -206,7 +217,7 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
 
 /// Per layer `(e, e_out)`: the exponent of its requantized values (`e_in + kw + ko`, a value `r` stands for `r * 2^-e`; it selects the table of a
 /// table activation) and the exponent of its output, which is the `e_in` of the next layer (`kx` for layer 0). `e_out` is `e`, or 7 after a sigmoid
-/// or a tanh. The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
+/// a tanh or a softmax. The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
 pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
     let mut e_in = specs.first().map_or(0, |s| s.kx as i64);
     specs

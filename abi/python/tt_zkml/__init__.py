@@ -141,7 +141,7 @@ def _ptr(a: "array"):
 
 #: The activations of a layer (`ttzk_activation`). "relu" is exact on the integer accumulator; the others are lookup tables on the requantized
 #: int8 output of the layer.
-ACTIVATIONS = {"none": 0, "relu": 1, "sigmoid": 2, "tanh": 3, "swish": 4, "gelu": 5, "leaky_relu": 6}
+ACTIVATIONS = {"none": 0, "relu": 1, "sigmoid": 2, "tanh": 3, "swish": 4, "gelu": 5, "leaky_relu": 6, "softmax": 7}
 
 
 @dataclass

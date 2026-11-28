@@ -42,12 +42,13 @@ weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for th
 + $o_l = op("relu")^"?" (op("requant")(a_l))$ with $op("requant")(a) = op("rne")(a / 2^s)$ if $k_(o,l) = -s < 0$, $a dot 2^(k_o)$ if $0 <= k_o <= 6$, $0$ if $k_o = 127$,
   and $k_o$ the *largest* exponent with $max |a| dot 2^(k_o) <= 127$ (over the raw accumulators, also under a ReLU); $q^x_(l+1) = o_l$.
   A layer with a *table activation* (sigmoid, tanh, swish, gelu, leaky ReLU) has instead $r_l = op("requant")(a_l)$ and $o_l = T_(e_l)[r_l]$, the entry of the
-  activation's lookup table for the exponent $e_l$ of the layer (section 7);
+  activation's lookup table for the exponent $e_l$ of the layer (section 7); a *softmax* layer has $o_l = op("softmax")_(e_l)(r_l)$ row by row (section 8);
 + $Y = o_(L-1)$.
 
 The verifier is not given the weights: it holds the commitment $C$, computed once by whoever holds the model, and the proof shows that the committed
 weights were used (sections 3 and 4). This is not zero knowledge: each proof opens a few values of the committed columns, so enough proofs of one model reveal
 it. The input and the output are public. The device and its trace are not trusted: only the proof matters. The circuits were audited in five rounds (see docs/audit.md; the fourth on the commitment design, the fifth on the table activations of section 7); every constraint below is the fixed one.
+The softmax (section 8) was added after the fifth round and has not had an independent review.
 
 == The pieces and how they are linked
 
@@ -70,6 +71,7 @@ it. The input and the output are public. The device and its trace are not truste
   [`Table`], [value $0 dots 254$], [the range table (multiplicities)],
   [`Pow2Table`], [shift $1 dots 25$], [the powers of two $2^s$ (multiplicities)],
   [`ActTable`], [exponent and value $r$], [the lookup tables of one table activation, for every exponent (multiplicities)],
+  [`Softmax`($l$)], [row of the batch], [takes the requantized values of a softmax layer, proves their softmax, yields it as the next layer's $x$],
 )
 
 = Conventions
@@ -259,7 +261,7 @@ model.
 *Why this is the quantization.* T3-T7 fix the shift: for a float with $"raw" <= 24$ it is $"raw"$ itself, for a tiny one it is 25 and the result is forced to 0 (the true
 value is $m slash 2^("raw") < 2^(24) slash 2^(25) = 1 slash 2$, which rounds to 0). T8-T13 make $q_a$ the nearest integer to $m slash 2^("sh")$ with ties to even.
 The bound $q_a p_2 <= 127 dot 2^(24) < p$ (T14 and $"sh" <= 24$ when $c = 0$; $q_a = 0$ when $c = 1$) means $q_a p_2$ never wraps modulo $p$, so $r$ is the true
-integer remainder. T18 makes $127$ an exact upper bound; T19-T22 together with the verifier's "exactly one" (section 9) make $k$ the *largest* exponent: some real
+integer remainder. T18 makes $127$ an exact upper bound; T19-T22 together with the verifier's "exactly one" (section 10) make $k$ the *largest* exponent: some real
 element exceeds $127 slash 2$ after scaling by $2^k$.
 
 == Example: the weights $W = [127.0, 2.5, -3.5, 0.0]$, $k_w = 0$
@@ -447,7 +449,7 @@ proof (the verifying key stays per model and batch size).
 *Why a wrong output is rejected.* The tuple of a row contains the constants "table" and $epsilon_l$, so it can only be matched by a row of that
 activation's component at that exponent, and that row is $(r, T_(epsilon_l)[r])$: the entry of another $r$, of another exponent or of another activation
 is a different tuple, which nothing yields. Multiplicities are free, but they only scale tuples that are in the table. The number of `Act` lookups is
-counted with the range lookups in the bound "fewer than $p$" (section 10).
+counted with the range lookups in the bound "fewer than $p$" (section 11).
 
 == Example: $r = [31, -78, 9]$ at $e = 6$
 
@@ -468,6 +470,57 @@ uses the tuple $("table", 9, 31, 57)$, which is not a row (the row of $r = 31$ i
 activation the value has 7 bits for the whole range of the accumulators (its step is $max|a| slash 127$), which is coarse where a saturating function
 is steep, and the errors of the layers add up: on random networks the mean error of the dequantized output stays at a few percent of its range, but
 single outputs of a deep tanh network can be far off.
+
+= Softmax <softmax>
+
+The softmax is a function of a whole row of the batch, $r_0 dots r_(N-1)$ (the requantized values of the layer, $N <= 1024$), not of one value. In
+integers, with the exponent $e$ of the layer as in section 7:
+$ m = max_j r_j, quad d_j = m - r_j in [0, 254], quad E_j = X_e [d_j] = op("rne")(4096 dot e^(-d_j 2^(-e))), quad S = sum_j E_j, quad
+  o_j = min(127, floor((256 E_j + S) / (2 S))). $
+$o_j$ is $128 E_j slash S$ rounded half up, a probability in units of $1 slash 128$ ($e_"out" = 7$). Working relative to the largest element keeps
+every $E_j$ in $[0, 4096]$ and $S >= 4096$. $X_e$, the table of exp, is generated like the other tables for $e in [-4, 21]$ ($26$ tables of $255$
+entries) and is constant outside: below, $X[d] = 0$ for $d >= 1$ (a hard maximum); above, $X[d] = 4096$ for all $d$ (the uniform distribution),
+approached from one side. The device computes the same integers on its requantized bytes (a division per element on the RISC-V).
+
+*Component `Softmax`*($l$): one row per row $i$ of the batch, with the columns of all $N$ features side by side (as `Matmul` has the columns of all
+$K$ inputs). Constants: `i`, `real`, `mult`. Columns: $m$, $S$, and per feature $j$: $r_j, d_j, z_j, E_j, c_j, o_j, g_j$, the limbs $"rm"_j[4]$ and
+$"rb"_j[4]$ ($2 + 15 N$ columns). `Requant`($l$) of a softmax layer yields its values as `Tensor`$("pre"_l, i, j, r)$ (tag $2^(21) + l$) instead of
+as the next layer's input. With $q_j := o_j + c_j$ and $"rem"_j := sum "rm"_j$:
+
+#ctable((auto, 1fr, 1fr),
+  [], [Constraint or lookup], [Meaning],
+  [S0], [$d_j - (m - r_j) = 0$; use `Act`$("exp", epsilon, d_j, E_j)$], [$E_j = X_epsilon [d_j]$, and $d_j in [0, 254]$: $m >= r_j$ for every $j$],
+  [S1, S2], [$z_j (z_j - 1) = 0$, $z_j d_j = 0$], [a marked element has $d_j = 0$],
+  [S3], [$sum_j z_j - 1 = 0$], [one element is marked: $m$ is attained, so it is the maximum],
+  [S4], [$S - sum_j E_j = 0$], [the sum ($S >= 4096$: the marked element has $E = 4096$)],
+  [S5], [$256 E_j + S - 2 S q_j - "rem"_j = 0$, #h(0.3em) $sum "rb"_j - (2 S - 1 - "rem"_j) = 0$ ($op("Limbs")$ both)], [$q_j = floor((256 E_j + S) slash (2 S))$: $0 <= "rem"_j <= 2S - 1$],
+  [S6], [$c_j (c_j - 1) = 0$, $c_j (q_j - 128) = 0$], [$c_j$ can only be set if the quotient is $128$],
+  [S7], [$g_j - (127 - o_j) = 0$ with $op("Range")_0(o_j)$, $op("Range")_0(g_j)$], [$o_j in [0, 127]$, so $q_j in [0, 128]$ and $o_j = min(q_j, 127)$],
+  [S8], [use `Tensor`$("pre"_l, i, j, r_j)$ with mult $"real"$; yield `Tensor`$(x_(l+1), i, j, o_j)$ with $-"mult"$], [the values are the requantization's; the output goes to the next layer or the public output],
+)
+
+*No wrap-around.* $S <= 1024 dot 4096 = 2^(22)$ (a sum of at most 1024 table entries), $q_j <= 128$, $"rem"_j < 2^(29)$ and in fact $<= 2S - 1$:
+the right side of S5 is below $2^(30) + 2^(23) < p$ and the left side below $2^(23)$, so S5 holds in the integers and the quotient is unique. This is
+why a softmax layer has at most 1024 features. A padding row is the softmax of a row of zeros (every constraint holds on it; it consumes and yields
+nothing). Two constraints are redundant and kept for clarity: the bit check of $z_j$ (a non-bit $z_j$ is still only non-zero where $d_j = 0$) and the
+lower range check of $o_j$ (a negative quotient contradicts S5).
+
+== Example: $r = [31, -78, 9]$ at $e = 6$
+
+$m = 31$, $d = [0, 109, 22]$, $X_6[d] = op("rne")(4096 dot e^(-d slash 64)) = [4096, 746, 2904]$, $S = 7746$.
+
+#ctable((auto,) * 6,
+  [$j$], [$r_j$], [$E_j$], [$256 E_j + S$], [$q_j$, $"rem"_j$ (divisor $2S = 15492$)], [$o_j$ ($128 dot$ real softmax)],
+  [0], [31], [4096], [1056322], [$68$, $2866$], [68 (67.7)],
+  [1], [-78], [746], [198722], [$12$, $12818$], [12 (12.3)],
+  [2], [9], [2904], [751170], [$48$, $7554$], [48 (48.0)],
+)
+
+The outputs sum to $128$. Claiming $o_0 = 69$ needs $"rem"_0 = 1056322 - 15492 dot 69 = -12626 < 0$, which has no limbs; $o_0 = 67$ needs
+$"rem"_0 = 18358 > 2S - 1 = 15491$, so $"rb"_0$ has none.
+
+*Cost.* The component is wide: $15 N$ columns and $12 N$ lookups per row of the batch. A softmax over 32 classes adds little; over 1024 classes at a
+batch of 64 the proof of a 64-256-1024 network is about 12.8 MB and takes about 3 s to generate (0.15 s to verify).
 
 = Tables
 
@@ -508,7 +561,7 @@ The verifier's work is proportional to the input and the output, not to the mode
 
 Statements outside these ranges are refused by prover and verifier (never unsound):
 $k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 20$; at most 64 layers; every tensor at most $2^(24)$ elements;
-a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the slope of a leaky ReLU is in $[0, 1]$; the total number of range and
+a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the slope of a leaky ReLU is in $[0, 1]$; a softmax layer has at most 1024 features; the total number of range and
 activation lookups of all components (rows times lookups per row, padding included) must be below $p$.
 
 #ctable((auto, auto, 1fr),

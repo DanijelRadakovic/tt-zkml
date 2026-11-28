@@ -111,6 +111,53 @@ pub struct ActUse {
     pub eidx: u32,
 }
 
+/// The tag (in the tensor relation) of the requantized values of a softmax layer on their way from its `Requant` to its `Softmax` component.
+pub fn tag_pre(layer: usize) -> u32 {
+    (1 << 21) + layer as u32
+}
+
+/// Column indices of a softmax component: one row per row of the batch, the columns of all its `n` output features side by side.
+#[derive(Debug, Clone)]
+pub struct SmCols {
+    /// The largest requantized value of the row.
+    pub mx: usize,
+    /// The sum of the `E_j`.
+    pub s: usize,
+    pub n: usize,
+    pub total: usize,
+}
+
+/// The columns of feature `j` of a softmax row.
+#[derive(Debug, Clone)]
+pub struct SmFeature {
+    /// The requantized value `r_j`, its distance to the largest `d_j = mx - r_j`, and the selector `z_j` ("this is the largest": exactly one is set).
+    pub r: usize,
+    pub d: usize,
+    pub z: usize,
+    /// `E_j = exp_table[d_j]`.
+    pub e: usize,
+    /// The output `out_j = min(q_j, 127)` with `q_j = out_j + c_j` the rounded quotient (`c_j` set exactly if it is 128), and `g_j = 127 - out_j`.
+    pub c: usize,
+    pub out: usize,
+    pub g: usize,
+    /// The remainder of the division (`0 <= rem < 2S`) and `2S - 1 - rem`, in limbs.
+    pub rem: Vec<usize>,
+    pub rb: Vec<usize>,
+}
+
+impl SmCols {
+    pub const PER_FEATURE: usize = 7 + 2 * ACC_LIMBS;
+
+    pub fn new(n: usize) -> Self {
+        Self { mx: 0, s: 1, n, total: 2 + n * Self::PER_FEATURE }
+    }
+
+    pub fn feature(&self, j: usize) -> SmFeature {
+        let b = 2 + j * Self::PER_FEATURE;
+        SmFeature { r: b, d: b + 1, z: b + 2, e: b + 3, c: b + 4, out: b + 5, g: b + 6, rem: (b + 7..b + 7 + ACC_LIMBS).collect(), rb: (b + 7 + ACC_LIMBS..b + 7 + 2 * ACC_LIMBS).collect() }
+    }
+}
+
 /// The id of the table component of a table activation of layer `layer`: one per activation that depends on the exponent (shared by all its
 /// layers), one per leaky ReLU layer (its slope).
 pub fn act_table_id(act: &Activation, layer: usize) -> u32 {
@@ -131,8 +178,11 @@ pub enum Kind {
     Table,
     /// The powers of two used by the quantization.
     Pow2Table,
-    /// The tables of one table activation: a row `(exponent index, r, T[r])` for every exponent and every `r` in `-127 ..= 127`.
+    /// The tables of one table activation: a row `(exponent index, r, T[r])` for every exponent and every `r` in `-127 ..= 127`. For the softmax:
+    /// its tables of exp, `(exponent index, d, exp_table[d])` for `d` in `0 ..= 254`.
     ActTable { aid: u32, act: Activation },
+    /// The softmax of the requantized values of a layer: one row per row of the batch. `eidx`: the table of exp of the layer's exponent.
+    Softmax { layer: usize, spec: LayerSpec, consumers: u32, eidx: u32 },
 }
 
 /// A preprocessed column: constants of the statement.
@@ -159,6 +209,12 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         }
         let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32);
         let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index(exps[l].0) as u32 });
+        if spec.act == Activation::Softmax {
+            // the requantization hands its values to the softmax component (once each), which yields the output of the layer
+            kinds.push(Kind::Requant { layer: l, spec, consumers: 1, act: None });
+            kinds.push(Kind::Softmax { layer: l, spec, consumers, eidx: spec.act.table_index(exps[l].0) as u32 });
+            continue;
+        }
         kinds.push(Kind::Requant { layer: l, spec, consumers, act });
     }
     kinds.push(Kind::Table);
@@ -168,7 +224,7 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     let mut seen = Vec::new();
     for (l, spec) in specs.iter().enumerate() {
         let aid = act_table_id(&spec.act, l);
-        if spec.act.is_table() && !seen.contains(&aid) {
+        if spec.act.has_table() && !seen.contains(&aid) {
             seen.push(aid);
             kinds.push(Kind::ActTable { aid, act: spec.act });
         }
@@ -248,8 +304,9 @@ pub(super) enum Use {
     Pow2 { sh: Src, p2: Src },
     /// The power-of-two table's own row.
     Pow2Yield { sh: Src, p2: Src, num: Num },
-    /// `(aid, eidx, r, out)` is a row of an activation table: `out = T[r]`.
-    Act { aid: u32, eidx: u32, r: Src, out: Src },
+    /// `(aid, eidx, r, out)` is a row of an activation table: `out = T[r]`. `offset`: `r + offset` is the position of the row in its table (127
+    /// for a table activation, whose `r` starts at -127; 0 for the softmax's table of exp).
+    Act { aid: u32, eidx: u32, r: Src, out: Src, offset: u32 },
     /// An activation table's own row.
     ActYield { aid: u32, e: Src, r: Src, out: Src, num: Num },
 }
@@ -406,6 +463,7 @@ impl Kind {
             Kind::Table => TABLE_LOG_SIZE,
             Kind::Pow2Table => POW2_LOG_SIZE,
             Kind::ActTable { act, .. } => log_rows(act.n_tables() * TABLE_LEN),
+            Kind::Softmax { spec, .. } => log_rows(spec.m),
         }
     }
 
@@ -423,6 +481,7 @@ impl Kind {
             Kind::Table => "tt_zkml_range".to_string(),
             Kind::Pow2Table => "tt_zkml_pow2".to_string(),
             Kind::ActTable { aid, .. } => format!("tt_zkml_act{aid}"),
+            Kind::Softmax { layer, .. } => format!("tt_zkml_l{layer}_softmax"),
         }
     }
 
@@ -434,6 +493,7 @@ impl Kind {
             Kind::Table => return vec![table_pre_id()],
             Kind::Pow2Table => &["sh", "p2"],
             Kind::ActTable { .. } => &["e", "r", "out"],
+            Kind::Softmax { .. } => &["i", "real", "mult"],
         };
         names.iter().map(|n| format!("{}_{n}", self.prefix())).collect()
     }
@@ -484,14 +544,17 @@ impl Kind {
             Kind::Pow2Table => vec![build(&|r| (r as u32 + 1).min(POW2_MAX_SHIFT)), build(&|r| 1u32 << (r as u32 + 1).min(POW2_MAX_SHIFT))],
             Kind::ActTable { act, .. } => {
                 // row e * 255 + (r + 127) is (e, r, T_e[r]); the rows after the last one repeat it (a valid tuple, like the padding of the other tables)
-                let tables: Vec<[i8; TABLE_LEN]> = (0..act.n_tables()).map(|e| act.table(e).expect("a table activation")).collect();
+                let tables: Vec<Vec<(i32, i32)>> = (0..act.n_tables()).map(|e| act.table_rows(e).expect("an activation with tables")).collect();
                 let last = tables.len() * TABLE_LEN - 1;
                 let m31 = |v: i32| (v as i64).rem_euclid((1i64 << 31) - 1) as u32; // a negative value is p - |v|
                 vec![
                     build(&|r| (r.min(last) / TABLE_LEN) as u32),
-                    build(&|r| m31((r.min(last) % TABLE_LEN) as i32 - 127)),
-                    build(&|r| m31(tables[r.min(last) / TABLE_LEN][r.min(last) % TABLE_LEN] as i32)),
+                    build(&|r| m31(tables[r.min(last) / TABLE_LEN][r.min(last) % TABLE_LEN].0)),
+                    build(&|r| m31(tables[r.min(last) / TABLE_LEN][r.min(last) % TABLE_LEN].1)),
                 ]
+            }
+            Kind::Softmax { spec, consumers, .. } => {
+                vec![build(&|r| if r < spec.m { r as u32 } else { 0 }), build(&|r| (r < spec.m) as u32), build(&|r| if r < spec.m { *consumers } else { 0 })]
             }
         };
         ids.into_iter().zip(values).map(|(id, values)| PreCol { id, log_size, values }).collect()
@@ -503,6 +566,7 @@ impl Kind {
             Kind::Tensor { kexp, .. } => QCols::new(*kexp).total,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => 1,
+            Kind::Softmax { spec, .. } => SmCols::new(spec.n).total,
         }
     }
 
@@ -549,7 +613,14 @@ impl Kind {
                 let output = c.act.unwrap_or(c.out);
                 let mut uses = vec![
                     Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(c.acc), num: Num::Pre(2) },
-                    Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(output), num: Num::NegPre(3) },
+                    // (a softmax layer hands its requantized values to its softmax component instead of the next layer)
+                    Use::Tensor {
+                        tag: if spec.act == Activation::Softmax { tag_pre(*layer) } else { tag_x(*layer + 1) },
+                        i: Src::Pre(0),
+                        j: Src::Pre(1),
+                        value: Src::Col(output),
+                        num: Num::NegPre(3),
+                    },
                     Use::Range { value: Src::Col(c.out), offset: OFFSET },
                 ];
                 let limbs = |idx: &[usize]| idx.iter().map(|&i| Use::Range { value: Src::Col(i), offset: 0 }).collect_vec();
@@ -574,13 +645,30 @@ impl Kind {
                 }
                 if let (Some(a), Some(col)) = (act, c.act) {
                     // every row (padding rows too: they hold r = 0 and T[0]) is a row of the table of the layer's exponent
-                    uses.push(Use::Act { aid: a.aid, eidx: a.eidx, r: Src::Col(c.out), out: Src::Col(col) });
+                    uses.push(Use::Act { aid: a.aid, eidx: a.eidx, r: Src::Col(c.out), out: Src::Col(col), offset: 127 });
                 }
                 uses
             }
             Kind::Table => vec![Use::RangeYield { value: Src::Pre(0), num: Num::NegCol(0) }],
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
             Kind::ActTable { aid, .. } => vec![Use::ActYield { aid: *aid, e: Src::Pre(0), r: Src::Pre(1), out: Src::Pre(2), num: Num::NegCol(0) }],
+            Kind::Softmax { layer, spec, eidx, .. } => {
+                let c = SmCols::new(spec.n);
+                let aid = act_table_id(&spec.act, *layer);
+                let mut uses = Vec::with_capacity(spec.n * (5 + 2 * ACC_LIMBS));
+                for j in 0..spec.n {
+                    let f = c.feature(j);
+                    let range0 = |i: usize| Use::Range { value: Src::Col(i), offset: 0 };
+                    // r_j from the requantization of the layer (a real row consumes it once), out_j to the next layer or the public output
+                    uses.push(Use::Tensor { tag: tag_pre(*layer), i: Src::Pre(0), j: Src::Const(j as u32), value: Src::Col(f.r), num: Num::Pre(1) });
+                    uses.push(Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Const(j as u32), value: Src::Col(f.out), num: Num::NegPre(2) });
+                    // E_j = exp_table[d_j] (which also puts d_j in 0 ..= 254)
+                    uses.push(Use::Act { aid, eidx: *eidx, r: Src::Col(f.d), out: Src::Col(f.e), offset: 0 });
+                    uses.extend([range0(f.out), range0(f.g)]);
+                    uses.extend(f.rem.iter().chain(&f.rb).map(|&i| range0(i)));
+                }
+                uses
+            }
         }
     }
 
@@ -603,6 +691,40 @@ impl Kind {
                 eval.add_constraint(cols[2 * k].clone() - dot);
             }
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => {}
+            Kind::Softmax { spec, .. } => {
+                // One row of the batch. With mx the largest r_j, d_j = mx - r_j, E_j = exp_table[d_j] (a lookup), S = sum E_j:
+                //   out_j = min(q_j, 127),  q_j = floor((256 E_j + S) / (2 S)).
+                // Every constraint also holds on a padding row, which is the softmax of a row of zeros (nothing is consumed or yielded there).
+                let sc = SmCols::new(spec.n);
+                let one = E::F::one();
+                let (mx, s) = (cols[sc.mx].clone(), cols[sc.s].clone());
+                let (mut z_sum, mut e_sum) = (E::F::zero(), E::F::zero());
+                for j in 0..spec.n {
+                    let f = sc.feature(j);
+                    let (d, z, e, cl, out) = (cols[f.d].clone(), cols[f.z].clone(), cols[f.e].clone(), cols[f.c].clone(), cols[f.out].clone());
+                    // S0: d_j = mx - r_j. The lookup of (d_j, E_j) puts d_j in [0, 254], so mx >= r_j for every j (r_j is an int8 from the requantization)
+                    eval.add_constraint(d.clone() - (mx.clone() - cols[f.r].clone()));
+                    // S1, S2: z_j is a bit and marks an element with d_j = 0; S3 (below): exactly one is marked, so mx is attained: it is the largest
+                    eval.add_constraint(z.clone() * (z.clone() - one.clone()));
+                    eval.add_constraint(z.clone() * d);
+                    z_sum = z_sum + z;
+                    e_sum = e_sum + e.clone();
+                    // S5: the division. 256 E_j + S = 2 S q_j + rem_j with 0 <= rem_j <= 2S - 1 (both limb checked). No wrap: S <= 1024 * 4096 = 2^22
+                    // and q_j <= 128 (S7), so the right side is below 2^30 + 2^23.
+                    let q = out.clone() + cl.clone();
+                    let rem = limb_sum(&f.rem);
+                    eval.add_constraint(e * c(256) + s.clone() - s.clone() * q.clone() * c(2) - rem.clone());
+                    eval.add_constraint(limb_sum(&f.rb) - (s.clone() * c(2) - one.clone() - rem));
+                    // S6, S7: out_j = min(q_j, 127). c_j is a bit that can only be set if q_j = 128; g_j = 127 - out_j >= 0 and out_j >= 0 (range
+                    // checked), so out_j is in [0, 127] and q_j in [0, 128].
+                    eval.add_constraint(cl.clone() * (cl.clone() - one.clone()));
+                    eval.add_constraint(cl * (q - c(128)));
+                    eval.add_constraint(cols[f.g].clone() - (c(127) - out));
+                }
+                // S3: exactly one element is marked as the largest; S4: S is the sum of the E_j (at least 4096: the marked element has d = 0)
+                eval.add_constraint(z_sum - one);
+                eval.add_constraint(s - e_sum);
+            }
             Kind::Tensor { kexp, .. } => {
                 let qc = QCols::new(*kexp);
                 let one = E::F::one();
@@ -790,7 +912,7 @@ impl FrameworkEval for NetEval {
                 Use::Pow2Yield { sh, p2, num: n } => {
                     eval.add_to_relation(RelationEntry::new(&self.lookups.pow2, num(n), &[value(sh), value(p2)]));
                 }
-                Use::Act { aid, eidx, r, out } => {
+                Use::Act { aid, eidx, r, out, .. } => {
                     let tuple = [E::F::from(BaseField::from(aid)), E::F::from(BaseField::from(eidx)), value(r), value(out)];
                     eval.add_to_relation(RelationEntry::new(&self.lookups.act, E::EF::one(), &tuple));
                 }

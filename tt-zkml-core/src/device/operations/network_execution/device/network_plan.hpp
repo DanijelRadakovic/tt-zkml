@@ -138,6 +138,22 @@ struct NetworkPlan {
                 tt::constants::TILE_HEIGHT * p.lut.tiles());
         }
         p.out_ring_pages = 2 * n::dst_tiles;
+        for (uint32_t l = 0; l < p.layers; l++) {
+            if (activations[l] == zkml::prim::Activation::Softmax) {
+                TT_FATAL(
+                    p.Nt[l] <= n::softmax_max_n_tiles,
+                    "execute_network: the softmax layer {} has {} features, at most {}",
+                    l,
+                    p.Nt[l] * tt::constants::TILE_WIDTH,
+                    n::softmax_max_n_tiles * tt::constants::TILE_WIDTH);
+            }
+        }
+        if (activations.back() == zkml::prim::Activation::Softmax) {
+            // The softmax needs a whole band of the batch (Nt tiles) before it can work on its rows, so the output is pushed a band at a time:
+            // the ring is a whole number of bands (a band never wraps), at least two of them and at least the usual size.
+            const uint32_t nt = p.Nt.back();
+            p.out_ring_pages = nt * std::max<uint32_t>(2, (2 * n::dst_tiles + nt - 1) / nt);
+        }
 
         const uint32_t in_bytes = tt::tile_size(p.fp32_in ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
         const uint32_t u8_bytes = tt::tile_size(tt::DataFormat::UInt8);

@@ -84,8 +84,11 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype) :
         if (l > 0 && layers_[l - 1].out_features != s.in_features) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": in_features does not match out_features of the previous layer");
         }
-        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::LeakyReLU)) {
+        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::Softmax)) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
+        }
+        if (s.activation == Activation::Softmax && s.out_features > zkml::activation::softmax_max_features) {
+            throw std::invalid_argument("layer " + std::to_string(l) + ": a softmax layer has at most 1024 output features");
         }
         if (s.activation == Activation::LeakyReLU && !zkml::activation::valid_slope(s.leaky_slope)) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": the slope of a leaky ReLU must be in [0, 1]");

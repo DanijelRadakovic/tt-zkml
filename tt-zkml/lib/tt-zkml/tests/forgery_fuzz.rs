@@ -77,7 +77,8 @@ fn float(rng: &mut Rng, scale: f32) -> f32 {
 /// An activation: none, ReLU or one of the table activations (a leaky ReLU with a slope from a few interesting ones).
 fn random_activation(rng: &mut Rng) -> Activation {
     match rng.below(10) {
-        0..=2 => Activation::None,
+        0..=1 => Activation::None,
+        2 => Activation::Softmax,
         3..=4 => Activation::Relu,
         5 => Activation::Sigmoid,
         6 => Activation::Tanh,
@@ -125,7 +126,7 @@ fn derive_outputs(w: &mut NetworkWitness, l: usize) {
     let spec = w.specs[l];
     let e = exponents(&w.specs)[l].0;
     w.pre[l] = w.acc[l].iter().map(|&a| activate(a, &spec)).collect();
-    w.out[l] = w.pre[l].iter().map(|&r| spec.act.apply(e, r).unwrap_or(r)).collect();
+    w.out[l] = spec.act.apply_layer(e, spec.n, &w.pre[l]);
 }
 
 /// Treats the accumulators of layer `l` as the truth (an attacker who skips the matmul): the exponent and the output are derived from them, the rest of
@@ -239,8 +240,7 @@ fn forge_witness(rng: &mut Rng, w: &mut NetworkWitness) -> String {
             15 => {
                 // the outputs of a layer activated with the table of another exponent, the rest derived from them
                 let e = exponents(&w.specs)[l].0 + rng.range(-4, 4);
-                let act = w.specs[l].act;
-                w.out[l] = w.pre[l].iter().map(|&r| act.apply(e, r).unwrap_or(r)).collect();
+                w.out[l] = w.specs[l].act.apply_layer(e, w.specs[l].n, &w.pre[l]);
                 recompute(w, l + 1, false);
                 what.push(format!("out[{l}] from the table of another exponent + propagate"));
             }
@@ -248,7 +248,7 @@ fn forge_witness(rng: &mut Rng, w: &mut NetworkWitness) -> String {
                 // the outputs of a layer computed with another activation than the statement's, the rest derived from them
                 let e = exponents(&w.specs)[l].0;
                 let act = other_activation(rng, w.specs[l].act);
-                w.out[l] = w.pre[l].iter().map(|&r| act.apply(e, r).unwrap_or(r)).collect();
+                w.out[l] = act.apply_layer(e, w.specs[l].n, &w.pre[l]);
                 recompute(w, l + 1, false);
                 what.push(format!("out[{l}] by {act:?} + propagate"));
             }

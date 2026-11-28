@@ -30,6 +30,8 @@ enum class Activation : uint32_t {
     Gelu = 5,
     /// `x` for `x >= 0`, `slope * x` otherwise.
     LeakyReLU = 6,
+    /// `exp(x_j) / sum_k exp(x_k)` over the output features of every row of the batch (at most 1024 features); the output has exponent 7.
+    Softmax = 7,
 };
 
 /**

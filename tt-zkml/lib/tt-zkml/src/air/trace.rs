@@ -15,7 +15,8 @@ use stwo::prover::poly::circle::CircleEvaluation;
 use stwo_constraint_framework::LogupTraceGenerator;
 
 use super::act::TABLE_LEN;
-use super::kind::{HIT_MAX_SHIFT, Kind, Lookups, Num, POW2_MAX_SHIFT, POW2_ROWS, QCols, RqCols, Src, TABLE_MAX, TABLE_ROWS, Use, Which, layout};
+use super::kind::{HIT_MAX_SHIFT, Kind, Lookups, Num, POW2_MAX_SHIFT, POW2_ROWS, QCols, RqCols, SmCols, Src, TABLE_MAX, TABLE_ROWS, Use, Which, layout};
+use super::spec::Activation;
 use super::spec::{LIMB_BASE, LayerSpec, Mode};
 use crate::witness::{NetworkWitness, WitnessError, float_parts, shift_of};
 
@@ -224,6 +225,48 @@ pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i3
     Ok(cols)
 }
 
+/// The columns of one row of a softmax component for the requantized values `r` of a row of the batch (`None` if one is outside the int8 range).
+/// `outs`: the outputs to write (a forged witness may hold others than the softmax of `r`; the remainders then belong to the written outputs as far
+/// as they can); `None` writes the honest ones.
+pub fn softmax_columns(c: &SmCols, eidx: usize, r: &[i32], outs: Option<&[i32]>) -> Option<Vec<BaseField>> {
+    let t = super::act::tables::SOFTMAX_TABLES.get(eidx)?;
+    if r.iter().any(|v| !(-127..=127).contains(v)) {
+        return None;
+    }
+    let mx = *r.iter().max()?;
+    let e: Vec<i64> = r.iter().map(|&v| t[(mx - v) as usize] as i64).collect();
+    let s: i64 = e.iter().sum();
+    let first_max = r.iter().position(|&v| v == mx)?;
+    let mut cols = vec![BaseField::from(0u32); c.total];
+    cols[c.mx] = BaseField::from(mx);
+    cols[c.s] = BaseField::from(s as u32);
+    for j in 0..r.len() {
+        let f = c.feature(j);
+        let q = (256 * e[j] + s) / (2 * s);
+        let honest = q.min(127);
+        let out = outs.map_or(honest, |o| o[j] as i64);
+        // the quotient the written output stands for: out + c, with c set if the honest quotient is 128 and the output is its clamp
+        let carry = (q == 128 && out == 127) as i64;
+        let rem = 256 * e[j] + s - 2 * s * (out + carry);
+        cols[f.r] = BaseField::from(r[j]);
+        cols[f.d] = BaseField::from(mx - r[j]);
+        cols[f.z] = BaseField::from((j == first_max) as u32);
+        cols[f.e] = BaseField::from(e[j] as u32);
+        cols[f.c] = BaseField::from(carry as u32);
+        cols[f.out] = BaseField::from(out as i32);
+        cols[f.g] = BaseField::from((127 - out) as i32);
+        // limbs only where the values are what the constraints need (a forged output leaves them zero: its row cannot satisfy the division)
+        for (idx, v) in [(&f.rem, rem), (&f.rb, 2 * s - 1 - rem)] {
+            if let Some(l) = u32::try_from(v).ok().and_then(|v| limbs(v, idx.len())) {
+                for (&i, x) in idx.iter().zip(l) {
+                    cols[i] = BaseField::from(x);
+                }
+            }
+        }
+    }
+    Some(cols)
+}
+
 /// The first element that justifies the scaler `kexp` (`2m > 127 * 2^sh`, with a shift of at most 20).
 fn first_hit(floats: &[f32], kexp: i32) -> Option<usize> {
     floats.iter().position(|&v| {
@@ -340,7 +383,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 let c = RqCols::new(spec);
                 // With a table activation the component's `out` column is the requantized value and the output of the layer goes to the column
                 // `act`; without, the output of the layer is the requantized value.
-                let (acc, out) = (&w.acc[*layer], if c.act.is_some() { &w.pre[*layer] } else { &w.out[*layer] });
+                let (acc, out) = (&w.acc[*layer], if c.act.is_some() || spec.act == Activation::Softmax { &w.pre[*layer] } else { &w.out[*layer] });
                 // a padding row holds r = 0 and T[0] (every row is looked up in the table)
                 let pad_act = act.and_then(|a| spec.act.table(a.eidx as usize)).map_or(0, |t| t[127] as i32);
                 let act_value = |r: usize| if r < acc.len() { w.out[*layer].get(r).copied().unwrap_or(0) } else { pad_act };
@@ -369,6 +412,31 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                         row[col] = BaseField::from(act_value(r));
                     }
                     row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
+                }
+                table.into_iter().map(|col| column(rows, col)).collect()
+            }
+            Kind::Softmax { layer, spec, eidx, .. } => {
+                let c = SmCols::new(spec.n);
+                let n = spec.n;
+                let (pre, out) = (&w.pre[*layer], &w.out[*layer]);
+                let mut table = vec![Vec::with_capacity(rows); c.total];
+                for i in 0..rows {
+                    // a padding row is the softmax of a row of zeros
+                    let r: Vec<i32> = (0..n).map(|j| if i < spec.m { pre.get(i * n + j).copied().unwrap_or(0) } else { 0 }).collect();
+                    let outs: Option<Vec<i32>> = (i < spec.m).then(|| (0..n).map(|j| out.get(i * n + j).copied().unwrap_or(0)).collect());
+                    match softmax_columns(&c, *eidx as usize, &r, outs.as_deref()) {
+                        Some(row) => row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v)),
+                        None if checked => return Err(WitnessError::Requant { row: i, what: "softmax: a requantized value is outside the int8 range".into() }),
+                        // unchecked: the values as they are, the rest zero
+                        None => {
+                            let mut row = vec![BaseField::from(0u32); c.total];
+                            for j in 0..n {
+                                row[c.feature(j).r] = BaseField::from(r[j]);
+                                row[c.feature(j).out] = BaseField::from(outs.as_ref().map_or(0, |o| o[j]));
+                            }
+                            row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v));
+                        }
+                    }
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
@@ -437,11 +505,11 @@ fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32],
                     }
                 }
             }
-            Use::Act { aid, eidx, r: Src::Col(i), .. } => {
+            Use::Act { aid, eidx, r: Src::Col(i), offset, .. } => {
                 // the row of the table is given by r alone; a forged output that is not T[r] finds no row and the sums do not cancel
                 let Some(counts) = act_mult.get_mut(&aid) else { continue };
                 for row in 0..rows {
-                    let v = (c.base[i].at(row) + BaseField::from(127u32)).0; // in M31: a negative value is p - |x|
+                    let v = (c.base[i].at(row) + BaseField::from(offset)).0; // in M31: a negative value is p - |x|
                     let index = eidx as usize * TABLE_LEN + v as usize;
                     if (v as usize) < TABLE_LEN && index < counts.len() {
                         counts[index] += 1;
@@ -503,7 +571,7 @@ pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups) -> (Vec<Eval>, Ve
                         }
                         Use::Pow2 { sh, p2 } => (numerator(c, Num::One, vec_row), lookups.pow2_elements().combine(&[packed(c, sh, vec_row), packed(c, p2, vec_row)])),
                         Use::Pow2Yield { sh, p2, num } => (numerator(c, num, vec_row), lookups.pow2_elements().combine(&[packed(c, sh, vec_row), packed(c, p2, vec_row)])),
-                        Use::Act { aid, eidx, r, out } => {
+                        Use::Act { aid, eidx, r, out, .. } => {
                             let (aid, eidx) = (PackedBaseField::broadcast(BaseField::from(aid)), PackedBaseField::broadcast(BaseField::from(eidx)));
                             (numerator(c, Num::One, vec_row), lookups.act_elements().combine(&[aid, eidx, packed(c, r, vec_row), packed(c, out, vec_row)]))
                         }

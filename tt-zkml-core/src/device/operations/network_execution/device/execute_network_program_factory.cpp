@@ -113,7 +113,8 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         plan.cap_acc,
         plan.cap_act,
         lut_tiles,
-        static_cast<uint32_t>(zkml::activation_tables::E_MIN)};
+        static_cast<uint32_t>(zkml::activation_tables::E_MIN),
+        static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN)};
     const KernelHandle compute_id = CreateKernel(
         program,
         kernel_path(__FILE__, "kernels/compute/execute_network.cpp"),
@@ -129,7 +130,7 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         });
 
     // ---- runtime args ----
-    // compute: [0] number of layers, then per layer (Kt, Nt, relu, first lookup table or no_lut, number of tables, fixed output exponent).
+    // compute: [0] number of layers, then per layer (Kt, Nt, relu, first lookup table or no_lut, number of tables, fixed output exponent, softmax).
     // They follow from the shapes and the activations, which are part of the cache key, so they are not touched on a cache hit.
     std::vector<uint32_t> compute_args = {L};
     for (uint32_t l = 0; l < L; l++) {
@@ -139,6 +140,7 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         compute_args.push_back(plan.lut.base[l]);
         compute_args.push_back(plan.lut.count[l]);
         compute_args.push_back(plan.lut.fixed[l]);
+        compute_args.push_back(plan.lut.softmax[l]);
     }
     SetRuntimeArgs(program, compute_id, core, compute_args);
     // reader: [0] x address, [1] x tiles, [2] address of the lookup tables, then per layer (weight address, weight tiles)

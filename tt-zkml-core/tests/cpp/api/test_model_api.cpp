@@ -131,4 +131,18 @@ TEST_F(ModelApi, TableActivations) {
     }
     EXPECT_THROW(zkml::Model(*device_, {{32, 32, zkml::Activation::LeakyReLU, 1.5f}}), std::invalid_argument);
     EXPECT_THROW(zkml::Model(*device_, {{32, 32, static_cast<zkml::Activation>(9)}}), std::invalid_argument);
+    EXPECT_THROW(zkml::Model(*device_, {{32, 1056, zkml::Activation::Softmax}}), std::invalid_argument);  // at most 1024 classes
+    // a softmax output: probabilities in units of 1/128
+    zkml::Model softmax(*device_, {{64, 64, zkml::Activation::ReLU}, {64, 96, zkml::Activation::Softmax}}, zkml::DataType::Float32);
+    softmax.load_parameters({uniform(64 * 64, 50, -1.f, 1.f), uniform(64 * 96, 51, -1.f, 1.f)});
+    const zkml::Trace probs = softmax.forward(uniform(static_cast<size_t>(M) * 64, 52, -2.f, 2.f), M);
+    EXPECT_EQ(probs.output_exponent, 7);
+    for (uint32_t i = 0; i < M; i++) {
+        int sum = 0;
+        for (uint32_t j = 0; j < 96; j++) {
+            EXPECT_LT(probs.output[i * 96 + j], 0x80);
+            sum += probs.output[i * 96 + j];
+        }
+        EXPECT_NEAR(sum, 128, 48);
+    }
 }

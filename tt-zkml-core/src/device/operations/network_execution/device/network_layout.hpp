@@ -39,12 +39,14 @@ constexpr uint32_t c_scale_out = 19;
 
 /// A layer without a table activation (the `lut_base` run-time argument of the compute kernel).
 constexpr uint32_t no_lut = 0xFFFFFFFFu;
+/// Features of a softmax layer, at most (see common/activation.hpp): 32 tiles of one band of the batch are held back until its rows are done.
+constexpr uint32_t softmax_max_n_tiles = 32;
 /// Bytes of one lookup table, and tables per UInt8 tile (one per 16x16 face).
 constexpr uint32_t lut_bytes = 256;
 constexpr uint32_t luts_per_tile = 4;
 
 /// The layers of one network. The layer sizes are run-time arguments of one compute kernel that loops over the layers, so the
-/// kernel text does not depend on the number of layers. The limit is the runtime arguments of the compute kernel (1 + 6 per layer, at most
+/// kernel text does not depend on the number of layers. The limit is the runtime arguments of the compute kernel (1 + 7 per layer, at most
 /// 256 words) and the L1 of the buffers, which do not depend on the number of layers.
 constexpr uint32_t max_layers = 32;
 
