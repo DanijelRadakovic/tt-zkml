@@ -77,7 +77,8 @@ impl Activation {
 
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Activation::LeakyRelu(s) if !(*s >= 0.0 && *s <= 1.0) => Err(format!("the slope of a leaky ReLU must be in [0, 1], not {s}")),
+            // (`-0.0` is refused: it would be a second spelling of the slope 0, with another model id)
+            Activation::LeakyRelu(s) if !(*s >= 0.0 && *s <= 1.0) || s.is_sign_negative() => Err(format!("the slope of a leaky ReLU must be in [0, 1], not {s}")),
             _ => Ok(()),
         }
     }
@@ -348,7 +349,7 @@ mod activation_tests {
         assert_ne!(Activation::LeakyRelu(0.0), Activation::LeakyRelu(-0.0));
         assert_ne!(Activation::LeakyRelu(0.0), Activation::Relu);
         for bad in [-0.5f32, 1.5, f32::NAN, f32::INFINITY, -0.0] {
-            assert!(Activation::LeakyRelu(bad).validate().is_err() || bad.to_bits() == (-0.0f32).to_bits(), "{bad}");
+            assert!(Activation::LeakyRelu(bad).validate().is_err(), "{bad}");
         }
         assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
         let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0 };

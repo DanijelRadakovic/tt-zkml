@@ -125,6 +125,7 @@ fn model_log_size(layers: &[Layer]) -> u32 {
 /// other shapes, activations, layer orders and dtypes (16 weights can be a 4x4, a 2x8 or an 8x2 layer). A verifier must take `dtype` and `layers` from
 /// the same trusted source as `root`. To name or compare models use [`ModelCommitment::id`], which hashes all of it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelCommitment {
     /// How the device treats floats: decides the rounding of the input.
     pub dtype: Dtype,
@@ -965,6 +966,10 @@ mod tests {
         let json = commitment.to_json();
         assert_eq!(ModelCommitment::from_json(&json).unwrap(), commitment);
         assert!(json.len() < 1000);
+        // a commitment written before the activations existed ("relu": true) is refused, not read as "no activation" (audit round 5)
+        let old = json.replacen("\"activation\": \"relu\"", "\"relu\": true", 1);
+        assert_ne!(old, json);
+        assert!(ModelCommitment::from_json(&old).is_err());
         // the id names the whole commitment: the architecture and the dtype change it, not only the root
         let mut other = commitment.clone();
         other.layers[0].activation = (other.layers[0].activation != crate::Activation::Relu).into();

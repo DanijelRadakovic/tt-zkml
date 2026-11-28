@@ -20,6 +20,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -45,7 +46,8 @@ constexpr uint32_t exponent_index(int64_t e) {
 }
 
 /// The slope of a leaky ReLU must be a finite float in [0, 1] (so that the result fits the int8 of its input).
-inline bool valid_slope(float slope) { return slope >= 0.0f && slope <= 1.0f; }
+/// `-0.0` is refused: it would be a second spelling of the slope 0.
+inline bool valid_slope(float slope) { return slope >= 0.0f && slope <= 1.0f && !std::signbit(slope); }
 
 /// `-RNE(mag * slope)` computed exactly: slope = m * 2^(ep - 150) with the 24-bit significand m.
 inline int32_t leaky_negative(uint32_t mag, float slope) {

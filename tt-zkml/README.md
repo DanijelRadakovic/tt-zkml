@@ -65,7 +65,8 @@ output, converts everything to M31 columns (`air/trace.rs`) and proves the const
 
 Soundness: the constraints were audited (a manual review, an independent adversarial review, regression tests for every finding and mutation testing of
 those tests); see `docs/audit.md` for the findings (3 critical in the first version, all fixed), the argument for each component and the limits.
-The table activations were added after the audits and have not had an independent review (section 10 of the audit document says what was tested).
+The table activations were added later and audited in a fifth round (sections 10 and 11 of the audit document: one medium finding in the reading
+of old commitment files, several low ones, all fixed).
 Supported ranges: scaler exponents in [-122, 127] (every finite f32), `K <= 8192`, at most 64 layers; the verifier takes the layers and activations from its own model.
 
 The circuits are documented in full (every column, constraint and lookup, with worked examples) in `lib/tt-zkml/docs/zk-circuits.pdf`

@@ -47,9 +47,7 @@ weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for th
 
 The verifier is not given the weights: it holds the commitment $C$, computed once by whoever holds the model, and the proof shows that the committed
 weights were used (sections 3 and 4). This is not zero knowledge: each proof opens a few values of the committed columns, so enough proofs of one model reveal
-it. The input and the output are public. The device and its trace are not trusted: only the proof matters. The circuits were audited in four rounds (see docs/audit.md, the last one on the commitment design); every constraint below is the fixed one.
-The table activations (section 7) were added after those audits: they are covered by the same kinds of tests (forged witnesses, a randomized forgery
-fuzz, an exhaustive row check, mutation of the constraints), but not by an independent review.
+it. The input and the output are public. The device and its trace are not trusted: only the proof matters. The circuits were audited in five rounds (see docs/audit.md; the fourth on the commitment design, the fifth on the table activations of section 7); every constraint below is the fixed one.
 
 == The pieces and how they are linked
 
@@ -416,14 +414,14 @@ With $x = r dot 2^(-e)$ and $op("rne")$ = round half to even, the tables are:
   [tanh], [$op("clamp")(op("rne")(128 dot tanh x), -127, 127)$], [$7$],
   [swish (SiLU)], [$op("rne")(r dot sigma(x))$], [$e$],
   [gelu], [$op("rne")(r dot (1 + tanh(0.7978845608 dot x dot (1 + 0.044715 dot x^2))) slash 2)$ (the tanh form of luminal / LuminAIR)], [$e$],
-  [leaky ReLU], [$r$ for $r >= 0$, $-op("rne")(|r| dot "slope")$ otherwise, $"slope" in [0, 1]$ a float of the model], [$e$],
+  [leaky ReLU], [$r$ for $r >= 0$, $-op("rne")(|r| dot "slope")$ otherwise, $"slope" in [0, 1]$ a float of the model ($-0$ is refused)], [$e$],
   [none, ReLU], [$r$ (no table)], [$e$],
 )
 
 A sigmoid or tanh result is in units of $1 slash 128$ whatever the input was, so the exponent restarts at $7$; the others have $|T[r]| <= |r|$ and keep the
 exponent of their input. The first four tables depend on $e$. They are generated once, with 400 digits (no entry is within $10^(-60)$ of a rounding tie,
 so they do not depend on a math library), for $e in [-3, 15]$; outside that range they no longer change (the function is saturated, or linear up to
-rounding), so $e$ is clamped: $epsilon = op("clamp")(e, -3, 15) + 3 in [0, 18]$. The leaky ReLU does not depend on $e$ ($epsilon = 0$); it is computed in
+rounding: each function approaches its limit from one side, so the rounding at the ends of the range holds for every exponent beyond them), so $e$ is clamped: $epsilon = op("clamp")(e, -3, 15) + 3 in [0, 18]$. The leaky ReLU does not depend on $e$ ($epsilon = 0$); it is computed in
 integers from the bits of the slope. The device applies the same tables to its requantized bytes.
 
 *The exponent is not a witness.* $k_x$, $k_w$, $k_o$ are public values of the statement, each proven to be the largest one by the constraints above, and

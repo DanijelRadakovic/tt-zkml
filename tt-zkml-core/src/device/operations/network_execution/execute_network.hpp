@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "device/operations/layer_execution/execute_layer.hpp"
+#include "device/operations/network_execution/activation_bank.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -53,8 +54,8 @@ struct NetworkResult {
  *
  * @param x `[M, K_0]`, FLOAT32 or BFLOAT16, TILE layout, interleaved, on device; `M`, `K_0` multiples of 32.
  * @param weights L tensors, `weights[l]` is `[K_l, N_l]` with `K_{l+1} == N_l`, same dtype as `x`, TILE layout,
- * interleaved, on device; `N_l` a multiple of 32; `K_l <= 66560`. L is at most 6 (the kernel text of the layers must
- * fit the kernel config buffer).
+ * interleaved, on device; `N_l` a multiple of 32; `K_l <= 66560`. L is at most 32 (one kernel loops over the layers; the limit
+ * is the run-time arguments of the kernels).
  * @param activations one per layer. ReLU is applied to the integer accumulator before the requantization; a table activation to the requantized
  * value (the exponent of the scaler is still chosen from the raw accumulator).
  * @param output_memory_config Memory config of all outputs. Defaults to the one of `x`.
@@ -72,11 +73,11 @@ NetworkResult execute_network(
     const std::vector<Activation>& activations,
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt,
     const std::vector<float>& leaky_slopes = {},
-    const std::optional<ttnn::Tensor>& lut_bank = std::nullopt);
+    const std::optional<ActivationBank>& lut_bank = std::nullopt);
 
 /// The lookup tables of the table activations of a network as a device tensor (UINT8, a few tiles), or nothing if no layer has one. The
 /// requantized bytes of a layer are replaced by `table[byte]` on the device; which table depends on the exponents of the forward pass.
-std::optional<ttnn::Tensor> make_activation_bank(
+std::optional<ActivationBank> make_activation_bank(
     tt::tt_metal::distributed::MeshDevice* device, const std::vector<Activation>& activations, const std::vector<float>& leaky_slopes = {});
 
 /// As above with one activation for the network: applied to every layer except the last, which has none (the convention

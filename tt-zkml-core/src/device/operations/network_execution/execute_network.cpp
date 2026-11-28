@@ -46,7 +46,7 @@ std::vector<int32_t> NetworkResult::acc_values(uint32_t l) const {
     return v;
 }
 
-std::optional<ttnn::Tensor> make_activation_bank(
+std::optional<ActivationBank> make_activation_bank(
     tt::tt_metal::distributed::MeshDevice* device, const std::vector<Activation>& activations, const std::vector<float>& leaky_slopes) {
     const LutLayout layout = LutLayout::make(activations);
     if (layout.tables == 0) {
@@ -56,7 +56,11 @@ std::optional<ttnn::Tensor> make_activation_bank(
         ttnn::Shape({32 * layout.tiles(), 32}),
         tt::tt_metal::TensorLayout(
             tt::tt_metal::DataType::UINT8, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
-    return ttnn::Tensor::from_vector(activation_bank_values(activations, leaky_slopes), spec, device);
+    TT_FATAL(device != nullptr, "make_activation_bank: no device");
+    return ActivationBank{
+        ttnn::Tensor::from_vector(activation_bank_values(activations, leaky_slopes), spec, device),
+        activations,
+        ActivationBank::bits_of(activations, leaky_slopes)};
 }
 
 NetworkResult execute_network(
@@ -65,7 +69,7 @@ NetworkResult execute_network(
     const std::vector<Activation>& activations,
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config,
     const std::vector<float>& leaky_slopes,
-    const std::optional<ttnn::Tensor>& lut_bank) {
+    const std::optional<ActivationBank>& lut_bank) {
     using Op = zkml::operations::network_execution::ExecuteNetworkOperation;
     // Checked here: the output specs are computed before the device operation validates its arguments.
     TT_FATAL(!weights.empty(), "execute_network: at least one layer is needed");
@@ -78,7 +82,15 @@ NetworkResult execute_network(
         .activations = activations,
         .output_memory_config = output_memory_config.value_or(x.memory_config()),
     };
-    const std::optional<ttnn::Tensor> lut = lut_bank.has_value() ? lut_bank : make_activation_bank(x.device(), activations, leaky_slopes);
+    TT_FATAL(x.storage_type() == ttnn::StorageType::DEVICE, "execute_network: x must be on device");
+    // A bank made by the caller must be the one of these activations and slopes: its contents are not visible to the program.
+    TT_FATAL(
+        !lut_bank.has_value() || lut_bank->matches(activations, leaky_slopes),
+        "execute_network: the lookup tables were made for other activations or slopes");
+    // A bank made here lives until the end of this call only; the commands of the device are executed in the order they are queued, so the
+    // program has read it before its memory can be written again (the same holds for any temporary input tensor).
+    const std::optional<ActivationBank> bank = lut_bank.has_value() ? lut_bank : make_activation_bank(x.device(), activations, leaky_slopes);
+    const std::optional<ttnn::Tensor> lut = bank.has_value() ? std::optional<ttnn::Tensor>(bank->tensor) : std::nullopt;
     auto outputs = ttnn::device_operation::launch<Op>(attributes, Op::tensor_args_t{x, weights, lut});
 
     NetworkResult result;

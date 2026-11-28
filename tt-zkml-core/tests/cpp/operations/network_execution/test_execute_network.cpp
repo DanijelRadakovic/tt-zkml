@@ -648,6 +648,11 @@ TEST_F(ExecuteNetwork, TableActivationsProgramCacheAndBank) {
     EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {2.0f}));
     const auto small = zkml::prim::make_activation_bank(dev(), {Activation::LeakyReLU}, {0.1f});
     EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {0.1f}, small));
+    // a bank of the right shape made for another slope, or for another activation with as many tables, is refused too (audit round 5)
+    const auto other_slope = zkml::prim::make_activation_bank(dev(), acts, {0.2f});
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {0.1f}, other_slope));
+    const auto other_kind = zkml::prim::make_activation_bank(dev(), {Activation::LeakyReLU, Activation::Tanh}, {0.1f});
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {0.1f}, other_kind));
 }
 
 TEST_F(ExecuteNetworkBf16, TableActivations) {

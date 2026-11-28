@@ -12,11 +12,13 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <vector>
 
 #include "common/activation.hpp"
+#include "ttnn/tensor/tensor.hpp"
 #include "device/operations/layer_execution/execute_layer.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
 
@@ -105,5 +107,27 @@ inline std::vector<uint8_t> activation_bank_values(const std::vector<Activation>
     }
     return values;
 }
+
+/// The bank on the device together with what it was built for, so that it cannot be used for other activations or slopes by mistake.
+struct ActivationBank {
+    ttnn::Tensor tensor;
+    std::vector<Activation> activations;
+    std::vector<uint32_t> slope_bits;  // per layer: the bits of the slope of a leaky ReLU, 0 for the other layers
+
+    /// The slope bits `activation_bank_values` uses for these layers.
+    static std::vector<uint32_t> bits_of(const std::vector<Activation>& activations, const std::vector<float>& slopes) {
+        std::vector<uint32_t> bits(activations.size(), 0);
+        for (size_t l = 0; l < activations.size(); l++) {
+            if (activations[l] == Activation::LeakyReLU && l < slopes.size()) {
+                std::memcpy(&bits[l], &slopes[l], sizeof(uint32_t));
+            }
+        }
+        return bits;
+    }
+
+    bool matches(const std::vector<Activation>& acts, const std::vector<float>& slopes) const {
+        return activations == acts && slope_bits == bits_of(acts, slopes);
+    }
+};
 
 }  // namespace zkml::prim

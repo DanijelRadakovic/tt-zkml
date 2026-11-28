@@ -153,7 +153,10 @@ class Layer:
     leaky_slope: float = 0.01  # the slope of "leaky_relu", in [0, 1]
 
     def _activation_id(self) -> int:
-        if self.activation not in ACTIVATIONS:
+        # `relu` is the third field: Layer(64, 64, "tanh") would otherwise set relu="tanh" (true) and mean a ReLU
+        if not isinstance(self.relu, bool):
+            raise TypeError("relu must be a bool; name the activation with activation=...")
+        if not isinstance(self.activation, str) or self.activation not in ACTIVATIONS:
             raise ValueError(f"activation must be one of {sorted(ACTIVATIONS)}")
         if self.relu and self.activation not in ("none", "relu"):
             raise ValueError("relu=True cannot be combined with another activation")

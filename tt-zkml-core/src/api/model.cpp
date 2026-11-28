@@ -93,7 +93,7 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype) :
     }
     // the lookup tables of the table activations go to the device once
     if (auto bank = zkml::prim::make_activation_bank(mesh_.get(), activations_of(layers_), slopes_of(layers_))) {
-        lut_.push_back(std::move(*bank));
+        lut_.push_back(std::move(bank->tensor));
     }
 }
 
@@ -129,7 +129,16 @@ Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
     }
     ttnn::Tensor tx = ttnn::Tensor::from_vector(x, matrix_spec(batch, in, dtype_), mesh_.get());
     const auto r = zkml::prim::execute_network(
-        tx, weights_, activations_of(layers_), std::nullopt, slopes_of(layers_), lut_.empty() ? std::nullopt : std::optional<ttnn::Tensor>(lut_.front()));
+        tx,
+        weights_,
+        activations_of(layers_),
+        std::nullopt,
+        slopes_of(layers_),
+        lut_.empty() ? std::nullopt
+                     : std::optional<zkml::prim::ActivationBank>(zkml::prim::ActivationBank{
+                           lut_.front(),
+                           activations_of(layers_),
+                           zkml::prim::ActivationBank::bits_of(activations_of(layers_), slopes_of(layers_))}));
 
     Trace t;
     t.batch = batch;

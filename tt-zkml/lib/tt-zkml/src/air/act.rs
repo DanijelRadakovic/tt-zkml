@@ -34,10 +34,8 @@ pub fn leaky_negative(mag: u32, slope: f32) -> i32 {
     let bits = slope.to_bits();
     let (exp, frac) = ((bits >> 23) & 0xff, bits & 0x007f_ffff);
     let m = if exp == 0 { frac } else { frac | 0x0080_0000 } as u64;
-    let sh = 150 - exp.max(1); // at least 23 for a slope of at most 1
-    if sh >= 63 {
-        return 0;
-    }
+    // at least 23 for a slope of at most 1; a slope that is not valid (above 2^24, infinite, NaN) is not multiplied at all
+    let Some(sh) = 150u32.checked_sub(exp.max(1)).filter(|sh| (1..63).contains(sh)) else { return 0 };
     let v = mag as u64 * m;
     -(((v + (1u64 << (sh - 1)) - 1 + ((v >> sh) & 1)) >> sh) as i32)
 }
@@ -73,10 +71,10 @@ impl Activation {
         if self.generated().is_some() { exponent_index(e) } else { 0 }
     }
 
-    /// Table `index` of a table activation: `T[r + 127]`.
+    /// Table `index` of a table activation: `T[r + 127]`. `None` for a leaky ReLU whose slope is not valid.
     pub fn table(&self, index: usize) -> Option<[i8; TABLE_LEN]> {
         match self {
-            Activation::LeakyRelu(slope) if index == 0 => {
+            Activation::LeakyRelu(slope) if index == 0 && self.validate().is_ok() => {
                 let mut t = [0i8; TABLE_LEN];
                 for r in -127i32..=127 {
                     t[(r + 127) as usize] = if r >= 0 { r } else { leaky_negative(r.unsigned_abs(), *slope) } as i8;

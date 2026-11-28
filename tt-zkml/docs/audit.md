@@ -333,11 +333,11 @@ Not hidden: each proof opens every model column at 64 points of the extended dom
 so a weight tensor of `2^a` rows is determined after about `2^a / 68` proofs of that model (any tensor of at most 64 rows after one proof), and fewer in
 practice, because the trace repeats the same values. The commitment means "the verifier does not need the weights", not "the weights are secret".
 
-## 10. The table activations (added after round 4; not independently audited)
+## 10. The table activations (added after round 4; audited in round 5, section 11)
 
 Sigmoid, tanh, swish, gelu and leaky ReLU were added as lookup tables on the requantized int8 value of a layer (`air/act.rs`, section 7 of
-`lib/tt-zkml/docs/zk-circuits.pdf`). **No independent reviewer has looked at this part.** It was written and tested by the author of the
-change in one session; the findings of rounds 1 and 2 are the reason to say so plainly. What follows is what was added and what was checked.
+`lib/tt-zkml/docs/zk-circuits.pdf`). This section is the author's own description, written before any review; section 11 is the independent
+review of it (round 5) and what it changed.
 
 ### 10.1 What changed in the circuit
 
@@ -385,8 +385,82 @@ Nothing in the audited parts was edited except: `RqCols` gets the optional last 
 
 ### 10.4 Open
 
-* No independent review; no review of the device kernel beyond the bit-exact tests.
-* The stabilisation of the tables outside `[-3, 15]` is checked numerically only for `-40 <= e < 90`.
+* (Closed by round 5: an independent review of the circuit and of the device kernel, and the argument for the tables outside `[-3, 15]`.)
 * Accuracy is not a soundness matter but is worth knowing: the value in front of a table activation has 7 bits for the whole range of the
   accumulators. On random networks the mean error of the dequantized output against the float network was 0.5-4% of the output range, but single
   outputs of a three-layer tanh network were off by more than the range of the function.
+
+## 11. Round 5: the table activations and the changes around them
+
+Scope: commit `51563bf` against `2a0af33` (the table activations: device kernel, host code, C ABI, Python and Rust bindings, witness, circuit,
+verifier). Method as in the earlier rounds: two independent reviewers (fresh agents that were given the code and the questions, not the author's
+conclusions), one on the circuit and the verifier working on a private copy with mutation testing, one on the device kernel, the tables and the
+bindings with its own host reference and the device; plus the author's own pass. The reviewers were told to try to break section 10.
+
+### 11.1 Result
+
+**No way was found to make the verifier accept a wrong activation output, and no device result differed from an independent reference.** One
+false acceptance was confirmed, outside the circuit (R5-1). Everything found is fixed; the fixes are listed with their tests.
+
+| Id | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| R5-1 | medium, confirmed | A model commitment JSON written before the activations (`"relu": true`) was read without an error as a model with **no** activation: unknown fields were ignored and `activation` had a default. The Merkle root does not bind activations, so a proof of the same weights without the ReLU verified against the verifier's old commitment file. | `Layer` and `ModelCommitment` refuse unknown fields; `activation` has no default. (`model.json` keeps reading `"relu": true`, explicitly.) | `review_act::r3`, `proof::tests::a_model_commitment_depends_on_the_model_only` |
+| R5-2 | low, confirmed | Python: `Layer(64, 64, "tanh")` set the third field `relu` to a true value and meant a ReLU. | a non-bool `relu` is a `TypeError` | `test_basic.py::test_table_activations` |
+| R5-3 | low, confirmed from source | `execute_network` accepted a caller-made table bank of the right shape made for other activations or slopes (not reachable through `Model`, the C ABI, Python or Rust). | the bank carries its activations and slope bits; a mismatch is refused | `ExecuteNetwork.TableActivationsProgramCacheAndBank` |
+| R5-4 | low, theoretical (never reproduced) | The pack RISC-V read bytes written by the packer without invalidating its (non-coherent, 4-line) L1 data cache, and its last table stores were not ordered against the push that releases the consumer. | `fence` after `tensix_sync`; the last word is read back | all device suites; no timing change measured |
+| R5-5 | low, argued | `leaky_negative` underflowed (`150 - exp`) for slopes that are not valid (NaN, infinite, above 2^24): a panic in debug builds. Not reachable from `verify` (validation comes first), reachable through the public `Activation::table` / `apply` on the prover's side. | checked subtraction; an invalid slope has no table | `review_act::r5` |
+| R5-6 | info | `-0.0` was a valid slope: the same function as `0.0` with another model id. | refused (Rust and C++) | `review_act::r5`, `spec::activation_tests` |
+| R5-7 | info | `execute_network` built the bank before validating `x`; a stale comment said "at most 6 layers". | validated first; comment corrected | |
+
+Test gaps found by mutation (the code was right, but a wrong version passed every test): the padding rows of an `ActTable` holding a non-table row
+(a real hole if it were so); the activation lookup missing in Zero mode (caught only by the row check, by no proof-level test); `Act` lookups
+missing from the lookup budget. Closed by `review_act::r6` and `r1`; each of the three mutants now fails a test.
+
+### 11.2 What the reviewers established independently
+
+Circuit and verifier:
+
+* `t = T_eidx[out]` is enforced on every row in Zero, Left and Right mode, for intermediate layers and for the public output; another exponent,
+  another activation, another layer's leaky table (ids `16 + layer` and `2..5` do not collide), a shared table at another layer's exponent with the
+  multiplicities rebooked (`review_act::r2`), and the padding rows of a table give no usable tuple.
+* The exponent index is pinned. `ko`, `kw`, `kx` are each unique for a given witness (the "largest" hit at one exponent contradicts the bound at its
+  neighbours; 127 is forced exactly for an all-zero tensor), `spec::validate` leaves no second spelling, the arithmetic is in `i64`. Where the chain
+  is meaningless (after an all-zero layer without a reset) every value is 0 and `T[0]` does not depend on the exponent.
+* The `Act` relation has its own random elements; only `ActTable` yields into it; negative values are encoded the same way on both sides.
+* The activation id and the slope bits are in the transcript, in the model id and in the verifier's comparison; no panic in `verify` for NaN,
+  infinite, out-of-range or subnormal slopes; the bincode encoding is canonical; a slope survives its JSON spelling bit for bit (the author checked
+  all 1,065,353,217 floats in `[0, 1]`).
+* No regression for networks without table activations: every addition is guarded, `RqCols` indices and the order of the lookups are unchanged, the
+  28 earlier audit tests pass, the constants still depend on the architecture and the batch only.
+* 11 mutants of the new code: 9 killed by existing tests, 2 survived (now killed, see above).
+
+Device, tables and bindings:
+
+* About 190 forward passes on the device against the reviewer's own reference (its own tables from mpmath, its own quantizer and requantizer, an
+  exact-rational leaky ReLU), comparing scalers, accumulators, output bytes and the exponent of the output: 0 mismatches. This covers 32 layers, both
+  requantizer paths, output ring wrap, f32 and bf16, zero and subnormal and 1e±30 inputs (exponents from -99 to 526, clamped on both sides),
+  per-layer weight scales that would expose a stale scaler read-back, six slopes on one cached program and two live models with different slopes.
+* `tensix_sync()` after `tile_regs_release()` is sufficient to see the packer's bytes (from the LLK and the ISA documentation); the address
+  computation, the table buffer and its polling, the program cache and the kernel globals are right.
+* All 19,380 table entries recomputed independently by both reviewers (120 and 160 digits, other formulas): no mismatch; the closest approach to a
+  rounding tie is 2.5e-6. The leaky ReLU in integers equals exact rational round-half-to-even for more than 80,000 slopes including ties, subnormals
+  and one ulp below 1.
+* Struct layouts and the ABI version agree between the C header, the Python ctypes structs and the Rust `repr(C)` structs.
+
+The tables outside `[-3, 15]` (the exponent of an adversarial model can be anywhere in about `[-9000, 16000]`): checked numerically for
+`-200 .. 329` and at `-300` and `-9000`, and it holds for every exponent by monotonicity. Below the range `|x|` only grows, each function moves monotonically
+towards its limit (`128`, clamped to 127; `r`; `0`), and the value at `e = -3` already rounds to the limit. Above the range `x -> 0`: `128 s(x) -> 64`
+and `128 tanh(x) -> 0` monotonically; swish and gelu are `r/2 + d` with `d` of a fixed sign (that of `r * x`, positive) decreasing to 0, so an odd `r`
+never reaches its tie and the rounding at `e = 15` holds for every larger exponent.
+
+### 11.3 Left open
+
+* Theoretical only: the two orderings of R5-4 rest on the ISA text, not on a reproduction; they are now made explicit either way.
+* Not reviewed: stwo itself; watcher / profiler builds of the kernel; more than one device or another core; NaN / infinite inputs with table
+  activations on the device (the prover refuses non-finite floats); requantization components with more rows than a table (over 8192 rows) and
+  networks near 64 layers were not exercised by the circuit reviewer.
+* A C client compiled against the version 1 header gets no error unless it calls `ttzk_abi_version()` (Python and Rust check it).
+* The host model of the C++ device tests takes its tables from the same header as the device; the independent check of the tables is the
+  long-double / mpmath recomputation, not those tests.
+* Accuracy (section 10.4) is unchanged: it is a property of the quantization, not of the proof.
+

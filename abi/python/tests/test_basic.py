@@ -121,6 +121,8 @@ class OnDevice(unittest.TestCase):
             tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="softmax")])
         with self.assertRaises(ValueError):
             tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, relu=True, activation="tanh")])
+        with self.assertRaises(TypeError):  # the third positional argument is `relu`, not the activation
+            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, "tanh")])
         with self.assertRaises(tt_zkml.TtZkmlError):
             tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="leaky_relu", leaky_slope=2.0)])
 

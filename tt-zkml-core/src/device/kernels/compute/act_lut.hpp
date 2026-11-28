@@ -16,11 +16,17 @@
 //     a transcendental function on the device.
 //
 // Between a pack and the read of its bytes the RISC-V waits for the Tensix (`tensix_sync`): the pack thread has, by then, issued the instructions
-// that release the DST half, which themselves wait for the packer to finish writing.
+// that release the DST half, which themselves wait for the packer to finish writing. Two more orderings are made explicit (audit round 5; neither
+// was ever observed to fail): the RISC-V's small L1 data cache is not coherent with writes of the packer, so it is invalidated before such bytes are
+// read (the same addresses are read again a layer or two later); and the last stores of the table pass are read back before the function returns,
+// so that they have reached L1 before the push that releases the consumer is issued (stores to L1 and to the Tensix instruction buffer are not
+// ordered against each other).
 
 #pragma once
 
 #include <cstdint>
+
+#include "internal/tt-1xx/cache.h"
 
 namespace zkml::act {
 
@@ -43,6 +49,7 @@ inline uint8_t* reserved_bytes(uint32_t cb) {
 // The exponent k of the fp32 scaler tile `2^k` just packed to `cb` and not yet pushed.
 inline void note_scaler(uint32_t cb) {
     ckernel::tensix_sync();
+    invalidate_l1_cache();
     const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(reserved_bytes(cb));
     state.last = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
 }
@@ -87,6 +94,7 @@ inline void apply(uint32_t cb, uint32_t tiles) {
         return;
     }
     ckernel::tensix_sync();
+    invalidate_l1_cache();
     uint8_t* p = reserved_bytes(cb);
     const uint32_t n = tiles * (static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift);
     for (uint32_t i = 0; i < n; i += 4) {
@@ -95,6 +103,11 @@ inline void apply(uint32_t cb, uint32_t tiles) {
         p[i + 1] = b;
         p[i + 2] = c;
         p[i + 3] = d;
+    }
+    // read the last word back: the stores above are in L1 before the caller issues the push
+    if (n != 0) {
+        const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(p + n - 4);
+        [[maybe_unused]] const uint32_t settled = *last;
     }
 }
 

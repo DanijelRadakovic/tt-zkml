@@ -99,12 +99,15 @@ impl Dtype {
 pub use crate::air::spec::Activation;
 
 /// A fully connected layer `y = activation(x @ W)`, `W` of shape `[in_features, out_features]`.
+///
+/// Unknown fields are an error when a layer is read (a commitment written before the activations had `"relu": true`, which must not be read as "no
+/// activation").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layer {
     pub in_features: u32,
     pub out_features: u32,
     /// None, ReLU (exact, on the accumulator) or a table activation on the requantized int8 output (sigmoid, tanh, swish, gelu, leaky ReLU).
-    #[serde(default)]
     pub activation: Activation,
 }
 
