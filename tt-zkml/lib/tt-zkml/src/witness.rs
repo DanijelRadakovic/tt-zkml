@@ -8,7 +8,7 @@
 //! The floats are the values the device quantizes: for a bf16 model the f32 values rounded to bf16. In the proof they are public inputs
 //! ([`PublicInputs`]): the verifier supplies them, and the constraints tie every quantized value to its float.
 
-use crate::air::spec::{self, LayerSpec, QMAX, SpecError, activate, choose_ko, exponent_of, pot_exponent};
+use crate::air::spec::{self, Activation, LayerSpec, QMAX, SpecError, activate, choose_ko, exponent_of, exponents, pot_exponent};
 use crate::device::{Dtype, Layer, Trace};
 use crate::modelfile::ModelFile;
 use crate::proof::{ModelCommitment, ProveError};
@@ -81,8 +81,18 @@ pub struct NetworkWitness {
     pub q_w: Vec<Vec<i32>>,
     /// The accumulators of each layer, `[m, n]`.
     pub acc: Vec<Vec<i32>>,
-    /// The output of each layer (`relu?(requant(acc))`), `[m, n]`: the quantized input of the next layer; the last one is the output of the network.
+    /// The requantized values of each layer (`requant(relu?(acc))`), `[m, n]`: what a table activation is applied to. Without a table activation
+    /// they are the output of the layer (the same values as `out`).
+    pub pre: Vec<Vec<i32>>,
+    /// The output of each layer (`pre`, or `T[pre]` with a table activation), `[m, n]`: the quantized input of the next layer; the last one is the
+    /// output of the network.
     pub out: Vec<Vec<i32>>,
+}
+
+/// The table activation of every requantized value of a layer at the exponent `e` (the values themselves without one). A value outside the int8 range
+/// (only a forged witness has one) is kept as it is.
+fn apply_activation(act: &Activation, e: i64, pre: &[i32]) -> Vec<i32> {
+    pre.iter().map(|&r| act.apply(e, r).unwrap_or(r)).collect()
 }
 
 /// The reference matmul `[m, k] @ [k, n]` of int8 values in int32.
@@ -158,7 +168,7 @@ impl NetworkWitness {
     /// The public inputs of this witness: the commitment of its model (the floats the device saw, already rounded to the dtype, so the dtype is
     /// irrelevant here) and its input.
     pub fn public_inputs(&self) -> PublicInputs {
-        let layers = self.specs.iter().map(|s| Layer { in_features: s.k as u32, out_features: s.n as u32, relu: s.relu }).collect();
+        let layers = self.specs.iter().map(|s| Layer { in_features: s.k as u32, out_features: s.n as u32, activation: s.act }).collect();
         let model = ModelCommitment::from_floats(Dtype::F32, layers, &self.w_float).expect("the weights of a witness have the shapes of its layers");
         PublicInputs { model, input: self.x0_float.clone() }
     }
@@ -171,26 +181,37 @@ impl NetworkWitness {
     /// Runs the network on the CPU the way the device does: the PoT quantization of the floats, integer layers, the exponent the device would choose.
     /// `relu[l]` says whether layer `l` has a ReLU.
     pub fn simulate(m: usize, dims: &[usize], relu: &[bool], x: &[f32], w: &[Vec<f32>], dtype: Dtype) -> Result<Self, WitnessError> {
+        let acts: Vec<Activation> = relu.iter().map(|&r| r.into()).collect();
+        Self::simulate_with(m, dims, &acts, x, w, dtype)
+    }
+
+    /// As [`NetworkWitness::simulate`] with any activation per layer.
+    pub fn simulate_with(m: usize, dims: &[usize], acts: &[Activation], x: &[f32], w: &[Vec<f32>], dtype: Dtype) -> Result<Self, WitnessError> {
         let x0_float = effective(x, dtype);
         let w_float: Vec<Vec<f32>> = w.iter().map(|v| effective(v, dtype)).collect();
         let kx = pot_exponent(absmax(&x0_float));
         let q_x0: Vec<i32> = x0_float.iter().map(|&v| quantize(v, 2f32.powi(kx), Dtype::F32)).collect();
         let mut specs = Vec::new();
-        let (mut q_w, mut acc, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut q_w, mut acc, mut pre, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut cur = q_x0.clone();
+        let mut e_in = kx as i64;
         for l in 0..dims.len() - 1 {
             let (k, n) = (dims[l], dims[l + 1]);
             let kw = pot_exponent(absmax(&w_float[l]));
             let qw: Vec<i32> = w_float[l].iter().map(|&v| quantize(v, 2f32.powi(kw), Dtype::F32)).collect();
             let a = matmul(m, k, n, &cur, &qw);
-            let spec = LayerSpec { m, k, n, relu: relu[l], ko: choose_ko(&a), kw, kx };
-            cur = a.iter().map(|&v| activate(v, &spec)).collect();
+            let spec = LayerSpec { m, k, n, act: acts[l], ko: choose_ko(&a), kw, kx };
+            let r: Vec<i32> = a.iter().map(|&v| activate(v, &spec)).collect();
+            let e = e_in + spec.kw as i64 + spec.ko as i64;
+            cur = apply_activation(&spec.act, e, &r);
+            e_in = spec.act.output_exponent(e);
             specs.push(spec);
             q_w.push(qw);
             acc.push(a);
+            pre.push(r);
             out.push(cur.clone());
         }
-        Ok(Self { specs, x0_float, w_float, q_x0, q_w, acc, out })
+        Ok(Self { specs, x0_float, w_float, q_x0, q_w, acc, pre, out })
     }
 
     /// Rebuilds the witness of a device forward pass from the model, the float input and the device trace.
@@ -216,20 +237,22 @@ impl NetworkWitness {
         let kx = exponent_of(trace.scaler_x).ok_or_else(|| WitnessError::Trace(format!("scaler_x {} is not a power of two", trace.scaler_x)))?;
         let q_x0 = x0_float.iter().map(|&v| quantize(v, trace.scaler_x, Dtype::F32)).collect();
         let mut specs = Vec::new();
-        let (mut w_float, mut q_w, mut acc, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut w_float, mut q_w, mut acc, mut pre) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (l, (layer, lt)) in layers.iter().zip(&trace.layers).enumerate() {
             let ko = exponent_of(lt.scaler_out).ok_or_else(|| WitnessError::Trace(format!("layer {l}: scaler_out {} is not a power of two", lt.scaler_out)))?;
             let kw = exponent_of(lt.scaler_w).ok_or_else(|| WitnessError::Trace(format!("layer {l}: scaler_w {} is not a power of two", lt.scaler_w)))?;
-            let spec = LayerSpec { m, k: layer.in_features as usize, n: layer.out_features as usize, relu: layer.relu, ko, kw, kx };
+            let spec = LayerSpec { m, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko, kw, kx };
             let wf = effective(&model.weights[l], model.dtype);
             q_w.push(wf.iter().map(|&v| quantize(v, lt.scaler_w, Dtype::F32)).collect::<Vec<_>>());
             w_float.push(wf);
             let a = lt.acc_values();
-            out.push(a.iter().map(|&v| activate(v, &spec)).collect::<Vec<_>>());
+            pre.push(a.iter().map(|&v| activate(v, &spec)).collect::<Vec<_>>());
             acc.push(a);
             specs.push(spec);
         }
-        let w = Self { specs, x0_float, w_float, q_x0, q_w, acc, out };
+        // the table activations, at the exponents that follow from the device's scalers
+        let out = specs.iter().zip(exponents(&specs)).zip(&pre).map(|((s, (e, _)), r)| apply_activation(&s.act, e, r)).collect();
+        let w = Self { specs, x0_float, w_float, q_x0, q_w, acc, pre, out };
         // the CPU's requantization must reproduce the device's output
         let device_out = trace.output_values();
         if let Some(index) = device_out.iter().zip(w.output()).position(|(d, c)| d != c).or((device_out.len() != w.output().len()).then_some(0)) {
@@ -270,9 +293,10 @@ impl NetworkWitness {
     pub fn check(&self) -> Result<(), WitnessError> {
         spec::validate(&self.specs)?;
         let l_count = self.specs.len();
-        if self.q_w.len() != l_count || self.acc.len() != l_count || self.out.len() != l_count {
-            return Err(WitnessError::Size { what: "layers".into(), expected: l_count, found: self.q_w.len().min(self.acc.len()).min(self.out.len()) });
+        if self.q_w.len() != l_count || self.acc.len() != l_count || self.out.len() != l_count || self.pre.len() != l_count {
+            return Err(WitnessError::Size { what: "layers".into(), expected: l_count, found: self.q_w.len().min(self.acc.len()).min(self.out.len()).min(self.pre.len()) });
         }
+        let exps = exponents(&self.specs);
         let size = |what: String, expected: usize, found: usize| if expected == found { Ok(()) } else { Err(WitnessError::Size { what, expected, found }) };
         let range = |what: String, values: &[i32]| match values.iter().position(|v| v.abs() > QMAX) {
             Some(index) => Err(WitnessError::Range { what, index, value: values[index] }),
@@ -294,8 +318,14 @@ impl NetworkWitness {
             if let Some(index) = expected.iter().zip(&self.acc[l]).position(|(e, a)| e != a) {
                 return Err(WitnessError::Accumulator { layer: l, index, expected: expected[index], found: self.acc[l][index] });
             }
-            if let Some(index) = self.acc[l].iter().zip(&self.out[l]).position(|(&a, &o)| activate(a, s) != o) {
-                return Err(WitnessError::Output { layer: l, index, expected: activate(self.acc[l][index], s), found: self.out[l][index] });
+            // out = T[requant(relu?(acc))] at the exponent of the layer (T is the identity without a table activation)
+            let output = |a: i32| s.act.apply(exps[l].0, activate(a, s)).unwrap_or(i32::MAX);
+            if let Some(index) = self.acc[l].iter().zip(&self.out[l]).position(|(&a, &o)| output(a) != o) {
+                return Err(WitnessError::Output { layer: l, index, expected: output(self.acc[l][index]), found: self.out[l][index] });
+            }
+            size(format!("pre[{l}]"), s.m * s.n, self.pre[l].len())?;
+            if let Some(index) = self.acc[l].iter().zip(&self.pre[l]).position(|(&a, &r)| activate(a, s) != r) {
+                return Err(WitnessError::Output { layer: l, index, expected: activate(self.acc[l][index], s), found: self.pre[l][index] });
             }
             let ko = choose_ko(&self.acc[l]);
             if ko != s.ko {
@@ -326,6 +356,60 @@ pub(crate) mod tests {
         let x = floats(m * dims[0], seed, -2.0, 2.0);
         let w: Vec<Vec<f32>> = (0..dims.len() - 1).map(|l| floats(dims[l] * dims[l + 1], seed + 1 + l as u32, -1.0, 1.0)).collect();
         NetworkWitness::simulate(m, dims, relu, &x, &w, Dtype::F32).unwrap()
+    }
+
+    /// As [`network`] with any activation per layer.
+    pub fn network_with(m: usize, dims: &[usize], acts: &[Activation], seed: u32) -> NetworkWitness {
+        let x = floats(m * dims[0], seed, -2.0, 2.0);
+        let w: Vec<Vec<f32>> = (0..dims.len() - 1).map(|l| floats(dims[l] * dims[l + 1], seed + 1 + l as u32, -1.0, 1.0)).collect();
+        NetworkWitness::simulate_with(m, dims, acts, &x, &w, Dtype::F32).unwrap()
+    }
+
+    /// Recomputes the layers from `from` on honestly from the (possibly forged) output of the layer before: what a prover does that cheats in one
+    /// place only.
+    pub fn recompute_from(w: &mut NetworkWitness, from: usize) {
+        for l in from..w.specs.len() {
+            let s = w.specs[l];
+            let acc = matmul(s.m, s.k, s.n, w.x(l), &w.q_w[l]);
+            w.specs[l].ko = choose_ko(&acc);
+            let e = exponents(&w.specs)[l].0;
+            let spec = w.specs[l];
+            w.pre[l] = acc.iter().map(|&a| activate(a, &spec)).collect();
+            w.out[l] = apply_activation(&spec.act, e, &w.pre[l]);
+            w.acc[l] = acc;
+        }
+    }
+
+    pub const TABLE_ACTIVATIONS: [Activation; 5] = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1)];
+
+    #[test]
+    fn table_activations_are_applied_to_the_requantized_values() {
+        for act in TABLE_ACTIVATIONS {
+            let w = network_with(4, &[8, 16, 8], &[act, act], 3);
+            w.check().unwrap();
+            let exps = exponents(&w.specs);
+            for l in 0..2 {
+                assert_ne!(w.pre[l], w.out[l], "{act:?}");
+                for (r, o) in w.pre[l].iter().zip(&w.out[l]) {
+                    assert_eq!(act.apply(exps[l].0, *r), Some(*o));
+                }
+            }
+            // the next layer reads the activated values
+            assert_eq!(w.acc[1], matmul(4, 16, 8, &w.out[0], &w.q_w[1]));
+            // forged: an output that is not the table entry, a requantized value that is not the requantization
+            let mut forged = w.clone();
+            forged.out[0][3] += 1;
+            assert!(matches!(forged.check(), Err(WitnessError::Output { layer: 0, .. } | WitnessError::Range { .. } | WitnessError::Accumulator { .. })));
+            let mut forged = w.clone();
+            forged.pre[1][2] += 1;
+            assert!(matches!(forged.check(), Err(WitnessError::Output { layer: 1, index: 2, .. })));
+            let mut forged = w.clone();
+            forged.specs[0].act = Activation::None;
+            assert!(forged.check().is_err());
+        }
+        // without a table activation the requantized values are the output
+        let w = network(4, &[8, 16, 8], &[true, false], 3);
+        assert_eq!(w.pre, w.out);
     }
 
     #[test]

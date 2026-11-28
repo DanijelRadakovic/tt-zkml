@@ -123,7 +123,11 @@ ttzk_status ttzk_model_create(ttzk_device* device, const ttzk_layer* layers, siz
     return guarded([&] {
         std::vector<zkml::LayerSpec> specs;
         for (size_t l = 0; l < n_layers; l++) {
-            specs.push_back({layers[l].in_features, layers[l].out_features, layers[l].relu != 0});
+            if (layers[l].activation > TTZK_ACT_LEAKY_RELU) {
+                throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
+            }
+            specs.push_back(
+                {layers[l].in_features, layers[l].out_features, static_cast<zkml::Activation>(layers[l].activation), layers[l].leaky_slope});
         }
         auto m = std::unique_ptr<ttzk_model>(
             new ttzk_model{zkml::Model(*device->device, std::move(specs), dtype == TTZK_FLOAT32 ? zkml::DataType::Float32 : zkml::DataType::BFloat16)});
@@ -191,6 +195,7 @@ ttzk_status ttzk_trace_get_info(const ttzk_trace* trace, ttzk_trace_info* out_in
     out_info->in_features = trace->trace.in_features;
     out_info->layers = trace->trace.layers();
     out_info->scaler_x = trace->trace.scaler_x;
+    out_info->output_exponent = trace->trace.output_exponent;
     return TTZK_OK;
 }
 

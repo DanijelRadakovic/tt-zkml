@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /** Version of this ABI (not of the library). */
-#define TTZK_ABI_VERSION 1u
+#define TTZK_ABI_VERSION 2u
 
 typedef enum ttzk_status {
     TTZK_OK = 0,
@@ -72,11 +72,27 @@ typedef enum ttzk_dtype {
     TTZK_BFLOAT16 = 1 /**< the input and the weights are stored as bf16 on the device (rounded to nearest even) */
 } ttzk_dtype;
 
-/** A fully connected layer `y = x @ W` with `W` of shape `[in_features, out_features]`. Sizes are multiples of 32. */
+/**
+ * The activation of a layer. ReLU is exact on the integer accumulator (before the requantization). The others are lookup tables on the requantized
+ * int8 output `r` of the layer, which stands for the real `x = r * 2^-e`: `out = round_half_even(f(x) * 2^e_out)`, with `e_out = 7` for the sigmoid
+ * and the tanh and `e_out = e` for the others.
+ */
+typedef enum ttzk_activation {
+    TTZK_ACT_NONE = 0,
+    TTZK_ACT_RELU = 1,
+    TTZK_ACT_SIGMOID = 2,
+    TTZK_ACT_TANH = 3,
+    TTZK_ACT_SWISH = 4,     /**< x * sigmoid(x) (SiLU) */
+    TTZK_ACT_GELU = 5,      /**< 0.5 x (1 + tanh(0.7978845608 x (1 + 0.044715 x^2))) */
+    TTZK_ACT_LEAKY_RELU = 6 /**< x for x >= 0, leaky_slope * x otherwise */
+} ttzk_activation;
+
+/** A fully connected layer `y = activation(x @ W)` with `W` of shape `[in_features, out_features]`. Sizes are multiples of 32. */
 typedef struct ttzk_layer {
     uint32_t in_features;
     uint32_t out_features;
-    uint32_t relu; /**< 1: ReLU on the accumulator (before the requantization), 0: none */
+    uint32_t activation; /**< a `ttzk_activation` */
+    float leaky_slope;   /**< the slope of TTZK_ACT_LEAKY_RELU, in [0, 1]; ignored for the other activations */
 } ttzk_layer;
 
 /** Opens device `id` (0 for the first). */
@@ -106,7 +122,8 @@ typedef struct ttzk_trace_info {
     uint32_t batch;
     uint32_t in_features;
     uint32_t layers;
-    float scaler_x; /**< 2^kx, the quantization scaler of the input */
+    float scaler_x;          /**< 2^kx, the quantization scaler of the input */
+    int32_t output_exponent; /**< an output value v stands for the real v * 2^-output_exponent */
 } ttzk_trace_info;
 
 /** The values of one layer of a trace. The pointer stays valid until the trace is destroyed. */

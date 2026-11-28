@@ -100,6 +100,30 @@ class OnDevice(unittest.TestCase):
         self.assertEqual(len(t.acc(0)), 64 * 128)
         self.assertEqual(t.output, again.output)  # deterministic
 
+    def test_table_activations(self):
+        rng = random.Random(3)
+        layers = [
+            tt_zkml.Layer(64, 64, activation="gelu"),
+            tt_zkml.Layer(64, 32, activation="leaky_relu", leaky_slope=0.2),
+            tt_zkml.Layer(32, 32, activation="tanh"),
+        ]
+        ws = [[rng.uniform(-1, 1) for _ in range(l.in_features * l.out_features)] for l in layers]
+        x = [rng.uniform(-2, 2) for _ in range(32 * 64)]
+        with tt_zkml.Model(self.dev, layers, dtype="f32") as model:
+            model.load_parameters(ws)
+            t = model.forward(x, 32)
+        self.assertEqual(t.output_exponent, 7)  # a tanh output is in units of 1/128
+        values = t.dequantized_output()
+        self.assertEqual(len(values), 32 * 32)
+        self.assertTrue(all(-1.0 < v < 1.0 for v in values))
+        self.assertTrue(any(v < 0 for v in values) and any(v > 0 for v in values))
+        with self.assertRaises(ValueError):
+            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="softmax")])
+        with self.assertRaises(ValueError):
+            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, relu=True, activation="tanh")])
+        with self.assertRaises(tt_zkml.TtZkmlError):
+            tt_zkml.Model(self.dev, [tt_zkml.Layer(32, 32, activation="leaky_relu", leaky_slope=2.0)])
+
     def test_bad_chain(self):
         with self.assertRaises(tt_zkml.TtZkmlError):
             tt_zkml.Model(self.dev, [tt_zkml.Layer(64, 128), tt_zkml.Layer(64, 32)])

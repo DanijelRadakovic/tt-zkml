@@ -4,7 +4,9 @@
 //!
 //! ```text
 //! model/
-//!   model.json     {"dtype": "bf16", "layers": [{"in": 64, "out": 128, "relu": true, "weights": "w0.f32"}, ...]}
+//!   model.json     {"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}
+//!                  "activation": "none" (default), "relu", "sigmoid", "tanh", "swish", "gelu" or {"leaky_relu": 0.01}
+//!                  ("relu": true is still read, as "activation": "relu")
 //!   w0.f32 ...     the W of a layer, [in, out] row-major, little-endian f32
 //! ```
 //!
@@ -15,7 +17,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::{Dtype, Layer};
+use crate::device::{Activation, Dtype, Layer};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LayerEntry {
@@ -23,8 +25,11 @@ pub struct LayerEntry {
     pub in_features: u32,
     #[serde(rename = "out")]
     pub out_features: u32,
-    #[serde(default)]
+    /// Older spelling of `"activation": "relu"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relu: bool,
+    #[serde(default)]
+    pub activation: Activation,
     /// File name of the weights, relative to the model directory.
     pub weights: String,
 }
@@ -95,7 +100,12 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
         if w.len() != want {
             return Err(format!("layer {i}: {} has {} values, expected {} ({} x {})", l.weights, w.len(), want, l.in_features, l.out_features));
         }
-        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, relu: l.relu });
+        if l.relu && !matches!(l.activation, Activation::None | Activation::Relu) {
+            return Err(format!("layer {i}: \"relu\": true and another activation"));
+        }
+        let activation = if l.relu { Activation::Relu } else { l.activation };
+        activation.validate().map_err(|e| format!("layer {i}: {e}"))?;
+        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, activation });
         weights.push(w);
     }
     if layers.is_empty() {
@@ -111,7 +121,7 @@ pub fn save_model(dir: &Path, model: &ModelFile) -> Result<(), String> {
     for (i, (l, w)) in model.layers.iter().zip(&model.weights).enumerate() {
         let name = format!("w{i}.f32");
         write_f32(&dir.join(&name), w)?;
-        entries.push(LayerEntry { in_features: l.in_features, out_features: l.out_features, relu: l.relu, weights: name });
+        entries.push(LayerEntry { in_features: l.in_features, out_features: l.out_features, relu: false, activation: l.activation, weights: name });
     }
     let manifest = Manifest { dtype: dtype_name(model.dtype).to_string(), layers: entries };
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;

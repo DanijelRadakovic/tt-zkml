@@ -14,6 +14,7 @@ use stwo::prover::poly::BitReversedOrder;
 use stwo::prover::poly::circle::CircleEvaluation;
 use stwo_constraint_framework::LogupTraceGenerator;
 
+use super::act::TABLE_LEN;
 use super::kind::{HIT_MAX_SHIFT, Kind, Lookups, Num, POW2_MAX_SHIFT, POW2_ROWS, QCols, RqCols, Src, TABLE_MAX, TABLE_ROWS, Use, Which, layout};
 use super::spec::{LIMB_BASE, LayerSpec, Mode};
 use crate::witness::{NetworkWitness, WitnessError, float_parts, shift_of};
@@ -276,7 +277,18 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
     let mut components = Vec::with_capacity(kinds.len());
     let mut mult = vec![0u32; TABLE_ROWS];
     let mut pow2_mult = vec![0u32; POW2_ROWS];
+    // per activation table (its id): how often each of its rows is looked up
+    // (the tables are the last components of the layout: their counters exist before the rows that use them are counted)
+    let mut act_mult: std::collections::BTreeMap<u32, Vec<u32>> = kinds
+        .iter()
+        .filter_map(|k| if let Kind::ActTable { aid, act } = k { Some((*aid, vec![0u32; act.n_tables() * TABLE_LEN])) } else { None })
+        .collect();
+    let mut act_tables = Vec::new();
     for kind in kinds {
+        if matches!(kind, Kind::ActTable { .. }) {
+            act_tables.push(kind);
+            continue;
+        }
         if kind.is_table() {
             continue;
         }
@@ -324,9 +336,14 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
-            Kind::Requant { layer, spec, .. } => {
+            Kind::Requant { layer, spec, act, .. } => {
                 let c = RqCols::new(spec);
-                let (acc, out) = (&w.acc[*layer], &w.out[*layer]);
+                // With a table activation the component's `out` column is the requantized value and the output of the layer goes to the column
+                // `act`; without, the output of the layer is the requantized value.
+                let (acc, out) = (&w.acc[*layer], if c.act.is_some() { &w.pre[*layer] } else { &w.out[*layer] });
+                // a padding row holds r = 0 and T[0] (every row is looked up in the table)
+                let pad_act = act.and_then(|a| spec.act.table(a.eidx as usize)).map_or(0, |t| t[127] as i32);
+                let act_value = |r: usize| if r < acc.len() { w.out[*layer].get(r).copied().unwrap_or(0) } else { pad_act };
                 let t = spec.hit_threshold();
                 let hit_row = (spec.mode() != Mode::Zero).then(|| acc.iter().position(|a| a.unsigned_abs() >= t)).flatten();
                 if spec.mode() != Mode::Zero && hit_row.is_none() && checked {
@@ -337,58 +354,70 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                     let (a, o) = if r < acc.len() { (acc[r], out[r]) } else { (0, 0) };
                     let hit = if Some(r) == hit_row { a.signum() } else { 0 };
                     let hit = if hit == 0 && Some(r) == hit_row { 1 } else { hit };
-                    match requant_row(spec, &c, r, a, o, hit) {
-                        Ok(row) => row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v)),
+                    let mut row = match requant_row(spec, &c, r, a, o, hit) {
+                        Ok(row) => row,
                         Err(e) if checked => return Err(e),
                         // unchecked: keep the row, whatever it holds
                         Err(_) => {
                             let mut row = vec![BaseField::from(0u32); c.total];
                             row[c.acc] = BaseField::from(a);
                             row[c.out] = BaseField::from(o);
-                            row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
+                            row
                         }
+                    };
+                    if let Some(col) = c.act {
+                        row[col] = BaseField::from(act_value(r));
                     }
+                    row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
-            Kind::Table | Kind::Pow2Table => unreachable!(),
+            Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => unreachable!(),
         };
-        #[cfg(any(test, feature = "forgery"))]
-        let base = {
-            let mut base = base;
-            HOOK.with(|h| {
-                if let Some(f) = h.borrow().as_ref() {
-                    f(&kind, &mut base)
-                }
-            });
-            base
-        };
+        let base = hooked(&kind, base);
         let model = match &kind {
             Kind::Tensor { layer, which: Which::W, .. } => model_columns(&w.w_float[*layer], rows),
             _ => Vec::new(),
         };
         let built = BuiltComponent::new(kind, base, model);
-        count_range_uses(&built, &mut mult, &mut pow2_mult);
+        count_range_uses(&built, &mut mult, &mut pow2_mult, &mut act_mult);
         components.push(built);
     }
     // The table: its multiplicity column (the value 254 occurs in two rows; all its uses are booked on the first).
     let table_kind = Kind::Table;
     let column_mult = column(TABLE_ROWS, (0..TABLE_ROWS).map(|i| BaseField::from(if i < TABLE_ROWS - 1 { mult[i] } else { 0 })));
-    components.push(BuiltComponent::new(table_kind, vec![column_mult], Vec::new()));
+    let columns = hooked(&table_kind, vec![column_mult]);
+    components.push(BuiltComponent::new(table_kind, columns, Vec::new()));
     // The power-of-two table: shifts 1 ..= 25, the last one repeated; all its uses are booked on its first row.
     let column_pow2 = column(POW2_ROWS, (0..POW2_ROWS).map(|i| BaseField::from(if i < POW2_MAX_SHIFT as usize { pow2_mult[i] } else { 0 })));
-    components.push(BuiltComponent::new(Kind::Pow2Table, vec![column_pow2], Vec::new()));
+    components.push(BuiltComponent::new(Kind::Pow2Table, hooked(&Kind::Pow2Table, vec![column_pow2]), Vec::new()));
+    // The activation tables: the multiplicity of every row (the rows after the last one repeat it and are never booked).
+    for kind in act_tables {
+        let Kind::ActTable { aid, .. } = &kind else { unreachable!() };
+        let rows = 1usize << kind.log_size();
+        let counts = &act_mult[aid];
+        let column_act = column(rows, (0..rows).map(|i| BaseField::from(counts.get(i).copied().unwrap_or(0))));
+        let columns = hooked(&kind, vec![column_act]);
+        components.push(BuiltComponent::new(kind, columns, Vec::new()));
+    }
     Ok(NetworkTrace { components })
 }
 
-impl Kind {
-    pub fn is_table(&self) -> bool {
-        matches!(self, Kind::Table | Kind::Pow2Table)
-    }
+/// The columns of a component as the prover commits them: the test hook, if one is installed, rewrites them (also the multiplicities of the tables).
+#[allow(unused_mut)]
+fn hooked(kind: &Kind, mut base: Vec<BaseColumn>) -> Vec<BaseColumn> {
+    #[cfg(any(test, feature = "forgery"))]
+    HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(kind, &mut base)
+        }
+    });
+    let _ = kind;
+    base
 }
 
 /// Counts how often each table value is looked up by the component (padding rows included).
-fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32]) {
+fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32], act_mult: &mut std::collections::BTreeMap<u32, Vec<u32>>) {
     let rows = 1usize << c.kind.log_size();
     for u in c.kind.uses() {
         match u {
@@ -405,6 +434,17 @@ fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32])
                     let v = c.base[i].at(row).0;
                     if (1..=POW2_MAX_SHIFT).contains(&v) {
                         pow2_mult[v as usize - 1] += 1;
+                    }
+                }
+            }
+            Use::Act { aid, eidx, r: Src::Col(i), .. } => {
+                // the row of the table is given by r alone; a forged output that is not T[r] finds no row and the sums do not cancel
+                let Some(counts) = act_mult.get_mut(&aid) else { continue };
+                for row in 0..rows {
+                    let v = (c.base[i].at(row) + BaseField::from(127u32)).0; // in M31: a negative value is p - |x|
+                    let index = eidx as usize * TABLE_LEN + v as usize;
+                    if (v as usize) < TABLE_LEN && index < counts.len() {
+                        counts[index] += 1;
                     }
                 }
             }
@@ -463,6 +503,14 @@ pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups) -> (Vec<Eval>, Ve
                         }
                         Use::Pow2 { sh, p2 } => (numerator(c, Num::One, vec_row), lookups.pow2_elements().combine(&[packed(c, sh, vec_row), packed(c, p2, vec_row)])),
                         Use::Pow2Yield { sh, p2, num } => (numerator(c, num, vec_row), lookups.pow2_elements().combine(&[packed(c, sh, vec_row), packed(c, p2, vec_row)])),
+                        Use::Act { aid, eidx, r, out } => {
+                            let (aid, eidx) = (PackedBaseField::broadcast(BaseField::from(aid)), PackedBaseField::broadcast(BaseField::from(eidx)));
+                            (numerator(c, Num::One, vec_row), lookups.act_elements().combine(&[aid, eidx, packed(c, r, vec_row), packed(c, out, vec_row)]))
+                        }
+                        Use::ActYield { aid, e, r, out, num } => {
+                            let aid = PackedBaseField::broadcast(BaseField::from(aid));
+                            (numerator(c, num, vec_row), lookups.act_elements().combine(&[aid, packed(c, e, vec_row), packed(c, r, vec_row), packed(c, out, vec_row)]))
+                        }
                     }
                 };
                 let (n0, d0) = frac(chunk[0]);

@@ -15,7 +15,10 @@
 //! * `Requant(l)`: one row per output element: consumes `acc` from the matmul, applies the ReLU and the requantization (see [`requant`]) and yields the
 //!   result as the `q_x` of the next layer (the tensor of the next matmul). It proves the rounding (`acc = out * 2^s + rem`, `|rem| <= 2^(s-1)`, ties to
 //!   even) and that the exponent `ko` is the largest one for which no output exceeds 127 (one row has `|acc| * 2^(ko+1) > 127`).
+//!   With a table activation (sigmoid, tanh, swish, gelu, leaky ReLU: [`act`]) the requantized value `r` is not the output yet: a further column holds
+//!   `T[r]`, tied to `r` by a lookup `(table, exponent index, r, T[r])` into the `ActTable` of the activation, and that column is what the next layer reads.
 //! * `Table`: the preprocessed range table `0 ..= 254` with the multiplicities of the range checks. `Pow2Table`: the powers of two `2^1 ..= 2^25`.
+//!   `ActTable`: the tables of one table activation for every exponent (constants, like the others), with the multiplicities of their rows.
 //!
 //! All lookups use LogUp; the claimed sums of all components plus the public part ([`public_sum`]: the output tensor and the count of "largest accumulator"
 //! rows) must be zero. The index columns, the "real row" flags and the multiplicities are preprocessed: constants the verifier recomputes.
@@ -23,6 +26,7 @@
 //! The public part of the LogUp sum ([`public_sum`]) is computed by the verifier from the public floats and the output; a proof is about exactly that model
 //! and that input. What is not hidden: the weights and the input are public inputs here (the proof is an integrity proof, not a zero-knowledge one for them).
 
+pub mod act;
 pub mod spec;
 #[cfg(feature = "forgery")]
 #[doc(hidden)]
@@ -36,5 +40,5 @@ pub mod trace;
 pub(crate) mod trace;
 
 pub use kind::{Kind, Lookups, NetEval, PreCol, Which, check_lookup_budget, layout, public_sum, range_lookups, table_pre_id, TABLE_LOG_SIZE};
-pub use spec::{ACC_LIMBS, LayerSpec, Mode, SpecError};
+pub use spec::{ACC_LIMBS, Activation, LayerSpec, Mode, SpecError};
 pub use trace::{BuiltComponent, NetworkTrace, build, interaction_traces};

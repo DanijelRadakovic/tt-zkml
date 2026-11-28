@@ -13,4 +13,4 @@ pub mod modelfile;
 pub mod proof;
 pub mod witness;
 
-pub use device::{Device, Dtype, Error, Layer, LayerTrace, Model, Trace};
+pub use device::{Activation, Device, Dtype, Error, Layer, LayerTrace, Model, Trace};

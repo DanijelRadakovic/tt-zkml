@@ -11,6 +11,7 @@
 //   c_3   acc           raw int32 accumulator (sign-magnitude), reused for every layer
 //   c_4   act_a         the quantized activations, ping-pong: layer l reads act_a (even l) or act_b (odd l), which holds the
 //   c_5   act_b         requantized output of layer l - 1 (layer 0: the quantized x), and writes the other one
+//   c_6   lut           the lookup tables of the table activations (256 bytes each, four per UInt8 tile), resident; only when a layer has one
 //   c_16  out           the output tiles of the last layer (a ring drained by the writer)
 //   c_17  scaler_x      c_18 scaler_w     c_19 scaler_out
 //
@@ -30,13 +31,20 @@ constexpr uint32_t c_qw = 2;
 constexpr uint32_t c_acc = 3;
 constexpr uint32_t c_act_a = 4;
 constexpr uint32_t c_act_b = 5;
+constexpr uint32_t c_lut = 6;
 constexpr uint32_t c_out = 16;
 constexpr uint32_t c_scale_x = 17;
 constexpr uint32_t c_scale_w = 18;
 constexpr uint32_t c_scale_out = 19;
 
+/// A layer without a table activation (the `lut_base` run-time argument of the compute kernel).
+constexpr uint32_t no_lut = 0xFFFFFFFFu;
+/// Bytes of one lookup table, and tables per UInt8 tile (one per 16x16 face).
+constexpr uint32_t lut_bytes = 256;
+constexpr uint32_t luts_per_tile = 4;
+
 /// The layers of one network. The layer sizes are run-time arguments of one compute kernel that loops over the layers, so the
-/// kernel text does not depend on the number of layers. The limit is the runtime arguments of the writer (3 + 4 per layer, at most
+/// kernel text does not depend on the number of layers. The limit is the runtime arguments of the compute kernel (1 + 6 per layer, at most
 /// 256 words) and the L1 of the buffers, which do not depend on the number of layers.
 constexpr uint32_t max_layers = 32;
 

@@ -33,19 +33,23 @@ A quantized neural network runs on a Tenstorrent device. This document describes
 network computes on the verifier's own model and input. The proof system is a Circle STARK (stwo) over the Mersenne field
 $FF_p$, $p = 2^31 - 1$, with LogUp lookups between the components.
 
-*Statement.* For the verifier's model, given as a *commitment* (the layers with their ReLU flags, the dtype, and a 32-byte root $C$ that commits to the float
+*Statement.* For the verifier's model, given as a *commitment* (the layers with their activations, the dtype, and a 32-byte root $C$ that commits to the float
 weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for the prover's per-layer exponents $(k_x, k_(w,l), k_(o,l))$ and public output $Y$, the proof shows:
 
 + $q^x_0 = op("rne")(X dot 2^(k_x))$ and $q^w_l = op("rne")(W_l dot 2^(k_(w,l)))$, where $op("rne")$ is round-half-to-even and each $k$ is the *largest*
   exponent with $op("absmax") dot 2^k <= 127$ ($k = 127$ means "all zero");
 + $a_l = q^x_l dot q^w_l$ exactly, in integers ($a_l$ is the int32 accumulator of the device);
 + $o_l = op("relu")^"?" (op("requant")(a_l))$ with $op("requant")(a) = op("rne")(a / 2^s)$ if $k_(o,l) = -s < 0$, $a dot 2^(k_o)$ if $0 <= k_o <= 6$, $0$ if $k_o = 127$,
-  and $k_o$ the *largest* exponent with $max |a| dot 2^(k_o) <= 127$ (over the raw accumulators, also under a ReLU); $q^x_(l+1) = o_l$;
+  and $k_o$ the *largest* exponent with $max |a| dot 2^(k_o) <= 127$ (over the raw accumulators, also under a ReLU); $q^x_(l+1) = o_l$.
+  A layer with a *table activation* (sigmoid, tanh, swish, gelu, leaky ReLU) has instead $r_l = op("requant")(a_l)$ and $o_l = T_(e_l)[r_l]$, the entry of the
+  activation's lookup table for the exponent $e_l$ of the layer (section 7);
 + $Y = o_(L-1)$.
 
 The verifier is not given the weights: it holds the commitment $C$, computed once by whoever holds the model, and the proof shows that the committed
 weights were used (sections 3 and 4). This is not zero knowledge: each proof opens a few values of the committed columns, so enough proofs of one model reveal
 it. The input and the output are public. The device and its trace are not trusted: only the proof matters. The circuits were audited in four rounds (see docs/audit.md, the last one on the commitment design); every constraint below is the fixed one.
+The table activations (section 7) were added after those audits: they are covered by the same kinds of tests (forged witnesses, a randomized forgery
+fuzz, an exhaustive row check, mutation of the constraints), but not by an independent review.
 
 == The pieces and how they are linked
 
@@ -64,9 +68,10 @@ it. The input and the output are public. The device and its trace are not truste
   [Component], [One row per], [Role],
   [`Tensor` ($X_0$, $W_l$)], [element of the tensor], [takes the float (public input, or committed weight), proves $q = op("rne")("float" dot 2^k)$, range checks $q$, yields it to the matmul],
   [`Matmul`($l$)], [output element $(m, n)$], [proves $a = sum_k x_k w_k$ and reads $x_k, w_k$ from the tensors, yields $a$],
-  [`Requant`($l$)], [output element $(m, n)$], [consumes $a$, applies ReLU and the rounding, yields $o$ as the next layer's $x$],
+  [`Requant`($l$)], [output element $(m, n)$], [consumes $a$, applies ReLU and the rounding (and a table activation, by a lookup), yields $o$ as the next layer's $x$],
   [`Table`], [value $0 dots 254$], [the range table (multiplicities)],
   [`Pow2Table`], [shift $1 dots 25$], [the powers of two $2^s$ (multiplicities)],
+  [`ActTable`], [exponent and value $r$], [the lookup tables of one table activation, for every exponent (multiplicities)],
 )
 
 = Conventions
@@ -104,6 +109,7 @@ relation must be $0$; with overwhelming probability this holds iff the multiset 
   [`Pow2`], [$(s, p_2)$], [$p_2 = 2^s$, $1 <= s <= 25$],
   [`Tensor`], [$("tag", i, j, v)$], [element $(i, j)$ of a quantized tensor has value $v$ (also: $("tag", 0, 0, 0)$ counts "largest" rows)],
   [`Float`], [$("tag", i, j, s, m, e')$], [element $(i, j)$ of a public float tensor is $(-1)^s dot m dot 2^(e' - 150)$],
+  [`Act`], [$("table", epsilon, r, v)$], [$v = T_epsilon [r]$ in the activation table component "table", at the exponent index $epsilon$],
 )
 
 Tags of `Tensor`: $x_l = 4l$ (the input of layer $l$), $w_l = 4l + 1$, $a_l = 4l + 2$ (the accumulator), $"hit"_l = 4l + 3$, and
@@ -394,6 +400,77 @@ to $[-127, 127]$ (otherwise $a dot 2^(k_o)$ could wrap modulo $p$) and $s_a = a 
 but $s_a = -120$ still bounds the negative accumulator: $a = -40$ would give $s_a = -160$, which is rejected, so $k_o = 2$ could not be claimed for it. The first row with $|a| >= 16$ (here $a = 20$) is flagged $h_p = 1$; the verifier only needs exactly one such row.
 $a = [0, 0, 0]$: $k_o = 127$, Zero mode: R0 forces $a = o = 0$ in every row and there is no hit.
 
+= Table activations <act>
+
+The ReLU is exact on the accumulator. The other activations are not polynomial, so they are *lookup tables on the requantized int8 value*: a layer
+computes $r = op("requant")(a)$ exactly as before (with $k_o$ still the largest exponent for the raw accumulators) and its output is $o = T[r]$.
+
+*What $r$ stands for.* Every quantized tensor has an exponent: a value $v$ stands for the real number $v dot 2^(-e)$. The input has $e = k_x$; the
+accumulator of a layer has $e_"in" + k_w$; its requantized values have
+$ e_l = e_("in", l) + k_(w,l) + k_(o,l), quad e_("in", 0) = k_x, quad e_("in", l+1) = e_("out", l). $
+With $x = r dot 2^(-e)$ and $op("rne")$ = round half to even, the tables are:
+
+#ctable((auto, 1fr, auto),
+  [Activation], [$T_e [r]$, $r in [-127, 127]$], [$e_"out"$],
+  [sigmoid], [$min(127, op("rne")(128 dot sigma(x)))$, #h(0.3em) $sigma(x) = 1 slash (1 + e^(-x))$], [$7$],
+  [tanh], [$op("clamp")(op("rne")(128 dot tanh x), -127, 127)$], [$7$],
+  [swish (SiLU)], [$op("rne")(r dot sigma(x))$], [$e$],
+  [gelu], [$op("rne")(r dot (1 + tanh(0.7978845608 dot x dot (1 + 0.044715 dot x^2))) slash 2)$ (the tanh form of luminal / LuminAIR)], [$e$],
+  [leaky ReLU], [$r$ for $r >= 0$, $-op("rne")(|r| dot "slope")$ otherwise, $"slope" in [0, 1]$ a float of the model], [$e$],
+  [none, ReLU], [$r$ (no table)], [$e$],
+)
+
+A sigmoid or tanh result is in units of $1 slash 128$ whatever the input was, so the exponent restarts at $7$; the others have $|T[r]| <= |r|$ and keep the
+exponent of their input. The first four tables depend on $e$. They are generated once, with 400 digits (no entry is within $10^(-60)$ of a rounding tie,
+so they do not depend on a math library), for $e in [-3, 15]$; outside that range they no longer change (the function is saturated, or linear up to
+rounding), so $e$ is clamped: $epsilon = op("clamp")(e, -3, 15) + 3 in [0, 18]$. The leaky ReLU does not depend on $e$ ($epsilon = 0$); it is computed in
+integers from the bits of the slope. The device applies the same tables to its requantized bytes.
+
+*The exponent is not a witness.* $k_x$, $k_w$, $k_o$ are public values of the statement, each proven to be the largest one by the constraints above, and
+the activations are the verifier's (the commitment). So $epsilon$ of every layer is a *constant* of the circuit, computed by prover and verifier alike.
+
+*Columns and lookups.* `Requant` gets one more column, $t$ (the last one; the others are unchanged, $o$ now holds $r$):
+
+#ctable((auto, 1fr, 1fr),
+  [], [Lookup], [Meaning],
+  [A1], [use `Act`$("table"_l, epsilon_l, o, t)$ with multiplicity $1$, on *every* row], [$t = T_(epsilon_l)[o]$; also $o in [-127, 127]$. A padding row holds $o = 0$, $t = T[0]$],
+  [A2], [yield `Tensor`$(x_(l+1), i, j, t)$ with mult $-"mult"$ (instead of $o$)], [the next layer, or the public output, reads the activated value],
+)
+
+There is no polynomial constraint on $t$: the lookup binds it. "table" is the id of a table component: one per activation that depends on the
+exponent (shared by all its layers), one per leaky ReLU layer (its slope). In Zero mode ($k_o = 127$) $a = o = 0$ and $t = T[0]$ ($64$ for the
+sigmoid, $0$ otherwise), which is the same for every exponent.
+
+*Component `ActTable`.* Constants (tree 3): $(epsilon, r, v)$ with $v = T_epsilon [r]$, one row for each of the $19 dot 255 = 4845$ pairs (padded to
+$2^(13)$ rows by repeating the last row), or $255$ rows ($2^8$) for a leaky ReLU. Trace: a multiplicity $mu$. It yields `Act`$("table", epsilon, r, v)$ with
+$-mu$. The component holds the tables of *every* exponent, so the constants of a statement depend on the architecture only, not on the exponents of a
+proof (the verifying key stays per model and batch size).
+
+*Why a wrong output is rejected.* The tuple of a row contains the constants "table" and $epsilon_l$, so it can only be matched by a row of that
+activation's component at that exponent, and that row is $(r, T_(epsilon_l)[r])$: the entry of another $r$, of another exponent or of another activation
+is a different tuple, which nothing yields. Multiplicities are free, but they only scale tuples that are in the table. The number of `Act` lookups is
+counted with the range lookups in the bound "fewer than $p$" (section 10).
+
+== Example: $r = [31, -78, 9]$ at $e = 6$
+
+The rows of the example of section 6 ($a = [1000, -2500, 300]$, $k_o = -5$), in a layer with $k_x = 5$ and $k_w = 6$: $e = 5 + 6 - 5 = 6$, so
+$x = r slash 64 = [0.484, -1.219, 0.141]$ and $epsilon = 9$.
+
+#ctable((auto,) * 5,
+  [$r$], [$x$], [tanh: $128 tanh x arrow t$], [sigmoid: $128 sigma(x) arrow t$], [swish: $r sigma(x) arrow t$],
+  [31], [0.484], [$57.57 arrow 58$], [$79.20 arrow 79$], [$19.18 arrow 19$],
+  [-78], [-1.219], [$-107.43 arrow -107$], [$29.20 arrow 29$], [$-17.80 arrow -18$],
+  [9], [0.141], [$17.88 arrow 18$], [$68.49 arrow 68$], [$4.82 arrow 5$],
+)
+
+With a tanh the next layer reads $[58, -107, 18]$ at the exponent $7$ ($58 slash 128 = 0.453 approx tanh 0.484 = 0.450$). Claiming $t = 57$ for $r = 31$
+uses the tuple $("table", 9, 31, 57)$, which is not a row (the row of $r = 31$ is $58$; $57$ is the entry of $r = 30$ or of $r = 31$ at another exponent).
+
+*Accuracy.* The proof is about the quantized network; how close that is to the float network is a property of the quantization. In front of a table
+activation the value has 7 bits for the whole range of the accumulators (its step is $max|a| slash 127$), which is coarse where a saturating function
+is steep, and the errors of the layers add up: on random networks the mean error of the dequantized output stays at a few percent of its range, but
+single outputs of a deep tanh network can be far off.
+
 = Tables
 
 *Range table* (component `Table`, preprocessed $v_i = min(i, 254)$ for $i = 0 dots 255$; trace: $mu_i$): yields `Range`$(v_i)$ with multiplicity $-mu_i$. All uses of `Range` in the whole
@@ -413,7 +490,7 @@ consumes it (so the circuit's output is $Y$); every "largest" counter is checked
 public side yields it (so the quantized input is the quantization of exactly the verifier's floats). The weights do not appear: they are bound by the root of tree 0.
 The verifier's work is proportional to the input and the output, not to the model. `verify` returns `Ok` only if:
 
-+ the statement is the verifier's: the layers, activations and shapes ($m, k, n$, relu) equal those of the model commitment and the batch size of the key (only the exponents $k_x, k_w, k_o$ come from the proof);
++ the statement is the verifier's: the layers, activations (with the slope of a leaky ReLU, compared bit for bit) and shapes ($m, k, n$) equal those of the model commitment and the batch size of the key (only the exponents $k_x, k_w, k_o$ come from the proof);
   the root of tree 0 is the model commitment $C$ and the root of tree 3 is the one the verifier computed for these shapes (the verifying key; it is
   built only after the cheaper checks have passed, or taken from the verifier's own cache);
   the floats are finite as given and after the dtype's rounding (a NaN would round to $-0$ in bf16); the public output is in $[-127, 127]$ (checked without
@@ -433,8 +510,8 @@ The verifier's work is proportional to the input and the output, not to the mode
 
 Statements outside these ranges are refused by prover and verifier (never unsound):
 $k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 20$; at most 64 layers; every tensor at most $2^(24)$ elements;
-a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the total number of range lookups of all components (rows times
-range lookups per row, padding included) must be below $p$.
+a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the slope of a leaky ReLU is in $[0, 1]$; the total number of range and
+activation lookups of all components (rows times lookups per row, padding included) must be below $p$.
 
 #ctable((auto, auto, 1fr),
   [Quantity], [Bound], [Why it is below $p = 2^31 - 1$ (no wrap-around)],
@@ -444,7 +521,8 @@ range lookups per row, padding included) must be below $p$.
   [$q_a p_2$], [$<= 127 dot 2^(24) = 2.13 dot 10^9$], [$"sh" <= 24$ unless $c = 1$, where $q_a = 0$],
   [$o dot 2^s$, $s <= 20$], [$<= 127 dot 2^(20)$], [$o$ is range checked],
   [$a dot 2^(k_o)$, $k_o <= 6$], [$<= 127 dot 64$], [$|a| <= 127$ is range checked in Left mode (and $s_a$ checks the scaled value)],
-  [range lookup counts], [$< p$], [checked for the whole statement (LogUp counts are modulo $p$)],
+  [range and `Act` lookup counts], [$< p$], [checked for the whole statement (LogUp counts are modulo $p$)],
+  [$t = T[r]$], [$[-127, 127]$], [a row of an activation table (constants)],
   [limb sums], [$< 2^(29)$], [four limbs of at most 254],
   [$u_1, u_2 = 127 dot 2^s plus.minus a$], [$<= 254 dot 2^(20) < 2^(29)$], [$|a| <= 127 dot 2^s$ and $s <= 20$],
   [$h_v = 2m - 127 p_2 - 1$], [$< 2^(25)$], [$"sh" <= 20$ is forced when $h = 1$],

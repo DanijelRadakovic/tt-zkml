@@ -144,7 +144,7 @@ TEST(Abi, ForwardOnDevice) {
     ASSERT_EQ(ttzk_device_open(0, &dev), TTZK_OK) << ttzk_last_error();
 
     {  // one layer, fp32, no activation
-        const ttzk_layer layer = {K, N, 0};
+        const ttzk_layer layer = {K, N, TTZK_ACT_NONE, 0.0f};
         ttzk_model* model = nullptr;
         ASSERT_EQ(ttzk_model_create(dev, &layer, 1, TTZK_FLOAT32, &model), TTZK_OK) << ttzk_last_error();
         const auto x = uniform(static_cast<size_t>(M) * K, 1, -2.f, 2.f);
@@ -186,11 +186,39 @@ TEST(Abi, ForwardOnDevice) {
         ttzk_trace_destroy(trace);
         ttzk_model_destroy(model);
     }
+    {  // the table activations: accepted, with the exponent of the output; an unknown activation and a bad slope are refused
+        const ttzk_layer layers[3] = {{64, 64, TTZK_ACT_SWISH, 0.0f}, {64, 32, TTZK_ACT_LEAKY_RELU, 0.25f}, {32, 32, TTZK_ACT_SIGMOID, 0.0f}};
+        ttzk_model* model = nullptr;
+        ASSERT_EQ(ttzk_model_create(dev, layers, 3, TTZK_FLOAT32, &model), TTZK_OK) << ttzk_last_error();
+        const auto w = uniform(64 * 64 + 64 * 32 + 32 * 32, 5, -1.f, 1.f);
+        ASSERT_EQ(ttzk_model_load_parameters(model, w.data(), w.size()), TTZK_OK) << ttzk_last_error();
+        const auto x = uniform(32 * 64, 6, -2.f, 2.f);
+        ttzk_trace* trace = nullptr;
+        ASSERT_EQ(ttzk_model_forward(model, x.data(), x.size(), 32, &trace), TTZK_OK) << ttzk_last_error();
+        ttzk_trace_info info{};
+        ASSERT_EQ(ttzk_trace_get_info(trace, &info), TTZK_OK);
+        EXPECT_EQ(info.output_exponent, 7);  // a sigmoid output is in units of 1/128
+        const uint8_t* out = nullptr;
+        size_t out_len = 0;
+        ASSERT_EQ(ttzk_trace_get_output(trace, &out, &out_len), TTZK_OK);
+        ASSERT_EQ(out_len, 32u * 32u);
+        for (size_t i = 0; i < out_len; i++) {
+            EXPECT_LT(out[i], 0x80) << "a sigmoid output is not negative";
+        }
+        ttzk_trace_destroy(trace);
+        ttzk_model_destroy(model);
+        ttzk_model* none = nullptr;
+        const ttzk_layer unknown = {32, 32, 7, 0.0f};
+        EXPECT_EQ(ttzk_model_create(dev, &unknown, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
+        const ttzk_layer steep = {32, 32, TTZK_ACT_LEAKY_RELU, 1.5f};
+        EXPECT_EQ(ttzk_model_create(dev, &steep, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(none, nullptr);
+    }
     {  // two layers, bf16: the shapes of the trace
-        const ttzk_layer layers[2] = {{64, 128, 1}, {128, 32, 0}};
+        const ttzk_layer layers[2] = {{64, 128, TTZK_ACT_RELU, 0.0f}, {128, 32, TTZK_ACT_NONE, 0.0f}};
         ttzk_model* model = nullptr;
         ASSERT_EQ(ttzk_model_create(dev, layers, 2, TTZK_BFLOAT16, &model), TTZK_OK) << ttzk_last_error();
-        const ttzk_layer bad_chain[2] = {{64, 128, 1}, {64, 32, 0}};
+        const ttzk_layer bad_chain[2] = {{64, 128, TTZK_ACT_RELU, 0.0f}, {64, 32, TTZK_ACT_NONE, 0.0f}};
         ttzk_model* none = nullptr;
         EXPECT_EQ(ttzk_model_create(dev, bad_chain, 2, TTZK_BFLOAT16, &none), TTZK_ERR_INVALID_ARGUMENT);
         EXPECT_EQ(none, nullptr);

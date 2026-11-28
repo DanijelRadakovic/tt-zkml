@@ -19,6 +19,17 @@ enum class Activation : uint32_t {
     None = 0,
     /// `max(0, acc)`.
     ReLU = 1,
+    // The activations below are lookup tables on the requantized int8 output (see common/activation.hpp); only `execute_network` has them.
+    /// `1 / (1 + exp(-x))`; the output has exponent 7.
+    Sigmoid = 2,
+    /// `tanh(x)`; the output has exponent 7.
+    Tanh = 3,
+    /// `x * sigmoid(x)` (SiLU).
+    Swish = 4,
+    /// `0.5 x (1 + tanh(0.7978845608 x (1 + 0.044715 x^2)))`.
+    Gelu = 5,
+    /// `x` for `x >= 0`, `slope * x` otherwise.
+    LeakyReLU = 6,
 };
 
 /**

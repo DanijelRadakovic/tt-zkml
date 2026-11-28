@@ -17,7 +17,7 @@ use clap::{Args, Parser, Subcommand};
 use tt_zkml::modelfile::{self, ModelFile};
 use tt_zkml::proof::ModelCommitment;
 use tt_zkml::witness::PublicInputs;
-use tt_zkml::{device, proof, Device, Dtype, Layer, Model, Trace};
+use tt_zkml::{device, proof, Activation, Device, Dtype, Layer, Model, Trace};
 
 #[derive(Parser)]
 #[command(name = "tt-zkml", version, about = "zkML on Tenstorrent: run a quantized network on the device and prove its execution")]
@@ -82,6 +82,28 @@ struct ExampleArgs {
     batch: u32,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// The activations: one name for every layer but the last (which then has none), or one per layer, e.g. relu,tanh,none.
+    /// Names: none, relu, sigmoid, tanh, swish, gelu, leaky_relu
+    #[arg(long, value_delimiter = ',', default_value = "relu")]
+    activation: Vec<String>,
+    /// The slope of the leaky_relu layers
+    #[arg(long, default_value_t = 0.01)]
+    leaky_slope: f32,
+}
+
+fn parse_activation(name: &str, slope: f32) -> Result<Activation, String> {
+    let act = match name {
+        "none" => Activation::None,
+        "relu" => Activation::Relu,
+        "sigmoid" => Activation::Sigmoid,
+        "tanh" => Activation::Tanh,
+        "swish" | "silu" => Activation::Swish,
+        "gelu" => Activation::Gelu,
+        "leaky_relu" => Activation::LeakyRelu(slope),
+        other => return Err(format!("unknown activation '{other}' (none, relu, sigmoid, tanh, swish, gelu, leaky_relu)")),
+    };
+    act.validate()?;
+    Ok(act)
 }
 
 #[derive(Args, Clone)]
@@ -158,11 +180,17 @@ fn example(a: ExampleArgs) -> Result<(), String> {
     let dtype = modelfile::parse_dtype(&a.dtype)?;
     let mut rng = Lcg(a.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let n_layers = a.dims.len() - 1;
+    let named: Vec<Activation> = a.activation.iter().map(|n| parse_activation(n, a.leaky_slope)).collect::<Result<_, _>>()?;
+    let activation_of = |l: usize, n: usize| match named.as_slice() {
+        [one] => Ok(if l + 1 < n { *one } else { Activation::None }),
+        all if all.len() == n => Ok(all[l]),
+        _ => Err(format!("--activation needs one name, or one per layer ({n})")),
+    };
     let mut layers = Vec::new();
     let mut weights = Vec::new();
     for l in 0..n_layers {
         let (i, o) = (a.dims[l], a.dims[l + 1]);
-        layers.push(Layer { in_features: i, out_features: o, relu: l + 1 < n_layers });
+        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)? });
         weights.push((0..i as usize * o as usize).map(|_| rng.next(-1.0, 1.0)).collect());
     }
     modelfile::save_model(&a.out, &ModelFile { dtype, layers, weights })?;

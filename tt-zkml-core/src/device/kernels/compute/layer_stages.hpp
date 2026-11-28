@@ -25,6 +25,7 @@
 #include <cstdint>
 
 #include "device/kernels/block_processing.hpp"
+#include "device/kernels/compute/act_lut.hpp"
 #include "device/kernels/compute/layer_sfpu.hpp"
 #include "device/kernels/compute/pot_scale_sfpu.hpp"
 #include "device/kernels/compute/quant_sfpu.hpp"
@@ -46,7 +47,8 @@ constexpr uint32_t magnitude_bits = 7;  // Q = 127
 // Pass 1 over `tiles` resident tiles of `cb_in`: absmax, the scaler 2^k in LReg7, and packed to `cb_scaler`. The `_rt` functions
 // take the circular buffers (and sizes) as run-time values, so that one copy of the code serves every layer of execute_network; the
 // functions without the suffix are the same with the buffers as template arguments (execute_layer): once inlined with constants they
-// are the same code.
+// are the same code. `note`: the pack RISC-V reads the exponent of the scaler back (act_lut.hpp), for the table activations of execute_network.
+template <bool note = false>
 ALWI void scale_pass_rt(uint32_t cb_in, uint32_t cb_scaler, uint32_t tiles) {
     CircularBuffer in(cb_in), scaler(cb_scaler);
     reconfig_data_format_srca(cb_in);
@@ -85,6 +87,9 @@ ALWI void scale_pass_rt(uint32_t cb_in, uint32_t cb_scaler, uint32_t tiles) {
         pack_reconfig_data_format(cb_scaler);
         pack_tile(dst_scale, cb_scaler);
         tile_regs_release();
+        if constexpr (note) {
+            PACK((zkml::act::note_scaler(cb_scaler)));
+        }
         scaler.push_back(1);
     }
 }
@@ -116,8 +121,9 @@ ALWI void pack_reconfig_int8_view(uint32_t cb_out) {
 // `cb_out`, a ring of `out_pages` pages (the whole tensor for the quantized tensors). With `acc_in` the tiles are the
 // raw sign-magnitude int32 accumulator and the integer requantizer runs instead (k in LReg7, max(0, .) when `relu`);
 // its bytes go through the UInt8 packer. `int8_pack_view`: cb_out is a UInt8 buffer written with the Int8 packer (see
-// pack_reconfig_int8_view); false: cb_out is an Int8 buffer.
-template <bool acc_in = false, bool relu = false, bool int8_pack_view = false, bool acc_float = false>
+// pack_reconfig_int8_view); false: cb_out is an Int8 buffer. `lut`: the table activation selected on the pack RISC-V (act_lut.hpp), if any, is
+// applied to every packed block before it is pushed.
+template <bool acc_in = false, bool relu = false, bool int8_pack_view = false, bool acc_float = false, bool lut = false>
 ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_t out_pages) {
     CircularBuffer in(cb_in), out(cb_out);
     reconfig_data_format_srca(cb_in);
@@ -169,6 +175,10 @@ ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_
             }
         }
         tile_regs_release();
+        if constexpr (lut) {
+            ZKML_FZONE("QP_LUT");
+            PACK((zkml::act::apply(cb_out, n)));
+        }
         out.push_back(n);
         blocks.commit(n);
     }
@@ -269,7 +279,7 @@ ALWI void matmul_stage() {
 // The scaler 2^k' of the requantization from the integer absmax in LReg7 (left there as k' + 24 for the requantizer),
 // packed to `cb_scaler`; the caller pushes it. The accumulator buffer is the one the matmul packed into: both source
 // registers go back to its format first (the FPU is done).
-template <bool acc_float = false>
+template <bool acc_float = false, bool note = false>
 ALWI void pack_requant_scaler_rt(uint32_t cb_acc, uint32_t cb_scaler) {
     reconfig_data_format(cb_acc, cb_acc);
     CircularBuffer scaler(cb_scaler);
@@ -286,6 +296,9 @@ ALWI void pack_requant_scaler_rt(uint32_t cb_acc, uint32_t cb_scaler) {
     pack_reconfig_data_format(cb_scaler);
     pack_tile(dst_scale, cb_scaler);
     tile_regs_release();
+    if constexpr (note) {
+        PACK((zkml::act::note_scaler(cb_scaler)));
+    }
 }
 template <uint32_t cb_acc, uint32_t cb_scaler>
 ALWI void pack_requant_scaler() {

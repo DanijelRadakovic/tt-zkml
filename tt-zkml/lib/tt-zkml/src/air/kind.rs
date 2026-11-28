@@ -8,27 +8,36 @@ use stwo::core::fields::qm31::SecureField;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, RelationEntry, relation};
 
-use super::spec::{ACC_LIMBS, LIMB_BASE, LayerSpec, Mode};
+use super::act::TABLE_LEN;
+use super::spec::{ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, Mode, exponents};
 use crate::witness::float_parts;
 
 relation!(RangeLookup, 1);
 relation!(TensorLookup, 4);
 relation!(FloatLookup, 6);
 relation!(Pow2Lookup, 2);
+relation!(ActLookup, 4);
 
 /// The LogUp relations: the range table, the quantized tensors `(tag, i, j, value)`, the public float tensors `(tag, i, j, s, m, e')` and the table of
-/// powers of two `(shift, 2^shift)`.
+/// powers of two `(shift, 2^shift)`, and the tables of the table activations `(table, exponent index, r, T[r])`.
 #[derive(Clone)]
 pub struct Lookups {
     pub range: RangeLookup,
     pub tensor: TensorLookup,
     pub float: FloatLookup,
     pub pow2: Pow2Lookup,
+    pub act: ActLookup,
 }
 
 impl Lookups {
     pub fn draw(channel: &mut impl stwo::core::channel::Channel) -> Self {
-        Self { range: RangeLookup::draw(channel), tensor: TensorLookup::draw(channel), float: FloatLookup::draw(channel), pow2: Pow2Lookup::draw(channel) }
+        Self {
+            range: RangeLookup::draw(channel),
+            tensor: TensorLookup::draw(channel),
+            float: FloatLookup::draw(channel),
+            pow2: Pow2Lookup::draw(channel),
+            act: ActLookup::draw(channel),
+        }
     }
 
     pub(super) fn range_elements(&self) -> &stwo_constraint_framework::logup::LookupElements<1> {
@@ -47,9 +56,13 @@ impl Lookups {
         &self.pow2.0
     }
 
+    pub(super) fn act_elements(&self) -> &stwo_constraint_framework::logup::LookupElements<4> {
+        &self.act.0
+    }
+
     /// Placeholder elements: the structure of the components does not depend on them.
     pub fn dummy() -> Self {
-        Self { range: RangeLookup::dummy(), tensor: TensorLookup::dummy(), float: FloatLookup::dummy(), pow2: Pow2Lookup::dummy() }
+        Self { range: RangeLookup::dummy(), tensor: TensorLookup::dummy(), float: FloatLookup::dummy(), pow2: Pow2Lookup::dummy(), act: ActLookup::dummy() }
     }
 }
 
@@ -90,16 +103,36 @@ pub enum Which {
     W,
 }
 
+/// The table a requantization with a table activation looks its outputs up in: the id of the table component and the index of the table of the
+/// layer's exponent in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActUse {
+    pub aid: u32,
+    pub eidx: u32,
+}
+
+/// The id of the table component of a table activation of layer `layer`: one per activation that depends on the exponent (shared by all its
+/// layers), one per leaky ReLU layer (its slope).
+pub fn act_table_id(act: &Activation, layer: usize) -> u32 {
+    match act {
+        Activation::LeakyRelu(_) => 16 + layer as u32,
+        a => a.id(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Kind {
     Matmul { layer: usize, spec: LayerSpec },
     /// A float tensor and its quantization: `tid` is 0 for the input, `l + 1` for the weights of layer `l`; `kexp` the exponent of its scaler.
     Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32 },
-    /// `consumers`: how often the next matmul reads each output (its `n`; 1 for the last layer, whose output is public).
-    Requant { layer: usize, spec: LayerSpec, consumers: u32 },
+    /// `consumers`: how often the next matmul reads each output (its `n`; 1 for the last layer, whose output is public). `act`: the table of the
+    /// layer's table activation, if it has one.
+    Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse> },
     Table,
     /// The powers of two used by the quantization.
     Pow2Table,
+    /// The tables of one table activation: a row `(exponent index, r, T[r])` for every exponent and every `r` in `-127 ..= 127`.
+    ActTable { aid: u32, act: Activation },
 }
 
 /// A preprocessed column: constants of the statement.
@@ -117,6 +150,7 @@ pub fn table_pre_id() -> String {
 /// The components of a network, in the order of their columns in the commitment trees.
 pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     let mut kinds = Vec::new();
+    let exps = exponents(specs);
     for (l, &spec) in specs.iter().enumerate() {
         kinds.push(Kind::Matmul { layer: l, spec });
         kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1 });
@@ -124,10 +158,21 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
             kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0 });
         }
         let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32);
-        kinds.push(Kind::Requant { layer: l, spec, consumers });
+        let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index(exps[l].0) as u32 });
+        kinds.push(Kind::Requant { layer: l, spec, consumers, act });
     }
     kinds.push(Kind::Table);
     kinds.push(Kind::Pow2Table);
+    // The activation tables: they depend on the activations of the layers only (not on the exponents of a proof: a table component holds the tables of
+    // every exponent), so the constants of a statement follow from the architecture.
+    let mut seen = Vec::new();
+    for (l, spec) in specs.iter().enumerate() {
+        let aid = act_table_id(&spec.act, l);
+        if spec.act.is_table() && !seen.contains(&aid) {
+            seen.push(aid);
+            kinds.push(Kind::ActTable { aid, act: spec.act });
+        }
+    }
     kinds
 }
 
@@ -136,12 +181,13 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
 /// (checked by `check_lookup_budget`). The other relations need no budget, for another reason than their total number of uses (the tensor relation
 /// is used more often than the range relation): the index part of each of their tuples is a preprocessed constant, so a wrong VALUE at one index can
 /// be used at most as often as that index occurs (n, m or once; the hit counters at most once per row), far below p. Power-of-two tuples are used once
-/// per tensor row, fewer than the range lookups.
+/// per tensor row, fewer than the range lookups. The lookups into the activation tables are counted here too (their tuples `(table, exponent index,
+/// r, out)` have two free values, like a range lookup has one).
 pub fn range_lookups(kinds: &[Kind]) -> u128 {
     kinds
         .iter()
-        .filter(|k| !matches!(k, Kind::Table | Kind::Pow2Table))
-        .map(|k| (1u128 << k.log_size()) * k.uses().iter().filter(|u| matches!(u, Use::Range { .. })).count() as u128)
+        .filter(|k| !k.is_table())
+        .map(|k| (1u128 << k.log_size()) * k.uses().iter().filter(|u| matches!(u, Use::Range { .. } | Use::Act { .. })).count() as u128)
         .sum()
 }
 
@@ -202,6 +248,10 @@ pub(super) enum Use {
     Pow2 { sh: Src, p2: Src },
     /// The power-of-two table's own row.
     Pow2Yield { sh: Src, p2: Src, num: Num },
+    /// `(aid, eidx, r, out)` is a row of an activation table: `out = T[r]`.
+    Act { aid: u32, eidx: u32, r: Src, out: Src },
+    /// An activation table's own row.
+    ActYield { aid: u32, e: Src, r: Src, out: Src, num: Num },
 }
 
 /// Column indices of a requantization component.
@@ -215,6 +265,9 @@ pub struct RqCols {
     /// bounds the non-negative part).
     pub left_scaled: Option<usize>,
     pub hit: Option<RqHit>,
+    /// A table activation: the column of `T[out]`, the output of the layer (`out` is then the requantized value before the activation). It is the
+    /// last column, so the others are where they are without an activation.
+    pub act: Option<usize>,
     pub total: usize,
 }
 
@@ -319,10 +372,11 @@ impl RqCols {
             v
         };
         let mode = spec.mode();
+        let table = spec.act.is_table();
         if mode == Mode::Zero {
-            return Self { acc: 0, out: 1, relu: None, right: None, left_scaled: None, hit: None, total: 2 };
+            return Self { acc: 0, out: 1, relu: None, right: None, left_scaled: None, hit: None, act: table.then_some(2), total: 2 + table as usize };
         }
-        let relu = spec.relu.then(|| {
+        let relu = spec.relu().then(|| {
             let [p, ap] = take(2)[..] else { unreachable!() };
             RqRelu { p, ap, ap_limbs: take(ACC_LIMBS), neg_limbs: take(ACC_LIMBS) }
         });
@@ -337,7 +391,8 @@ impl RqCols {
         let left_scaled = matches!(mode, Mode::Left(_)).then(|| take(1)[0]);
         let [hp, hn] = take(2)[..] else { unreachable!() };
         let hit = Some(RqHit { hp, hn, limbs: take(ACC_LIMBS) });
-        Self { acc: 0, out: 1, relu, right, left_scaled, hit, total: next }
+        let act = table.then(|| take(1)[0]);
+        Self { acc: 0, out: 1, relu, right, left_scaled, hit, act, total: next }
     }
 }
 
@@ -350,7 +405,13 @@ impl Kind {
             Kind::Requant { spec, .. } => log_rows(spec.matmul_rows()),
             Kind::Table => TABLE_LOG_SIZE,
             Kind::Pow2Table => POW2_LOG_SIZE,
+            Kind::ActTable { act, .. } => log_rows(act.n_tables() * TABLE_LEN),
         }
+    }
+
+    /// The tables of the lookups (their only trace column is a multiplicity).
+    pub fn is_table(&self) -> bool {
+        matches!(self, Kind::Table | Kind::Pow2Table | Kind::ActTable { .. })
     }
 
     fn prefix(&self) -> String {
@@ -361,6 +422,7 @@ impl Kind {
             Kind::Requant { layer, .. } => format!("tt_zkml_l{layer}_requant"),
             Kind::Table => "tt_zkml_range".to_string(),
             Kind::Pow2Table => "tt_zkml_pow2".to_string(),
+            Kind::ActTable { aid, .. } => format!("tt_zkml_act{aid}"),
         }
     }
 
@@ -371,6 +433,7 @@ impl Kind {
             Kind::Requant { .. } => &["i", "j", "real", "mult"],
             Kind::Table => return vec![table_pre_id()],
             Kind::Pow2Table => &["sh", "p2"],
+            Kind::ActTable { .. } => &["e", "r", "out"],
         };
         names.iter().map(|n| format!("{}_{n}", self.prefix())).collect()
     }
@@ -419,6 +482,17 @@ impl Kind {
             }
             Kind::Table => vec![build(&|r| r.min(TABLE_MAX as usize) as u32)],
             Kind::Pow2Table => vec![build(&|r| (r as u32 + 1).min(POW2_MAX_SHIFT)), build(&|r| 1u32 << (r as u32 + 1).min(POW2_MAX_SHIFT))],
+            Kind::ActTable { act, .. } => {
+                // row e * 255 + (r + 127) is (e, r, T_e[r]); the rows after the last one repeat it (a valid tuple, like the padding of the other tables)
+                let tables: Vec<[i8; TABLE_LEN]> = (0..act.n_tables()).map(|e| act.table(e).expect("a table activation")).collect();
+                let last = tables.len() * TABLE_LEN - 1;
+                let m31 = |v: i32| (v as i64).rem_euclid((1i64 << 31) - 1) as u32; // a negative value is p - |v|
+                vec![
+                    build(&|r| (r.min(last) / TABLE_LEN) as u32),
+                    build(&|r| m31((r.min(last) % TABLE_LEN) as i32 - 127)),
+                    build(&|r| m31(tables[r.min(last) / TABLE_LEN][r.min(last) % TABLE_LEN] as i32)),
+                ]
+            }
         };
         ids.into_iter().zip(values).map(|(id, values)| PreCol { id, log_size, values }).collect()
     }
@@ -428,7 +502,7 @@ impl Kind {
             Kind::Matmul { spec, .. } => 2 * spec.k + 1,
             Kind::Tensor { kexp, .. } => QCols::new(*kexp).total,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
-            Kind::Table | Kind::Pow2Table => 1,
+            Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => 1,
         }
     }
 
@@ -469,11 +543,13 @@ impl Kind {
                 }
                 uses
             }
-            Kind::Requant { layer, spec, .. } => {
+            Kind::Requant { layer, spec, act, .. } => {
                 let c = RqCols::new(spec);
+                // the output of the layer, which the next matmul reads: the requantized value, or its table activation
+                let output = c.act.unwrap_or(c.out);
                 let mut uses = vec![
                     Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(c.acc), num: Num::Pre(2) },
-                    Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(c.out), num: Num::NegPre(3) },
+                    Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(output), num: Num::NegPre(3) },
                     Use::Range { value: Src::Col(c.out), offset: OFFSET },
                 ];
                 let limbs = |idx: &[usize]| idx.iter().map(|&i| Use::Range { value: Src::Col(i), offset: 0 }).collect_vec();
@@ -496,10 +572,15 @@ impl Kind {
                     uses.extend(limbs(&h.limbs));
                     uses.push(Use::Tensor { tag: tag_hit(*layer), i: Src::Const(0), j: Src::Const(0), value: Src::Const(0), num: Num::Sum(h.hp, h.hn) });
                 }
+                if let (Some(a), Some(col)) = (act, c.act) {
+                    // every row (padding rows too: they hold r = 0 and T[0]) is a row of the table of the layer's exponent
+                    uses.push(Use::Act { aid: a.aid, eidx: a.eidx, r: Src::Col(c.out), out: Src::Col(col) });
+                }
                 uses
             }
             Kind::Table => vec![Use::RangeYield { value: Src::Pre(0), num: Num::NegCol(0) }],
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
+            Kind::ActTable { aid, .. } => vec![Use::ActYield { aid: *aid, e: Src::Pre(0), r: Src::Pre(1), out: Src::Pre(2), num: Num::NegCol(0) }],
         }
     }
 
@@ -521,7 +602,7 @@ impl Kind {
                 let dot = (0..k).map(|kk| cols[kk].clone() * cols[k + kk].clone()).reduce(|a, b| a + b).expect("K >= 1");
                 eval.add_constraint(cols[2 * k].clone() - dot);
             }
-            Kind::Table | Kind::Pow2Table => {}
+            Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => {}
             Kind::Tensor { kexp, .. } => {
                 let qc = QCols::new(*kexp);
                 let one = E::F::one();
@@ -585,6 +666,7 @@ impl Kind {
                 let rc = RqCols::new(spec);
                 let (acc, out) = (cols[rc.acc].clone(), cols[rc.out].clone());
                 let one = E::F::one();
+                // A table activation adds no polynomial constraint: its column is bound to `out` by the lookup `(table, exponent index, out, act)`.
                 if spec.mode() == Mode::Zero {
                     eval.add_constraint(acc);
                     eval.add_constraint(out);
@@ -707,6 +789,13 @@ impl FrameworkEval for NetEval {
                 }
                 Use::Pow2Yield { sh, p2, num: n } => {
                     eval.add_to_relation(RelationEntry::new(&self.lookups.pow2, num(n), &[value(sh), value(p2)]));
+                }
+                Use::Act { aid, eidx, r, out } => {
+                    let tuple = [E::F::from(BaseField::from(aid)), E::F::from(BaseField::from(eidx)), value(r), value(out)];
+                    eval.add_to_relation(RelationEntry::new(&self.lookups.act, E::EF::one(), &tuple));
+                }
+                Use::ActYield { aid, e, r, out, num: n } => {
+                    eval.add_to_relation(RelationEntry::new(&self.lookups.act, num(n), &[E::F::from(BaseField::from(aid)), value(e), value(r), value(out)]));
                 }
             }
         }

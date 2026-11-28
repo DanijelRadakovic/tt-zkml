@@ -30,7 +30,8 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args, tensor_return_value_t& outputs) {
     const auto& x = tensor_args.x;
     const auto& weights = tensor_args.weights;
-    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations);
+    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations, tensor_args.lut);
+    const uint32_t lut_tiles = plan.lut_tiles();
     const uint32_t L = plan.layers;
 
     zkml::common::check_if_cbs_can_fit_in_l1(
@@ -60,18 +61,23 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
     create_cb(n::c_acc, plan.cap_acc, DataFormat::Int32);
     create_cb(n::c_act_a, plan.cap_act, DataFormat::UInt8);
     create_cb(n::c_act_b, plan.cap_act, DataFormat::UInt8);
+    if (lut_tiles != 0) {
+        create_cb(n::c_lut, lut_tiles, DataFormat::UInt8);
+    }
     create_cb(n::c_out, plan.out_ring_pages, DataFormat::UInt8);
     create_cb(n::c_scale_x, n::scaler_pages, DataFormat::Float32);
     create_cb(n::c_scale_w, n::scaler_pages, DataFormat::Float32);
     create_cb(n::c_scale_out, n::scaler_pages, DataFormat::Float32);
 
-    // ---- reader: x, then the weights of layer 0, 1, ... into c_1 ----
+    // ---- reader: the lookup tables (if any), x, then the weights of layer 0, 1, ... into c_1 ----
     constexpr uint32_t reader_batch = 16;
-    std::vector<uint32_t> reader_ct_args = {reader_batch, L, plan.cap_w};
+    std::vector<uint32_t> reader_ct_args = {reader_batch, L, plan.cap_w, lut_tiles};
     // The accessor arguments of interleaved tensors of one dtype and memory config are the same for all of them, so one set serves
     // every weight and the reader can loop over the layers.
     TensorAccessorArgs(*x.buffer()).append_to(reader_ct_args);
     TensorAccessorArgs(*weights.front().buffer()).append_to(reader_ct_args);
+    // the third set is for the lookup tables; without them it is a placeholder (x's), so that the kernel has the same arguments either way
+    TensorAccessorArgs(lut_tiles != 0 ? *tensor_args.lut->buffer() : *x.buffer()).append_to(reader_ct_args);
     auto reader_config = ReaderDataMovementConfig(reader_ct_args);
     reader_config.compiler_include_paths = {kernel_include_dir()};  // network_layout.hpp
     const KernelHandle reader_id =
@@ -95,10 +101,19 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         unpack_to_dest_mode[n::c_x] = UnpackToDestMode::UnpackToDestFp32;
         unpack_to_dest_mode[n::c_w] = UnpackToDestMode::UnpackToDestFp32;
     }
-    // Mt, fp32 input, output ring pages, capacities of the weight / quantized-weight / accumulator / activation buffers (tiles). The
-    // layers are run-time arguments (below), so the kernel is the same for every number of layers.
+    // Mt, fp32 input, output ring pages, capacities of the weight / quantized-weight / accumulator / activation buffers (tiles), the tiles
+    // of the lookup tables and the smallest exponent they are generated for. The layers are run-time arguments (below), so the kernel is
+    // the same for every number of layers.
     std::vector<uint32_t> compute_ct_args = {
-        plan.Mt, plan.fp32_in ? 1u : 0u, plan.out_ring_pages, plan.cap_w, plan.cap_qw, plan.cap_acc, plan.cap_act};
+        plan.Mt,
+        plan.fp32_in ? 1u : 0u,
+        plan.out_ring_pages,
+        plan.cap_w,
+        plan.cap_qw,
+        plan.cap_acc,
+        plan.cap_act,
+        lut_tiles,
+        static_cast<uint32_t>(zkml::activation_tables::E_MIN)};
     const KernelHandle compute_id = CreateKernel(
         program,
         kernel_path(__FILE__, "kernels/compute/execute_network.cpp"),
@@ -114,17 +129,21 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         });
 
     // ---- runtime args ----
-    // compute: [0] number of layers, then per layer (Kt, Nt, relu). They follow from the shapes and the activations, which are part of
-    // the cache key, so they are not touched on a cache hit.
+    // compute: [0] number of layers, then per layer (Kt, Nt, relu, first lookup table or no_lut, number of tables, fixed output exponent).
+    // They follow from the shapes and the activations, which are part of the cache key, so they are not touched on a cache hit.
     std::vector<uint32_t> compute_args = {L};
     for (uint32_t l = 0; l < L; l++) {
         compute_args.push_back(plan.Kt[l]);
         compute_args.push_back(plan.Nt[l]);
         compute_args.push_back(plan.relu[l]);
+        compute_args.push_back(plan.lut.base[l]);
+        compute_args.push_back(plan.lut.count[l]);
+        compute_args.push_back(plan.lut.fixed[l]);
     }
     SetRuntimeArgs(program, compute_id, core, compute_args);
-    // reader: [0] x address, [1] x tiles, then per layer (weight address, weight tiles)
-    std::vector<uint32_t> reader_args = {x.buffer()->address(), plan.x_tiles()};
+    // reader: [0] x address, [1] x tiles, [2] address of the lookup tables, then per layer (weight address, weight tiles)
+    std::vector<uint32_t> reader_args = {
+        x.buffer()->address(), plan.x_tiles(), lut_tiles != 0 ? tensor_args.lut->buffer()->address() : 0u};
     for (uint32_t l = 0; l < L; l++) {
         reader_args.push_back(weights[l].buffer()->address());
         reader_args.push_back(plan.w_tiles(l));
@@ -161,8 +180,11 @@ void ExecuteNetworkOperation::SingleCore::override_runtime_arguments(
     // Shapes and dtypes are part of the cache key, so the tile counts are unchanged on a hit; only the addresses move.
     auto& reader_args = GetRuntimeArgs(program, shared.reader_id, core);
     reader_args[0] = tensor_args.x.buffer()->address();
+    if (tensor_args.lut.has_value()) {
+        reader_args[2] = tensor_args.lut->buffer()->address();
+    }
     for (uint32_t l = 0; l < L; l++) {
-        reader_args[2 + 2 * l] = tensor_args.weights[l].buffer()->address();
+        reader_args[3 + 2 * l] = tensor_args.weights[l].buffer()->address();
     }
     auto& writer_args = GetRuntimeArgs(program, shared.writer_id, core);
     writer_args[0] = outputs[ExecuteNetworkOperation::out_index()].buffer()->address();

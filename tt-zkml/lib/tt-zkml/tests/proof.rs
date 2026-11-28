@@ -7,7 +7,7 @@ use stwo::core::fields::qm31::SecureField;
 use tt_zkml::modelfile::ModelFile;
 use tt_zkml::proof::{self, Proof};
 use tt_zkml::witness::{effective, PublicInputs};
-use tt_zkml::{device, Device, Dtype, Layer, Model, Trace};
+use tt_zkml::{device, Activation, Device, Dtype, Layer, Model, Trace};
 
 fn main() {
     let device = Device::open(0).unwrap();
@@ -23,6 +23,27 @@ fn main() {
         let net = Network::new(Dtype::Bf16, &dims, 32, 11);
         honest_proof(&device, &net);
     }
+    // The table activations: every one of them, on networks of several depths and widths (the activation on every layer, so also on the output
+    // of the network), in both float formats; then all of them in one network. The device's output must be the CPU's (the witness is rebuilt from
+    // the trace and compared), the proof must verify against the commitment of this model, and forged traces and proofs must be refused.
+    use Activation::*;
+    for act in [Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1)] {
+        for (dims, batch, dtype) in [(vec![32, 32], 32, Dtype::F32), (vec![64, 128, 32], 32, Dtype::Bf16), (vec![96, 64, 160, 32], 64, Dtype::F32)] {
+            let net = Network::with_activations(dtype, &dims, &vec![act; dims.len() - 1], batch, 21);
+            let (trace, proof) = honest_proof(&device, &net);
+            if dims.len() == 3 {
+                forged_traces(&net, &trace);
+                forged_proofs(&net, &proof);
+                forged_activations(&net, &proof);
+            }
+            println!("{act:?} {dims:?} batch {batch} {dtype:?}: ok");
+        }
+    }
+    let net = Network::with_activations(Dtype::Bf16, &[64, 96, 32, 128, 64, 32, 32], &[Relu, Sigmoid, Swish, LeakyRelu(0.2), Tanh, Gelu], 32, 23);
+    let (trace, proof) = honest_proof(&device, &net);
+    forged_traces(&net, &trace);
+    forged_activations(&net, &proof);
+    println!("mixed activations: ok");
     drop(device);
     println!("all tests passed");
 }
@@ -46,9 +67,16 @@ struct Network {
 }
 
 impl Network {
+    /// ReLU on every layer but the last.
     fn new(dtype: Dtype, dims: &[u32], batch: u32, seed: u64) -> Self {
         let n = dims.len() - 1;
-        let layers: Vec<Layer> = (0..n).map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], relu: l + 1 < n }).collect();
+        let acts: Vec<Activation> = (0..n).map(|l| (l + 1 < n).into()).collect();
+        Self::with_activations(dtype, dims, &acts, batch, seed)
+    }
+
+    fn with_activations(dtype: Dtype, dims: &[u32], acts: &[Activation], batch: u32, seed: u64) -> Self {
+        let n = dims.len() - 1;
+        let layers: Vec<Layer> = (0..n).map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l] }).collect();
         let weights = layers.iter().enumerate().map(|(l, ly)| lcg(seed + l as u64, (ly.in_features * ly.out_features) as usize, -1.0, 1.0)).collect();
         let input = lcg(seed + 100, (batch * dims[0]) as usize, -2.0, 2.0);
         Self { model: ModelFile { dtype, layers, weights }, input, batch }
@@ -65,7 +93,7 @@ impl Network {
     }
 }
 
-/// The float network on the CPU (the floats the device sees): `relu?(x @ w)` per layer.
+/// The float network on the CPU (the floats the device sees): `activation(x @ w)` per layer.
 fn float_forward(net: &Network) -> Vec<f32> {
     let mut x = effective(&net.input, net.model.dtype);
     for (l, layer) in net.model.layers.iter().enumerate() {
@@ -79,9 +107,18 @@ fn float_forward(net: &Network) -> Vec<f32> {
                 }
             }
         }
-        if layer.relu {
-            y.iter_mut().for_each(|v| *v = v.max(0.0));
-        }
+        let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+        y.iter_mut().for_each(|v| {
+            *v = match layer.activation {
+                Activation::None => *v,
+                Activation::Relu => v.max(0.0),
+                Activation::Sigmoid => sig(*v),
+                Activation::Tanh => v.tanh(),
+                Activation::Swish => *v * sig(*v),
+                Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
+                Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
+            }
+        });
         x = y;
     }
     x
@@ -108,10 +145,20 @@ fn honest_proof(device: &Device, net: &Network) -> (Trace, Proof) {
     proof::verify(&proof, &net.public()).unwrap();
     // the dequantized output: the same from the trace and from the proof, and close to the float network on the CPU
     assert_eq!(proof.dequantized_output(), trace.dequantized_output());
+    assert_eq!(tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1, trace.output_exponent as i64, "the exponent of the output");
     let (got, want) = (trace.dequantized_output(), float_forward(net));
     let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
     let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
-    assert!(worst <= 0.1 * scale, "the dequantized output is off by {worst}, the largest output is {scale}");
+    let mean = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).sum::<f32>() / got.len() as f32;
+    if net.model.layers.iter().any(|l| l.activation.is_table()) {
+        // 7 bits for the whole range of the accumulators in front of a table activation, and the errors of the layers add up: where a saturating
+        // function is steep a single output can be far from the float network (even on the other side of zero in a deep random tanh network). Only
+        // the mean is asserted; the worst element is printed.
+        println!("    dequantized output: largest {scale:.3}, mean error {mean:.4}, worst error {worst:.4}");
+        assert!(mean <= 0.08 * scale, "the dequantized output: mean error {mean}, worst {worst}, the largest output is {scale}");
+    } else {
+        assert!(worst <= 0.1 * scale, "the dequantized output is off by {worst}, the largest output is {scale}");
+    }
     // the proof round-trips through its serialization
     let again = Proof::from_bytes(&proof.to_bytes()).unwrap();
     proof::verify(&again, &net.public()).unwrap();
@@ -158,7 +205,7 @@ fn forged_traces(net: &Network, trace: &Trace) {
     model.weights[0][0] = -model.weights[0][0] - 0.5;
     refused(&model, &net.input, trace, "other weights");
     let mut model = net.model.clone();
-    model.layers[0].relu = !model.layers[0].relu;
+    model.layers[0].activation = (model.layers[0].activation != Activation::Relu).into();
     refused(&model, &net.input, trace, "another activation");
     refused(&net.model, &net.input[1..], trace, "an input of the wrong size");
 }
@@ -186,7 +233,7 @@ fn forged_proofs(net: &Network, proof: &Proof) {
     rejected(&forged, &public, "another output");
     for edit in [
         |p: &mut Proof| p.specs[0].ko -= 1,
-        |p: &mut Proof| p.specs[1].relu = !p.specs[1].relu,
+        |p: &mut Proof| p.specs[1].act = (!p.specs[1].relu()).into(),
         |p: &mut Proof| p.specs[0].kw += 1,
         |p: &mut Proof| p.specs.iter_mut().for_each(|s| s.kx -= 1),
         |p: &mut Proof| p.specs[0].m *= 2,
@@ -231,7 +278,7 @@ fn forged_proofs(net: &Network, proof: &Proof) {
     model.weights.pop();
     rejected(proof, &PublicInputs::new(&model, &net.input).unwrap(), "the commitment of a model with fewer layers");
     let mut other = public.clone();
-    other.model.layers[0].relu = !other.model.layers[0].relu;
+    other.model.layers[0].activation = (other.model.layers[0].activation != Activation::Relu).into();
     rejected(proof, &other, "a commitment with another activation");
     let mut other = public.clone();
     other.model.root[31] ^= 0x80;
@@ -242,6 +289,32 @@ fn forged_proofs(net: &Network, proof: &Proof) {
     if effective(&other.input, other.model.dtype) != effective(&net.input, net.model.dtype) {
         rejected(proof, &other, "the input rounded as another dtype");
     }
+}
+
+/// A proof of a network with table activations is about exactly those activations: the statement and the commitment of any other activation (or
+/// slope) are rejected, and so is a device trace whose output was not activated.
+fn forged_activations(net: &Network, proof: &Proof) {
+    let public = net.public();
+    let rejected = |p: &Proof, public: &PublicInputs, what: &str| assert!(proof::verify(p, public).is_err(), "the verifier accepted {what}");
+    for (l, layer) in net.model.layers.iter().enumerate() {
+        if !layer.activation.is_table() {
+            continue;
+        }
+        let others = [Activation::None, Activation::Relu, Activation::LeakyRelu(0.37), if layer.activation == Activation::Tanh { Activation::Gelu } else { Activation::Tanh }];
+        for other in others {
+            let mut forged = proof.clone();
+            forged.specs[l].act = other;
+            rejected(&forged, &public, "a statement with another activation");
+            let mut model = public.clone();
+            model.model.layers[l].activation = other;
+            rejected(proof, &model, "the commitment of a model with another activation");
+            rejected(&forged, &model, "another activation in the statement and in the commitment");
+        }
+    }
+    // an output that is not the table entry (here: one value changed by one unit) is not the output of the proof
+    let mut forged = proof.clone();
+    forged.output[1] += if forged.output[1] < 127 { 1 } else { -1 };
+    rejected(&forged, &public, "a changed output");
 }
 
 fn claimed_one() -> SecureField {

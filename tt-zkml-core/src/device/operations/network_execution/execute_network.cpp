@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <numeric>
 
+#include "activation_bank.hpp"
 #include "device/execute_network_device_operation.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
@@ -45,11 +46,26 @@ std::vector<int32_t> NetworkResult::acc_values(uint32_t l) const {
     return v;
 }
 
+std::optional<ttnn::Tensor> make_activation_bank(
+    tt::tt_metal::distributed::MeshDevice* device, const std::vector<Activation>& activations, const std::vector<float>& leaky_slopes) {
+    const LutLayout layout = LutLayout::make(activations);
+    if (layout.tables == 0) {
+        return std::nullopt;
+    }
+    const auto spec = tt::tt_metal::TensorSpec(
+        ttnn::Shape({32 * layout.tiles(), 32}),
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::UINT8, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(activation_bank_values(activations, leaky_slopes), spec, device);
+}
+
 NetworkResult execute_network(
     const ttnn::Tensor& x,
     const std::vector<ttnn::Tensor>& weights,
     const std::vector<Activation>& activations,
-    const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config,
+    const std::vector<float>& leaky_slopes,
+    const std::optional<ttnn::Tensor>& lut_bank) {
     using Op = zkml::operations::network_execution::ExecuteNetworkOperation;
     // Checked here: the output specs are computed before the device operation validates its arguments.
     TT_FATAL(!weights.empty(), "execute_network: at least one layer is needed");
@@ -62,7 +78,8 @@ NetworkResult execute_network(
         .activations = activations,
         .output_memory_config = output_memory_config.value_or(x.memory_config()),
     };
-    auto outputs = ttnn::device_operation::launch<Op>(attributes, Op::tensor_args_t{x, weights});
+    const std::optional<ttnn::Tensor> lut = lut_bank.has_value() ? lut_bank : make_activation_bank(x.device(), activations, leaky_slopes);
+    auto outputs = ttnn::device_operation::launch<Op>(attributes, Op::tensor_args_t{x, weights, lut});
 
     NetworkResult result;
     result.out = outputs[Op::out_index()];

@@ -50,7 +50,7 @@ fn main() {
     let acc = [1000i32, -2500, 300];
     let ko = choose_ko(&acc);
     for relu in [false, true] {
-        let spec = LayerSpec { m: 1, k: 1, n: 3, relu, ko, kw: 0, kx: 0 };
+        let spec = LayerSpec { m: 1, k: 1, n: 3, act: relu.into(), ko, kw: 0, kx: 0 };
         let rc = RqCols::new(&spec);
         println!("relu={relu}: ko={ko} mode={:?} T={}", spec.mode(), spec.hit_threshold());
         let hit = acc.iter().position(|a| a.unsigned_abs() >= spec.hit_threshold()).unwrap();

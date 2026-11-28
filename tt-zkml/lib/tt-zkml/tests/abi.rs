@@ -1,6 +1,6 @@
 // A test program without the libtest harness (`harness = false` in Cargo.toml): the device context of tt-metal is thread-affine (its chip lock is released at
 // process exit on the main thread), and libtest runs every test on a thread of its own. Here everything runs on the main thread.
-use tt_zkml::{device, Device, Dtype, Layer, Model};
+use tt_zkml::{device, Activation, Device, Dtype, Layer, Model};
 
 fn main() {
     abi_and_version();
@@ -44,13 +44,13 @@ fn lcg(seed: u64, n: usize, lo: f32, hi: f32) -> Vec<f32> {
 fn forward_on_the_device() {
     assert!(device::num_devices().unwrap() >= 1);
     let dev = Device::open(0).unwrap();
-    let layers = [Layer { in_features: 64, out_features: 128, relu: true }, Layer { in_features: 128, out_features: 32, relu: false }];
+    let layers = [Layer { in_features: 64, out_features: 128, activation: Activation::Relu }, Layer { in_features: 128, out_features: 32, activation: Activation::None }];
     let mut model = Model::new(&dev, &layers, Dtype::Bf16).unwrap();
 
     // not loaded yet, a wrong batch, a wrong chain
     let x = lcg(1, 64 * 64, -2.0, 2.0);
     assert!(model.forward(&x, 64).is_err());
-    assert!(Model::new(&dev, &[Layer { in_features: 64, out_features: 128, relu: false }, Layer { in_features: 64, out_features: 32, relu: false }], Dtype::Bf16).is_err());
+    assert!(Model::new(&dev, &[Layer { in_features: 64, out_features: 128, activation: Activation::None }, Layer { in_features: 64, out_features: 32, activation: Activation::None }], Dtype::Bf16).is_err());
 
     model.load_parameters(&[lcg(2, 64 * 128, -1.0, 1.0), lcg(3, 128 * 32, -1.0, 1.0)]).unwrap();
     assert!(model.forward(&x, 16).is_err());
@@ -65,5 +65,15 @@ fn forward_on_the_device() {
     assert!(t.output_values().iter().all(|v| v.abs() <= 127));
     // deterministic
     assert_eq!(model.forward(&x, 64).unwrap(), t);
+
+    // table activations: the exponent of the output restarts at 7 after a sigmoid; a bad slope is refused by the library
+    let layers = [Layer::new(64, 64, Activation::Swish), Layer::new(64, 32, Activation::LeakyRelu(0.25)), Layer::new(32, 32, Activation::Sigmoid)];
+    let mut model = Model::new(&dev, &layers, Dtype::F32).unwrap();
+    model.load_parameters(&[lcg(4, 64 * 64, -1.0, 1.0), lcg(5, 64 * 32, -1.0, 1.0), lcg(6, 32 * 32, -1.0, 1.0)]).unwrap();
+    let t = model.forward(&lcg(7, 32 * 64, -2.0, 2.0), 32).unwrap();
+    assert_eq!(t.output_exponent, 7);
+    assert!(t.output_values().iter().all(|v| (0..=127).contains(v)));
+    assert!(t.dequantized_output().iter().all(|v| (0.0..1.0).contains(v)));
+    assert!(Model::new(&dev, &[Layer::new(32, 32, Activation::LeakyRelu(1.5))], Dtype::F32).is_err());
 
 }

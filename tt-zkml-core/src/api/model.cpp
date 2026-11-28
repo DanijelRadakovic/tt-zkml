@@ -4,6 +4,9 @@
 
 #include "api/model.hpp"
 
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -14,6 +17,8 @@
 #include <ttnn/types.hpp>
 #include <tt-umd/pcie/pci_device.hpp>
 
+#include "common/activation.hpp"
+#include "device/operations/network_execution/activation_bank.hpp"
 #include "device/operations/network_execution/execute_network.hpp"
 
 namespace zkml {
@@ -21,6 +26,24 @@ namespace zkml {
 namespace {
 
 tt::tt_metal::DataType to_tt(DataType t) { return t == DataType::Float32 ? tt::tt_metal::DataType::FLOAT32 : tt::tt_metal::DataType::BFLOAT16; }
+
+zkml::prim::Activation to_prim(Activation a) { return static_cast<zkml::prim::Activation>(static_cast<uint32_t>(a)); }
+
+std::vector<zkml::prim::Activation> activations_of(const std::vector<LayerSpec>& layers) {
+    std::vector<zkml::prim::Activation> acts;
+    for (const auto& s : layers) {
+        acts.push_back(to_prim(s.activation));
+    }
+    return acts;
+}
+
+std::vector<float> slopes_of(const std::vector<LayerSpec>& layers) {
+    std::vector<float> slopes;
+    for (const auto& s : layers) {
+        slopes.push_back(s.leaky_slope);
+    }
+    return slopes;
+}
 
 tt::tt_metal::TensorSpec matrix_spec(uint32_t rows, uint32_t cols, DataType t) {
     return tt::tt_metal::TensorSpec(
@@ -61,6 +84,16 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype) :
         if (l > 0 && layers_[l - 1].out_features != s.in_features) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": in_features does not match out_features of the previous layer");
         }
+        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::LeakyReLU)) {
+            throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
+        }
+        if (s.activation == Activation::LeakyReLU && !zkml::activation::valid_slope(s.leaky_slope)) {
+            throw std::invalid_argument("layer " + std::to_string(l) + ": the slope of a leaky ReLU must be in [0, 1]");
+        }
+    }
+    // the lookup tables of the table activations go to the device once
+    if (auto bank = zkml::prim::make_activation_bank(mesh_.get(), activations_of(layers_), slopes_of(layers_))) {
+        lut_.push_back(std::move(*bank));
     }
 }
 
@@ -95,11 +128,8 @@ Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
         throw std::invalid_argument("forward: x must have batch * in_features = " + std::to_string(static_cast<size_t>(batch) * in) + " values");
     }
     ttnn::Tensor tx = ttnn::Tensor::from_vector(x, matrix_spec(batch, in, dtype_), mesh_.get());
-    std::vector<zkml::prim::Activation> acts;
-    for (const auto& s : layers_) {
-        acts.push_back(s.relu ? zkml::prim::Activation::ReLU : zkml::prim::Activation::None);
-    }
-    const auto r = zkml::prim::execute_network(tx, weights_, acts);
+    const auto r = zkml::prim::execute_network(
+        tx, weights_, activations_of(layers_), std::nullopt, slopes_of(layers_), lut_.empty() ? std::nullopt : std::optional<ttnn::Tensor>(lut_.front()));
 
     Trace t;
     t.batch = batch;
@@ -107,11 +137,16 @@ Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
     t.widths = r.widths;
     t.output = r.out.to_vector<uint8_t>();
     t.scaler_x = r.scaler_x();
+    int64_t e = std::ilogb(t.scaler_x);
     for (uint32_t l = 0; l < r.layers(); l++) {
         t.scaler_w.push_back(r.scaler_w(l));
         t.scaler_out.push_back(r.scaler_out(l));
         t.acc.push_back(r.acc_raw(l));
+        const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
+        e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_output_exponent
+                                                              : e + std::ilogb(t.scaler_w.back()) + std::ilogb(t.scaler_out.back());
     }
+    t.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));
     return t;
 }
 

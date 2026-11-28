@@ -45,8 +45,17 @@ cargo run --release --bin tt-zkml -- verify --proof /tmp/demo/proof.bin --commit
 #   proof valid (2 layers, output 1024 values), verified in 0.01 s      (exit code 1 and a message if it is not valid)
 ```
 
-A model is a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "relu": true, "weights": "w0.f32"}, ...]}`) and the weights
+A model is a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`) and the weights
 as little-endian f32 (`[in, out]` row-major); the input is a little-endian f32 file (`[batch, in]` row-major). All sizes are multiples of 32.
+
+Activations of a layer: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"` and `{"leaky_relu": 0.01}`. The ReLU is exact on the integer
+accumulator. The others are lookup tables on the requantized int8 output of the layer, the same tables on the device (a pass over the output bytes
+in the kernel) and in the circuit (a lookup argument), so they are proven like everything else. The softmax is not supported.
+
+```bash
+# an example with other activations (one per layer), proven and verified the same way
+cargo run --release --bin tt-zkml -- example --out /tmp/demo2 --dims 64,128,64,32 --activation gelu,leaky_relu,sigmoid --leaky-slope 0.2
+```
 
 ### Rust library
 
@@ -56,10 +65,10 @@ The same flow as a program, `tt-zkml/lib/tt-zkml/examples/quickstart.rs` (`cargo
 use tt_zkml::modelfile::ModelFile;
 use tt_zkml::proof::{ModelCommitment, VerifyingKey};
 use tt_zkml::witness::PublicInputs;
-use tt_zkml::{device, proof, Device, Dtype, Layer, Model};
+use tt_zkml::{device, proof, Activation, Device, Dtype, Layer, Model};
 
 // A model: float weights `[in, out]` row-major per layer, and a float input `[batch, in]`.
-let layers = vec![Layer { in_features: 64, out_features: 128, relu: true }, Layer { in_features: 128, out_features: 32, relu: false }];
+let layers = vec![Layer::new(64, 128, Activation::Relu), Layer::new(128, 32, Activation::None)];   // or Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.01)
 let model_file = ModelFile { dtype: Dtype::Bf16, layers, weights };   // weights: Vec<Vec<f32>>, input: Vec<f32> (batch 32)
 
 // 1. Run it on the device: the trace holds the output, and the int32 accumulators and the scalers of every layer.

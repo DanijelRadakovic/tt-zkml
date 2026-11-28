@@ -17,13 +17,14 @@ Threads: the device context of tt-metal is thread-affine: open the Device, creat
 process exits (use the `with` blocks).
 """
 import ctypes
+import math
 import os
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 TTZK_OK, TTZK_ERR_INVALID_ARGUMENT, TTZK_ERR_DEVICE, TTZK_ERR_INTERNAL = 0, 1, 2, 3
 _DTYPES = {"f32": 0, "float32": 0, "bf16": 1, "bfloat16": 1}
@@ -38,11 +39,17 @@ class TtZkmlError(RuntimeError):
 
 
 class _Layer(ctypes.Structure):
-    _fields_ = [("in_features", ctypes.c_uint32), ("out_features", ctypes.c_uint32), ("relu", ctypes.c_uint32)]
+    _fields_ = [("in_features", ctypes.c_uint32), ("out_features", ctypes.c_uint32), ("activation", ctypes.c_uint32), ("leaky_slope", ctypes.c_float)]
 
 
 class _TraceInfo(ctypes.Structure):
-    _fields_ = [("batch", ctypes.c_uint32), ("in_features", ctypes.c_uint32), ("layers", ctypes.c_uint32), ("scaler_x", ctypes.c_float)]
+    _fields_ = [
+        ("batch", ctypes.c_uint32),
+        ("in_features", ctypes.c_uint32),
+        ("layers", ctypes.c_uint32),
+        ("scaler_x", ctypes.c_float),
+        ("output_exponent", ctypes.c_int32),
+    ]
 
 
 class _TraceLayer(ctypes.Structure):
@@ -132,11 +139,25 @@ def _ptr(a: "array"):
     return ctypes.cast(addr, ctypes.POINTER(ctypes.c_float))
 
 
+#: The activations of a layer (`ttzk_activation`). "relu" is exact on the integer accumulator; the others are lookup tables on the requantized
+#: int8 output of the layer.
+ACTIVATIONS = {"none": 0, "relu": 1, "sigmoid": 2, "tanh": 3, "swish": 4, "gelu": 5, "leaky_relu": 6}
+
+
 @dataclass
 class Layer:
     in_features: int
     out_features: int
-    relu: bool = False
+    relu: bool = False  # shorthand for activation="relu"
+    activation: str = "none"
+    leaky_slope: float = 0.01  # the slope of "leaky_relu", in [0, 1]
+
+    def _activation_id(self) -> int:
+        if self.activation not in ACTIVATIONS:
+            raise ValueError(f"activation must be one of {sorted(ACTIVATIONS)}")
+        if self.relu and self.activation not in ("none", "relu"):
+            raise ValueError("relu=True cannot be combined with another activation")
+        return ACTIVATIONS["relu"] if self.relu else ACTIVATIONS[self.activation]
 
 
 @dataclass
@@ -160,6 +181,11 @@ class Trace:
     scaler_x: float
     layers: list  # of LayerTrace
     output: bytes  # [batch, out_features of the last layer], sign-magnitude int8 (bit 7 = sign)
+    output_exponent: int = 0  # an output value v stands for the real v * 2^-output_exponent
+
+    def dequantized_output(self) -> list:
+        """The output as floats: approximately what the unquantized network computes."""
+        return [math.ldexp(v, -self.output_exponent) for v in self.output_values()]
 
     def acc(self, layer: int) -> list:
         return self.layers[layer].acc
@@ -198,7 +224,7 @@ class Model:
         if dtype not in _DTYPES:
             raise ValueError(f"dtype must be one of {sorted(_DTYPES)}")
         self._layers = list(layers)
-        arr = (_Layer * len(self._layers))(*[_Layer(l.in_features, l.out_features, 1 if l.relu else 0) for l in self._layers])
+        arr = (_Layer * len(self._layers))(*[_Layer(l.in_features, l.out_features, l._activation_id(), l.leaky_slope) for l in self._layers])
         self._h = ctypes.c_void_p()
         self._device = device  # keeps the device alive
         _check(_lib.ttzk_model_create(device._h, arr, len(self._layers), _DTYPES[dtype], ctypes.byref(self._h)))
@@ -225,7 +251,7 @@ class Model:
             data = ctypes.POINTER(ctypes.c_uint8)()
             n = ctypes.c_size_t()
             _check(_lib.ttzk_trace_get_output(t, ctypes.byref(data), ctypes.byref(n)))
-            return Trace(info.batch, info.in_features, info.scaler_x, layers, bytes(data[: n.value]))
+            return Trace(info.batch, info.in_features, info.scaler_x, layers, bytes(data[: n.value]), info.output_exponent)
         finally:
             _lib.ttzk_trace_destroy(t)
 

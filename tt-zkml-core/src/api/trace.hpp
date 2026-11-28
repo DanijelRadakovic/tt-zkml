@@ -23,6 +23,10 @@ struct Trace {
     std::vector<float> scaler_w;        ///< 2^kw_l, the quantization scaler of the weights of layer l
     std::vector<float> scaler_out;      ///< 2^k_l of the requantization of layer l; its output is the quantized input of layer l + 1
 
+    /// The exponent of the output: an output value `v` stands for the real `v * 2^-output_exponent`. It is `kx + sum(kw_l + k_l)`, restarted at 7
+    /// after a sigmoid or a tanh layer (whose results are in units of 1/128).
+    int32_t output_exponent = 0;
+
     /// Per layer, `[batch, N_l]` row-major: the raw sign-magnitude bits of the int32 accumulator `q_x @ q_w`, before the activation
     /// (bit 31 = sign, bits 0..30 = magnitude).
     std::vector<std::vector<uint32_t>> acc;

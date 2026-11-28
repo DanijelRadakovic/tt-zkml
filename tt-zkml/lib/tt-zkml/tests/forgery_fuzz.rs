@@ -23,7 +23,7 @@ use stwo::core::fields::m31::BaseField;
 use stwo::prover::backend::Column;
 use stwo::prover::backend::simd::column::BaseColumn;
 
-use tt_zkml::air::spec::{LayerSpec, choose_ko};
+use tt_zkml::air::spec::{Activation, LayerSpec, choose_ko, exponents};
 use tt_zkml::air::trace::HOOK;
 use tt_zkml::air::Kind;
 use tt_zkml::device::Dtype;
@@ -74,17 +74,30 @@ fn float(rng: &mut Rng, scale: f32) -> f32 {
     }
 }
 
-fn random_network(rng: &mut Rng) -> (NetworkWitness, Vec<usize>, Vec<bool>) {
+/// An activation: none, ReLU or one of the table activations (a leaky ReLU with a slope from a few interesting ones).
+fn random_activation(rng: &mut Rng) -> Activation {
+    match rng.below(10) {
+        0..=2 => Activation::None,
+        3..=4 => Activation::Relu,
+        5 => Activation::Sigmoid,
+        6 => Activation::Tanh,
+        7 => Activation::Swish,
+        8 => Activation::Gelu,
+        _ => Activation::LeakyRelu([0.0, 0.01, 0.1, 0.25, 0.5, 1.0, 0.3][rng.below(7)]),
+    }
+}
+
+fn random_network(rng: &mut Rng) -> (NetworkWitness, Vec<usize>, Vec<Activation>) {
     loop {
         let layers = 1 + rng.below(3);
         let m = 1 + rng.below(6);
         let dims: Vec<usize> = (0..=layers).map(|_| 1 + rng.below(10)).collect();
-        let relu: Vec<bool> = (0..layers).map(|_| rng.chance(50)).collect();
+        let relu: Vec<Activation> = (0..layers).map(|_| random_activation(rng)).collect();
         let dtype = if rng.chance(40) { Dtype::Bf16 } else { Dtype::F32 };
         let (sx, sw) = (1.0 + rng.unit() * 3.0, 0.2 + rng.unit() * 2.0);
         let x: Vec<f32> = (0..m * dims[0]).map(|_| float(rng, sx)).collect();
         let w: Vec<Vec<f32>> = (0..layers).map(|l| (0..dims[l] * dims[l + 1]).map(|_| float(rng, sw)).collect()).collect();
-        if let Ok(net) = NetworkWitness::simulate(m, &dims, &relu, &x, &w, dtype) {
+        if let Ok(net) = NetworkWitness::simulate_with(m, &dims, &relu, &x, &w, dtype) {
             if net.check().is_ok() {
                 return (net, dims, relu);
             }
@@ -102,18 +115,24 @@ fn recompute(w: &mut NetworkWitness, from: usize, keep_ko: bool) {
         if !keep_ko {
             w.specs[l].ko = choose_ko(&acc);
         }
-        let spec = w.specs[l];
-        w.out[l] = acc.iter().map(|&a| activate(a, &spec)).collect();
         w.acc[l] = acc;
+        derive_outputs(w, l);
     }
+}
+
+/// The requantized values and the output of layer `l` from its accumulators, its exponent and its activation, as an honest prover computes them.
+fn derive_outputs(w: &mut NetworkWitness, l: usize) {
+    let spec = w.specs[l];
+    let e = exponents(&w.specs)[l].0;
+    w.pre[l] = w.acc[l].iter().map(|&a| activate(a, &spec)).collect();
+    w.out[l] = w.pre[l].iter().map(|&r| spec.act.apply(e, r).unwrap_or(r)).collect();
 }
 
 /// Treats the accumulators of layer `l` as the truth (an attacker who skips the matmul): the exponent and the output are derived from them, the rest of
 /// the network is recomputed honestly from that output.
 fn reconcile_from_acc(w: &mut NetworkWitness, l: usize) {
     w.specs[l].ko = choose_ko(&w.acc[l]);
-    let spec = w.specs[l];
-    w.out[l] = w.acc[l].iter().map(|&a| activate(a, &spec)).collect();
+    derive_outputs(w, l);
     recompute(w, l + 1, false);
 }
 
@@ -132,7 +151,7 @@ fn forge_witness(rng: &mut Rng, w: &mut NetworkWitness) -> String {
     let mut what = Vec::new();
     for _ in 0..1 + rng.below(3) {
         let l = rng.below(w.specs.len());
-        match rng.below(15) {
+        match rng.below(20) {
             0 => {
                 let i = rng.below(w.q_x0.len());
                 w.q_x0[i] = if rng.chance(50) { w.q_x0[i] + rng.range(-2, 2) as i32 } else { some_value(rng) };
@@ -167,8 +186,8 @@ fn forge_witness(rng: &mut Rng, w: &mut NetworkWitness) -> String {
                 what.push("kx".to_string());
             }
             7 => {
-                w.specs[l].relu = !w.specs[l].relu;
-                what.push(format!("relu[{l}]"));
+                w.specs[l].act = other_activation(rng, w.specs[l].act);
+                what.push(format!("activation[{l}]"));
             }
             8 => {
                 // the prover's own float differs from the public one
@@ -196,18 +215,51 @@ fn forge_witness(rng: &mut Rng, w: &mut NetworkWitness) -> String {
                 what.push(format!("out[{l}][{i}] + propagate"));
             }
             12 => {
-                // the activation flipped, everything after it derived consistently
-                w.specs[l].relu = !w.specs[l].relu;
+                // another activation, everything after it derived consistently
+                w.specs[l].act = other_activation(rng, w.specs[l].act);
                 reconcile_from_acc(w, l);
-                what.push(format!("relu[{l}] + reconcile"));
+                what.push(format!("activation[{l}] + reconcile"));
             }
             13 => {
                 // an exponent that is not the largest, outputs derived consistently from it
                 w.specs[l].ko += rng.range(-2, 1) as i32;
-                let spec = w.specs[l];
-                w.out[l] = w.acc[l].iter().map(|&a| activate(a, &spec)).collect();
+                derive_outputs(w, l);
                 recompute(w, l + 1, false);
                 what.push(format!("ko[{l}] + derive outputs"));
+            }
+            14 => {
+                // a requantized value that is not the requantization, its activation applied honestly, the rest derived from it
+                let i = rng.below(w.pre[l].len());
+                w.pre[l][i] = some_value(rng).clamp(-127, 127);
+                let e = exponents(&w.specs)[l].0;
+                w.out[l][i] = w.specs[l].act.apply(e, w.pre[l][i]).unwrap_or(w.pre[l][i]);
+                recompute(w, l + 1, false);
+                what.push(format!("pre[{l}][{i}] + activate + propagate"));
+            }
+            15 => {
+                // the outputs of a layer activated with the table of another exponent, the rest derived from them
+                let e = exponents(&w.specs)[l].0 + rng.range(-4, 4);
+                let act = w.specs[l].act;
+                w.out[l] = w.pre[l].iter().map(|&r| act.apply(e, r).unwrap_or(r)).collect();
+                recompute(w, l + 1, false);
+                what.push(format!("out[{l}] from the table of another exponent + propagate"));
+            }
+            16 => {
+                // the outputs of a layer computed with another activation than the statement's, the rest derived from them
+                let e = exponents(&w.specs)[l].0;
+                let act = other_activation(rng, w.specs[l].act);
+                w.out[l] = w.pre[l].iter().map(|&r| act.apply(e, r).unwrap_or(r)).collect();
+                recompute(w, l + 1, false);
+                what.push(format!("out[{l}] by {act:?} + propagate"));
+            }
+            17 => {
+                // one output replaced by another entry of the right table (the value of a neighbouring r), the rest derived from it
+                let i = rng.below(w.out[l].len());
+                let e = exponents(&w.specs)[l].0;
+                let r = (w.pre[l][i] + rng.range(-3, 3) as i32).clamp(-127, 127);
+                w.out[l][i] = w.specs[l].act.apply(e, r).unwrap_or(r);
+                recompute(w, l + 1, false);
+                what.push(format!("out[{l}][{i}] = T[r'] + propagate"));
             }
             _ => {
                 // another network altogether: different weights quantized and run honestly, claimed for the public floats
@@ -224,6 +276,16 @@ fn forge_witness(rng: &mut Rng, w: &mut NetworkWitness) -> String {
         what.push(format!("recompute(from {from}, keep_ko {keep})"));
     }
     what.join(", ")
+}
+
+/// An activation that differs from `current`.
+fn other_activation(rng: &mut Rng, current: Activation) -> Activation {
+    loop {
+        let a = random_activation(rng);
+        if a != current {
+            return a;
+        }
+    }
 }
 
 // ---- forging the columns ----
@@ -367,8 +429,8 @@ fn a_forger_cannot_make_the_verifier_accept_a_false_statement() {
                 }
                 4 => {
                     let l = rng.below(t.specs.len());
-                    t.specs[l].relu = !t.specs[l].relu;
-                    "relu"
+                    t.specs[l].act = other_activation(&mut rng, t.specs[l].act);
+                    "activation"
                 }
                 5 => {
                     let i = rng.below(t.claimed_sums.len());
@@ -408,7 +470,7 @@ fn a_forger_cannot_make_the_verifier_accept_a_false_statement() {
             }
             2 => {
                 let l = rng.below(other.model.layers.len());
-                other.model.layers[l].relu = !other.model.layers[l].relu;
+                other.model.layers[l].activation = other_activation(&mut rng, other.model.layers[l].activation);
                 same_model = false;
             }
             3 => {

@@ -44,7 +44,8 @@ struct NetworkResult {
 /**
  * @brief A network of quantized layers on one core, in one program: `y = layer_{L-1}(... layer_1(layer_0(x)))`.
  *
- * Layer `l` is what `execute_layer` computes: `out_l = requantize(activation(q_x_l @ q_w_l))`. Only the input `x` of
+ * Layer `l` is what `execute_layer` computes: `out_l = requantize(activation(q_x_l @ q_w_l))`; for the table activations (sigmoid, tanh, swish,
+ * gelu, leaky ReLU: common/activation.hpp) it is `out_l = T(requantize(q_x_l @ q_w_l))`, a lookup on the requantized int8 value. Only the input `x` of
  * layer 0 and the weights are quantized (per tensor, to 8 bits, with a power-of-two scaler, `Q = 127`, round half to
  * even). The requantized output of layer l is the quantized input of layer l + 1: it stays in L1 as int8 between the
  * layers and is never dequantized. All layers run in one compute kernel; the weights are streamed one layer at a time,
@@ -54,8 +55,13 @@ struct NetworkResult {
  * @param weights L tensors, `weights[l]` is `[K_l, N_l]` with `K_{l+1} == N_l`, same dtype as `x`, TILE layout,
  * interleaved, on device; `N_l` a multiple of 32; `K_l <= 66560`. L is at most 6 (the kernel text of the layers must
  * fit the kernel config buffer).
- * @param activations one per layer, applied to the integer accumulator before the requantization.
+ * @param activations one per layer. ReLU is applied to the integer accumulator before the requantization; a table activation to the requantized
+ * value (the exponent of the scaler is still chosen from the raw accumulator).
  * @param output_memory_config Memory config of all outputs. Defaults to the one of `x`.
+ * @param leaky_slopes `leaky_slopes[l]` is the slope of layer l if it is a leaky ReLU (in [0, 1]); ignored for the other layers. May be empty if no
+ * layer is one.
+ * @param lut_bank The lookup tables of the table activations, from `make_activation_bank` with the same activations and slopes. If not given and
+ * a layer needs them, they are built and copied to the device in this call (a model should build them once).
  *
  * Limits of this version: one core; `x`, one layer of weights, one accumulator, the int8 activations of all layers and
  * the output must fit in L1 (the operation throws otherwise).
@@ -64,7 +70,14 @@ NetworkResult execute_network(
     const ttnn::Tensor& x,
     const std::vector<ttnn::Tensor>& weights,
     const std::vector<Activation>& activations,
-    const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt,
+    const std::vector<float>& leaky_slopes = {},
+    const std::optional<ttnn::Tensor>& lut_bank = std::nullopt);
+
+/// The lookup tables of the table activations of a network as a device tensor (UINT8, a few tiles), or nothing if no layer has one. The
+/// requantized bytes of a layer are replaced by `table[byte]` on the device; which table depends on the exponents of the forward pass.
+std::optional<ttnn::Tensor> make_activation_bank(
+    tt::tt_metal::distributed::MeshDevice* device, const std::vector<Activation>& activations, const std::vector<float>& leaky_slopes = {});
 
 /// As above with one activation for the network: applied to every layer except the last, which has none (the convention
 /// of ttml's `MultiLayerPerceptron`).

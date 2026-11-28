@@ -6,6 +6,9 @@
 // bits, each layer is an exact integer matmul, the activation on the accumulator and the per-tensor requantization to 8
 // bits, and the requantized output of a layer is the quantized input of the next one. Every scaler, every accumulator
 // and the final output bytes must match exactly.
+//
+// The table activations (sigmoid, tanh, swish, gelu, leaky ReLU) are a lookup on the requantized value; the host model takes the table from
+// common/activation.hpp, and the tables themselves are checked against an independent evaluation in long double (ActivationTables).
 
 #include <gtest/gtest.h>
 
@@ -16,6 +19,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <tt-metalium/host_api.hpp>
@@ -23,7 +27,9 @@
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/types.hpp>
 
+#include "common/activation.hpp"
 #include "common/pot_reference.hpp"
+#include "device/operations/network_execution/activation_bank.hpp"
 #include "device/operations/layer_execution/execute_layer.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
 #include "device/operations/network_execution/execute_network.hpp"
@@ -42,6 +48,7 @@ struct LayerModel {
 struct NetModel {
     float scaler_x;
     std::vector<LayerModel> layers;
+    std::vector<int64_t> exponents;  // per layer: the exponent its table activation is looked up at (e_in + kw + ko)
 };
 
 int32_t decode_byte(uint8_t b) { return (b & 0x80) ? -static_cast<int32_t>(b & 0x7F) : static_cast<int32_t>(b); }
@@ -52,9 +59,11 @@ NetModel host_model(
     uint32_t M,
     uint32_t K0,
     const std::vector<uint32_t>& Ns,
-    const std::vector<Activation>& acts) {
+    const std::vector<Activation>& acts,
+    const std::vector<float>& slopes = {}) {
     NetModel net;
     const int32_t kx = zkml::reference::pot_k(zkml::reference::absmax(x), 8);
+    int64_t e = kx;  // the exponent of the activations
     net.scaler_x = std::ldexp(1.0f, kx);
     std::vector<int32_t> qx = zkml::reference::pot_quantize(x, kx, 8);
     uint32_t K = K0;
@@ -104,6 +113,19 @@ NetModel host_model(
                 q = (mag + (int64_t{1} << (s - 1)) - 1 + ((mag >> s) & 1)) >> s;
             }
             lm.out[i] = (acc[i] < 0 && q != 0) ? static_cast<uint8_t>(0x80 | q) : static_cast<uint8_t>(q);
+        }
+        // A table activation: every requantized value r becomes T[r], the table of the exponent e = e_in + kw + ko of the layer.
+        e += kw + ko;
+        net.exponents.push_back(e);
+        if (const auto lut = zkml::prim::lut_of(acts[l])) {
+            const auto t = zkml::activation::table(*lut, zkml::activation::exponent_index(e), l < slopes.size() ? slopes[l] : 0.0f);
+            for (auto& b : lm.out) {
+                const int32_t v = t[decode_byte(b) + 127];
+                b = static_cast<uint8_t>(v < 0 ? (0x80 | -v) : v);
+            }
+            if (zkml::activation::has_fixed_exponent(*lut)) {
+                e = zkml::activation::fixed_output_exponent;
+            }
         }
         // The requantized output is the quantized input of the next layer.
         qx.resize(lm.out.size());
@@ -180,7 +202,9 @@ protected:
         uint32_t M,
         uint32_t K0,
         const std::vector<uint32_t>& Ns,
-        const std::vector<Activation>& acts) {
+        const std::vector<Activation>& acts,
+        const std::vector<float>& slopes = {},
+        std::vector<int64_t>* exponents = nullptr) {
         const bool bf16 = dtype_ == DataType::BFLOAT16;
         const std::vector<float> x = bf16 ? round_bf16(x_in) : x_in;
         std::vector<std::vector<float>> ws;
@@ -194,8 +218,11 @@ protected:
             tws.push_back(to_device(ws[l], K, Ns[l]));
             K = Ns[l];
         }
-        const auto r = zkml::prim::execute_network(tx, tws, acts);
-        const NetModel m = host_model(x, ws, M, K0, Ns, acts);
+        const auto r = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes);
+        const NetModel m = host_model(x, ws, M, K0, Ns, acts, slopes);
+        if (exponents != nullptr) {
+            *exponents = m.exponents;
+        }
 
         size_t bad = 0;
         auto expect_scaler = [&](float got, float want, const std::string& what) {
@@ -407,4 +434,231 @@ TEST_F(ExecuteNetworkBf16, ThreeLayers) {
         K,
         Ns,
         {Activation::ReLU, Activation::ReLU, Activation::None});
+}
+
+// ---- the table activations ----
+
+namespace {
+
+const std::vector<Activation> table_activations = {
+    Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyReLU};
+
+const char* name_of(Activation a) {
+    switch (a) {
+        case Activation::None: return "none";
+        case Activation::ReLU: return "relu";
+        case Activation::Sigmoid: return "sigmoid";
+        case Activation::Tanh: return "tanh";
+        case Activation::Swish: return "swish";
+        case Activation::Gelu: return "gelu";
+        case Activation::LeakyReLU: return "leaky_relu";
+    }
+    return "?";
+}
+
+long double rne(long double v) { return std::nearbyintl(v); }
+
+}  // namespace
+
+// Host only: the generated tables against the formulas, evaluated independently in long double. The generator works with 400 digits; here an
+// entry is compared whenever the long double value is not within 1e-9 of a rounding tie (which must be nearly all of them).
+TEST(ActivationTables, MatchTheFormulas) {
+    namespace at = zkml::activation_tables;
+    EXPECT_EQ(zkml::activation::checksum(), at::CHECKSUM);
+    size_t compared = 0, skipped = 0;
+    for (uint32_t kind = 0; kind < at::N_KINDS; kind++) {
+        for (int32_t e = at::E_MIN; e <= at::E_MAX; e++) {
+            for (int32_t r = -127; r <= 127; r++) {
+                const long double x = std::ldexp(static_cast<long double>(r), -e);
+                const long double sig = 1.0L / (1.0L + std::exp(-x));
+                long double v = 0;
+                switch (static_cast<zkml::activation::Lut>(kind)) {
+                    case zkml::activation::Lut::Sigmoid: v = 128.0L * sig; break;
+                    case zkml::activation::Lut::Tanh: v = 128.0L * std::tanh(x); break;
+                    case zkml::activation::Lut::Swish: v = r * sig; break;
+                    default: v = r * (1.0L + std::tanh(0.7978845608L * x * (1.0L + 0.044715L * x * x))) / 2.0L; break;
+                }
+                if (std::fabs(v - std::floor(v) - 0.5L) < 1e-9L) {
+                    skipped++;
+                    continue;
+                }
+                const long double want = std::clamp(rne(v), -127.0L, 127.0L);
+                ASSERT_EQ(static_cast<long double>(at::TABLES[kind][e - at::E_MIN][r + 127]), want) << "kind " << kind << " e " << e << " r " << r;
+                compared++;
+            }
+        }
+    }
+    std::printf("activation tables: %zu entries compared, %zu too close to a tie for long double\n", compared, skipped);
+    EXPECT_LT(skipped, 200u);  // f(0) of the swish / gelu rows are exact, a few r * 0.5 ties at the largest exponents
+    // the exponent is clamped to the generated range
+    EXPECT_EQ(zkml::activation::exponent_index(-1000), 0u);
+    EXPECT_EQ(zkml::activation::exponent_index(at::E_MIN), 0u);
+    EXPECT_EQ(zkml::activation::exponent_index(at::E_MAX + 500), at::N_E - 1);
+}
+
+// Host only: the leaky ReLU in integers against the definition, and the device's view of a table (sign-magnitude bytes).
+TEST(ActivationTables, LeakyAndSignMagnitude) {
+    for (const float slope : {0.0f, 0.01f, 0.2f, 0.25f, 0.3f, 0.5f, 1.0f, 1e-30f, 0.99999994f}) {
+        const auto t = zkml::activation::table(zkml::activation::Lut::Leaky, 0, slope);
+        for (int32_t r = -127; r <= 127; r++) {
+            // exact in double: |r| * slope is a 31-bit integer times a power of two; nearbyint rounds half to even
+            const int32_t want = r >= 0 ? r : -static_cast<int32_t>(std::nearbyint(static_cast<double>(-r) * static_cast<double>(slope)));
+            ASSERT_EQ(t[r + 127], want) << "slope " << slope << " r " << r;
+        }
+        const auto sm = zkml::activation::sign_magnitude_table(t);
+        EXPECT_EQ(sm[0x80], sm[0x00]);  // -0 is 0
+        for (uint32_t b = 0; b < 256; b++) {
+            EXPECT_EQ(decode_byte(sm[b]), t[decode_byte(static_cast<uint8_t>(b)) + 127]);
+            EXPECT_NE(sm[b], 0x80);
+        }
+    }
+    EXPECT_ANY_THROW(zkml::activation::table(zkml::activation::Lut::Leaky, 0, 1.5f));
+    EXPECT_ANY_THROW(zkml::activation::table(zkml::activation::Lut::Leaky, 0, -0.1f));
+    EXPECT_ANY_THROW(zkml::activation::table(zkml::activation::Lut::Leaky, 0, std::nanf("")));
+    // the layout of the bank: an exponent-dependent activation is shared, every leaky layer has its own table
+    const auto layout = zkml::prim::LutLayout::make(
+        {Activation::Tanh, Activation::ReLU, Activation::LeakyReLU, Activation::Tanh, Activation::LeakyReLU, Activation::Gelu});
+    const uint32_t ne = zkml::activation_tables::N_E;
+    EXPECT_EQ(layout.base, (std::vector<uint32_t>{0, zkml::network::no_lut, ne, 0, ne + 1, ne + 2}));
+    EXPECT_EQ(layout.tables, 2 * ne + 2);
+    EXPECT_EQ(layout.fixed, (std::vector<uint32_t>{1, 0, 0, 1, 0, 0}));
+}
+
+TEST_F(ExecuteNetwork, EachTableActivationOneLayer) {
+    // One layer, the activation on the output of the network; several sizes.
+    for (const Activation a : table_activations) {
+        for (const auto& [M, K, N] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{{32, 32, 32}, {64, 96, 160}, {96, 64, 32}}) {
+            run(std::string("one layer ") + name_of(a),
+                uniform(static_cast<size_t>(M) * K, 20, -2.f, 2.f),
+                make_weights(K, {N}, 2000),
+                M,
+                K,
+                {N},
+                {a},
+                {0.1f});
+        }
+    }
+}
+
+TEST_F(ExecuteNetwork, EachTableActivationBetweenLayers) {
+    // The activation between the layers: its output is the quantized input of the next layer (with the exponent 7 after a sigmoid or a tanh).
+    const uint32_t M = 64, K = 64;
+    const std::vector<uint32_t> Ns = {128, 96, 32};
+    for (const Activation a : table_activations) {
+        run(std::string("3 layers ") + name_of(a),
+            uniform(static_cast<size_t>(M) * K, 21, -2.f, 2.f),
+            make_weights(K, Ns, 2100),
+            M,
+            K,
+            Ns,
+            {a, a, Activation::None},
+            {0.01f, 0.3f, 0.0f});
+    }
+}
+
+TEST_F(ExecuteNetwork, MixedActivations) {
+    // Every activation in one network, changing widths, an even and an odd number of layers (the ping-pong buffers).
+    const uint32_t M = 64, K = 32;
+    const std::vector<Activation> acts = {
+        Activation::ReLU, Activation::Sigmoid, Activation::Swish, Activation::LeakyReLU, Activation::Tanh, Activation::Gelu,
+        Activation::LeakyReLU, Activation::None, Activation::Gelu};
+    const std::vector<float> slopes = {0, 0, 0, 0.2f, 0, 0, 0.05f, 0, 0};
+    const std::vector<uint32_t> Ns = {96, 32, 160, 64, 32, 128, 64, 96, 32};
+    run("9 layers, mixed", uniform(static_cast<size_t>(M) * K, 22, -2.f, 2.f), make_weights(K, Ns, 2200), M, K, Ns, acts, slopes);
+    const std::vector<Activation> acts8(acts.begin(), acts.begin() + 8);
+    const std::vector<uint32_t> Ns8(Ns.begin(), Ns.begin() + 8);
+    run("8 layers, mixed", uniform(static_cast<size_t>(M) * K, 23, -1.f, 1.f), make_weights(K, Ns8, 2300), M, K, Ns8, acts8, slopes);
+}
+
+TEST_F(ExecuteNetwork, TableActivationsOverTheExponents) {
+    // The table depends on the exponent of the layer, which follows the magnitudes of the input and of the weights: scale them over many
+    // orders of magnitude, so that every table of the range (and the clamping below and above it) is used.
+    const uint32_t M = 32, K = 32;
+    const std::vector<uint32_t> Ns = {64, 32};
+    std::vector<bool> seen(zkml::activation_tables::N_E, false);
+    bool below = false, above = false;
+    for (int p = -22; p <= 14; p++) {
+        auto x = uniform(static_cast<size_t>(M) * K, 30 + p, -1.f, 1.f);
+        for (auto& v : x) {
+            v = std::ldexp(v, p);
+        }
+        for (const Activation a : {Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu}) {
+            std::vector<int64_t> exps;
+            run(std::string("scale 2^") + std::to_string(p) + " " + name_of(a), x, make_weights(K, Ns, 2400), M, K, Ns, {a, a}, {}, &exps);
+            const int64_t e = exps[0];
+            below = below || e < zkml::activation_tables::E_MIN;
+            above = above || e > zkml::activation_tables::E_MAX;
+            seen[zkml::activation::exponent_index(e)] = true;
+        }
+    }
+    EXPECT_TRUE(below && above) << "the exponents of the test do not leave the generated range on both sides";
+    EXPECT_TRUE(std::all_of(seen.begin(), seen.end(), [](bool b) { return b; })) << "not every table was used";
+}
+
+TEST_F(ExecuteNetwork, TableActivationsOnZeros) {
+    // All-zero accumulators (zero input, or zero weights): the requantized values are 0 and the output is T[0] (64 for the sigmoid).
+    const uint32_t M = 32, K = 32;
+    const std::vector<uint32_t> Ns = {32, 32};
+    const std::vector<float> zeros(static_cast<size_t>(M) * K, 0.0f);
+    for (const Activation a : table_activations) {
+        run(std::string("zero input ") + name_of(a), zeros, make_weights(K, Ns, 2500), M, K, Ns, {a, a}, {0.1f, 0.1f});
+        auto ws = make_weights(K, Ns, 2600);
+        std::fill(ws[0].begin(), ws[0].end(), 0.0f);
+        run(std::string("zero weights ") + name_of(a), uniform(static_cast<size_t>(M) * K, 26, -2.f, 2.f), ws, M, K, Ns, {a, Activation::None}, {0.1f});
+    }
+}
+
+TEST_F(ExecuteNetwork, TableActivationsWideLayer) {
+    // K > 1024: the integer requantizer (the float one needs K * 127 * 127 <= 2^24), whose bytes go through the UInt8 packer.
+    const uint32_t M = 32, K = 1088;
+    const std::vector<uint32_t> Ns = {32, 32};
+    for (const Activation a : {Activation::Tanh, Activation::Swish, Activation::LeakyReLU}) {
+        run(std::string("K = 1088 ") + name_of(a),
+            uniform(static_cast<size_t>(M) * K, 27, -2.f, 2.f),
+            make_weights(K, Ns, 2700),
+            M,
+            K,
+            Ns,
+            {a, a},
+            {0.25f, 0.25f});
+    }
+}
+
+TEST_F(ExecuteNetwork, TableActivationsProgramCacheAndBank) {
+    // The program depends on the activations, not on the slopes or the data: another slope is a cache hit with other tables.
+    const uint32_t M = 32, K = 64;
+    const std::vector<uint32_t> Ns = {64, 32};
+    const std::vector<Activation> acts = {Activation::LeakyReLU, Activation::Sigmoid};
+    run("leaky 0.1", uniform(M * K, 28, -2.f, 2.f), make_weights(K, Ns, 2800), M, K, Ns, acts, {0.1f});
+    const size_t entries = dev()->num_program_cache_entries();
+    run("leaky 0.4, cache hit", uniform(M * K, 29, -1.f, 1.f), make_weights(K, Ns, 2900), M, K, Ns, acts, {0.4f});
+    EXPECT_EQ(dev()->num_program_cache_entries(), entries);
+    // a bank made once is reused; a missing slope and a bank of the wrong size are refused
+    const auto x = uniform(M * K, 28, -2.f, 2.f);
+    const auto ws = make_weights(K, Ns, 2800);
+    Tensor tx = to_device(x, M, K);
+    std::vector<Tensor> tws = {to_device(ws[0], K, 64), to_device(ws[1], 64, 32)};
+    const auto bank = zkml::prim::make_activation_bank(dev(), acts, {0.1f});
+    ASSERT_TRUE(bank.has_value());
+    const auto a = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {0.1f}, bank);
+    const auto b = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {0.1f});
+    EXPECT_EQ(a.out.to_vector<uint8_t>(), b.out.to_vector<uint8_t>());
+    EXPECT_FALSE(zkml::prim::make_activation_bank(dev(), {Activation::ReLU, Activation::None}).has_value());
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts));  // no slope
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {2.0f}));
+    const auto small = zkml::prim::make_activation_bank(dev(), {Activation::LeakyReLU}, {0.1f});
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {0.1f}, small));
+}
+
+TEST_F(ExecuteNetworkBf16, TableActivations) {
+    const uint32_t M = 64, K = 64;
+    const std::vector<uint32_t> Ns = {128, 64, 96, 32, 32};
+    run("bf16, 5 layers, mixed",
+        uniform(static_cast<size_t>(M) * K, 31, -2.f, 2.f),
+        make_weights(K, Ns, 3100),
+        M,
+        K,
+        Ns,
+        {Activation::Gelu, Activation::Tanh, Activation::LeakyReLU, Activation::Swish, Activation::Sigmoid},
+        {0, 0, 0.125f, 0, 0});
 }

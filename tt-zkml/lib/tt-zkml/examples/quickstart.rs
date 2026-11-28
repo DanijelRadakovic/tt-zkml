@@ -4,11 +4,11 @@
 use tt_zkml::modelfile::ModelFile;
 use tt_zkml::proof::{ModelCommitment, VerifyingKey};
 use tt_zkml::witness::PublicInputs;
-use tt_zkml::{device, proof, Device, Dtype, Layer, Model};
+use tt_zkml::{device, proof, Activation, Device, Dtype, Layer, Model};
 
 fn main() {
     // A model: two fully connected layers (64 -> 128 with ReLU -> 32), float weights `[in, out]` row-major, and a float input `[batch, 64]`.
-    let layers = vec![Layer { in_features: 64, out_features: 128, relu: true }, Layer { in_features: 128, out_features: 32, relu: false }];
+    let layers = vec![Layer::new(64, 128, Activation::Relu), Layer::new(128, 32, Activation::None)];
     let weights = vec![pseudo(1, 64 * 128), pseudo(2, 128 * 32)];
     let input = pseudo(3, 32 * 64);
     let model_file = ModelFile { dtype: Dtype::Bf16, layers, weights };

@@ -143,12 +143,12 @@ impl ModelCommitment {
     /// same model exactly if their ids are equal; this, not `root`, is what to publish or compare when a single value is wanted.
     pub fn id(&self) -> [u8; 32] {
         let mut hasher = stwo::core::vcs::blake2_hash::Blake2sHasher::default();
-        hasher.update(b"tt-zkml model commitment v1");
+        hasher.update(b"tt-zkml model commitment v2");
         for v in [POW_BITS, LOG_LAST_LAYER_DEGREE_BOUND, LOG_BLOWUP_FACTOR, N_QUERIES as u32, FOLD_STEP, self.dtype as u32, self.layers.len() as u32] {
             hasher.update(&v.to_le_bytes());
         }
         for l in &self.layers {
-            for v in [l.in_features, l.out_features, l.relu as u32] {
+            for v in [l.in_features, l.out_features, l.activation.id(), l.activation.slope().to_bits()] {
                 hasher.update(&v.to_le_bytes());
             }
         }
@@ -218,7 +218,7 @@ pub struct VerifyingKey {
 
 /// The statement's layers with placeholder exponents: the constants and the shapes of the columns do not depend on the exponents.
 fn shape_specs(layers: &[Layer], batch: usize) -> Vec<LayerSpec> {
-    layers.iter().map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, relu: l.relu, ko: -1, kw: 0, kx: 0 }).collect()
+    layers.iter().map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko: -1, kw: 0, kx: 0 }).collect()
 }
 
 impl VerifyingKey {
@@ -264,12 +264,12 @@ fn components(kinds: &[Kind], lookups: &Lookups, claimed_sums: &[SecureField]) -
 /// float input as the device sees it. The model's weights enter right after, as the root of the first committed tree; the constants follow from the
 /// shapes mixed here.
 fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[i32], input: &[f32]) {
-    let mut words: Vec<u32> = b"tt-zkml proof v4".chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut words: Vec<u32> = b"tt-zkml proof v5".chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     // the parameters of the proof system are part of what is proven with
     words.extend([POW_BITS, LOG_LAST_LAYER_DEGREE_BOUND, LOG_BLOWUP_FACTOR, N_QUERIES as u32, FOLD_STEP]);
     words.push(specs.len() as u32);
     for s in specs {
-        words.extend([s.m as u32, s.k as u32, s.n as u32, s.relu as u32, s.ko as u32, s.kw as u32, s.kx as u32]);
+        words.extend([s.m as u32, s.k as u32, s.n as u32, s.act.id(), s.act.slope().to_bits(), s.ko as u32, s.kw as u32, s.kx as u32]);
     }
     words.push(output.len() as u32);
     words.extend(output.iter().map(|&v| v as u32));
@@ -292,13 +292,13 @@ fn constants_evals(kinds: &[Kind]) -> Vec<stwo::prover::poly::circle::CircleEval
 }
 
 impl Proof {
-    /// The output as floats, approximately what the unquantized network computes: the public int8 output divided by `2^(kx + sum(kw + ko))`, the exponents
-    /// of the statement. Anyone can compute it from the proof alone; it is the same as [`crate::Trace::dequantized_output`] of the execution.
+    /// The output as floats, approximately what the unquantized network computes: the public int8 output divided by `2^e`, the exponent of the output
+    /// ([`spec::exponents`]: `kx + sum(kw + ko)` of the statement, restarted at 7 after a sigmoid or a tanh). Anyone can compute it from the proof
+    /// alone; it is the same as [`crate::Trace::dequantized_output`] of the execution.
     ///
     /// Meaningful only for a proof that [`verify`] accepted: the exponents of an unverified proof are whatever its author wrote.
     pub fn dequantized_output(&self) -> Vec<f32> {
-        let Some(first) = self.specs.first() else { return Vec::new() };
-        let exponent: i64 = first.kx as i64 + self.specs.iter().map(|s| s.kw as i64 + s.ko as i64).sum::<i64>();
+        let Some(&(_, exponent)) = spec::exponents(&self.specs).last() else { return Vec::new() };
         let scale = 2f64.powi(exponent.clamp(-2000, 2000) as i32);
         self.output.iter().map(|&v| (v as f64 / scale) as f32).collect()
     }
@@ -407,7 +407,7 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     if layers.len() != proof.specs.len()
         || first.m != batch
         || input.len() != first.m * first.k
-        || layers.iter().zip(&proof.specs).any(|(l, s)| l.in_features as usize != s.k || l.out_features as usize != s.n || l.relu != s.relu)
+        || layers.iter().zip(&proof.specs).any(|(l, s)| l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act)
     {
         return fail("the statement is not about this model: the layers, their activations, the batch size or the shapes differ");
     }
@@ -615,7 +615,8 @@ fn check_structure(stark: &StarkProof<Blake2sMerkleHasher>, comps: &[NetComponen
 mod tests {
     use super::*;
     use crate::device::Dtype;
-    use crate::witness::tests::{floats, network};
+    use crate::Activation;
+    use crate::witness::tests::{TABLE_ACTIVATIONS, floats, network, network_with, recompute_from};
 
     fn check(original: &NetworkWitness) -> Proof {
         let proof = prove_witness(original).unwrap();
@@ -636,9 +637,18 @@ mod tests {
                     }
                 }
             }
-            if s.relu {
-                y.iter_mut().for_each(|v| *v = v.max(0.0));
-            }
+            let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+            y.iter_mut().for_each(|v| {
+                *v = match s.act {
+                    Activation::None => *v,
+                    Activation::Relu => v.max(0.0),
+                    Activation::Sigmoid => sig(*v),
+                    Activation::Tanh => v.tanh(),
+                    Activation::Swish => *v * sig(*v),
+                    Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
+                    Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
+                }
+            });
             x = y;
         }
         x
@@ -655,6 +665,155 @@ mod tests {
             let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
             assert!(worst <= 0.1 * scale, "dims {dims:?}: the worst error {worst} is more than 10% of the largest output {scale}");
         }
+    }
+
+    #[test]
+    fn prove_and_verify_table_activations() {
+        // every table activation, as the only layer, between the layers and on the output; several sizes
+        for act in TABLE_ACTIVATIONS {
+            for (m, dims) in [(3, vec![5, 7]), (4, vec![8, 16, 8]), (2, vec![6, 4, 9, 3])] {
+                let original = network_with(m, &dims, &vec![act; dims.len() - 1], 11);
+                assert!(original.pre.iter().zip(&original.out).all(|(r, o)| r != o), "{act:?}: the activation changes the values");
+                check(&original);
+            }
+        }
+        // all of them in one network; an activation used twice (one table component); two leaky ReLUs with different slopes (two)
+        use Activation::*;
+        check(&network_with(4, &[8, 12, 6, 10, 5, 7, 4], &[Relu, Sigmoid, Swish, LeakyRelu(0.2), Tanh, Gelu], 5));
+        check(&network_with(3, &[6, 6, 6, 6, 6], &[Tanh, LeakyRelu(0.5), Tanh, LeakyRelu(0.01)], 6));
+        let kinds = layout(&network_with(3, &[6, 6, 6, 6, 6], &[Tanh, LeakyRelu(0.5), Tanh, LeakyRelu(0.01)], 6).specs);
+        assert_eq!(kinds.iter().filter(|k| matches!(k, Kind::ActTable { .. })).count(), 3);
+        // bf16
+        let x = floats(4 * 8, 1, -2.0, 2.0);
+        let w = vec![floats(8 * 16, 2, -1.0, 1.0), floats(16 * 4, 3, -1.0, 1.0)];
+        check(&NetworkWitness::simulate_with(4, &[8, 16, 4], &[Gelu, Sigmoid], &x, &w, Dtype::Bf16).unwrap());
+    }
+
+    #[test]
+    fn table_activations_verify_at_every_exponent() {
+        // The table of a layer follows its exponent e = kx + kw + ko, i.e. the magnitudes of the input and the weights. Scale the input over many
+        // orders of magnitude: every table of the generated range must be used, and the exponents below and above it (which are clamped).
+        use crate::air::act::tables::{E_MAX, E_MIN, N_E};
+        let w = vec![floats(6 * 5, 2, -1.0, 1.0)];
+        let mut seen = vec![false; N_E];
+        let (mut below, mut above) = (false, false);
+        for p in -24..=14 {
+            let x: Vec<f32> = floats(3 * 6, 40, -1.0, 1.0).iter().map(|v| v * 2f32.powi(p)).collect(); // the same values: e moves by one per step
+            for act in &TABLE_ACTIVATIONS[..4] {
+                let original = NetworkWitness::simulate_with(3, &[6, 5], &[*act], &x, &w, Dtype::F32).unwrap();
+                let e = spec::exponents(&original.specs)[0].0;
+                below |= e < E_MIN as i64;
+                above |= e > E_MAX as i64;
+                seen[act.table_index(e)] = true;
+                check(&original);
+            }
+        }
+        assert!(below && above && seen.iter().all(|s| *s), "below {below} above {above} seen {seen:?}");
+    }
+
+    #[test]
+    fn table_activations_of_all_zero_layers_verify() {
+        // zero input: every accumulator is 0, the requantized values are 0 and the output is T[0] (64 for the sigmoid, 0 for the others)
+        for act in TABLE_ACTIVATIONS {
+            let zero_x = NetworkWitness::simulate_with(2, &[2, 3, 2], &[act, act], &[0.0; 4], &[vec![0.5, 0.25, 0.125, 1.0, -1.0, 0.75], vec![0.5; 6]], Dtype::F32).unwrap();
+            assert_eq!(zero_x.specs[0].ko, 127);
+            let t0 = act.apply(0, 0).unwrap();
+            assert!(zero_x.out[0].iter().all(|&v| v == t0));
+            check(&zero_x);
+            let zero_w = NetworkWitness::simulate_with(2, &[2, 2], &[act], &[0.5, 1.5, -2.0, 0.25], &[vec![0.0; 4]], Dtype::F32).unwrap();
+            check(&zero_w);
+        }
+    }
+
+    #[test]
+    fn the_dequantized_output_follows_the_activations() {
+        use Activation::*;
+        for (m, dims, acts, seed) in [
+            (8, vec![32, 64, 16], vec![Tanh, None], 3),
+            (8, vec![64, 32], vec![Sigmoid], 5),
+            (8, vec![64, 32], vec![Tanh], 6),
+            (4, vec![16, 32, 32, 8], vec![Swish, Gelu, LeakyRelu(0.1)], 7),
+            (4, vec![16, 32, 8], vec![Sigmoid, Swish], 8),
+        ] {
+            let original = network_with(m, &dims, &acts, seed);
+            let proof = prove_witness(&original).unwrap();
+            let got = proof.dequantized_output();
+            let want = float_reference(&original);
+            let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+            let mean = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).sum::<f32>() / got.len() as f32;
+            println!("{acts:?}: largest output {scale}, mean error {mean}, worst error {worst}");
+            // The requantized value in front of a table activation has 7 bits for the whole range of the accumulators (its step is max|acc| / 127),
+            // which is coarse where a saturating function is steep: the worst element is far off, the mean is not.
+            assert!(mean <= 0.06 * scale && worst <= 0.4 * scale, "{acts:?}: mean error {mean}, worst error {worst}, largest output {scale}");
+        }
+    }
+
+    #[test]
+    fn reject_forged_table_activations() {
+        for act in TABLE_ACTIVATIONS {
+            let original = network_with(4, &[8, 16, 8, 4], &[act, act, Activation::None], 9);
+            let public = original.public_inputs();
+            let exps = spec::exponents(&original.specs);
+
+            // one output of an activation layer is not its table entry; everything after it is computed honestly from the forged value, so only
+            // the activation lookup can tell
+            for l in [0, 1] {
+                let mut forged = original.clone();
+                forged.out[l][5] = if forged.out[l][5] == 3 { 4 } else { 3 };
+                recompute_from(&mut forged, l + 1);
+                refuse(&forged, &public);
+            }
+            // the whole layer activated with the table of another exponent
+            let mut forged = original.clone();
+            forged.out[0] = forged.pre[0].iter().map(|&r| act.apply(exps[0].0 + 3, r).unwrap()).collect();
+            if forged.out[0] != original.out[0] {
+                recompute_from(&mut forged, 1);
+                refuse(&forged, &public);
+            } else {
+                assert!(matches!(act, Activation::LeakyRelu(_)), "{act:?}: the tables of two exponents should differ");
+            }
+            // the activation skipped
+            let mut forged = original.clone();
+            forged.out[1] = forged.pre[1].clone();
+            recompute_from(&mut forged, 2);
+            refuse(&forged, &public);
+            // the requantized value changed with its activation applied honestly
+            let mut forged = original.clone();
+            forged.pre[0][2] = if forged.pre[0][2] == 9 { 10 } else { 9 };
+            forged.out[0][2] = act.apply(exps[0].0, forged.pre[0][2]).unwrap();
+            recompute_from(&mut forged, 1);
+            refuse(&forged, &public);
+
+            // a statement with another activation, and the model commitments of other activations: the proof is about this one only
+            let proof = prove_witness(&original).unwrap();
+            verify(&proof, &public).unwrap();
+            for other in [Activation::None, Activation::Relu, Activation::LeakyRelu(0.25), if act == Activation::Tanh { Activation::Sigmoid } else { Activation::Tanh }] {
+                let mut forged = proof.clone();
+                forged.specs[0].act = other;
+                assert!(verify(&forged, &public).is_err(), "{act:?} -> {other:?} in the statement");
+                let mut model = public.clone();
+                model.model.layers[0].activation = other;
+                assert_ne!(model.model.id(), public.model.id());
+                assert!(verify(&proof, &model).is_err(), "{act:?} -> {other:?} in the commitment");
+                forged.specs[0].act = other; // both changed: another network, which this proof is not about
+                assert!(verify(&forged, &model).is_err(), "{act:?} -> {other:?} in both");
+            }
+        }
+        // a leaky ReLU with another slope is another model
+        let original = network_with(4, &[8, 8], &[Activation::LeakyRelu(0.1)], 2);
+        let proof = prove_witness(&original).unwrap();
+        let mut other = original.public_inputs();
+        other.model.layers[0].activation = Activation::LeakyRelu(f32::from_bits(0.1f32.to_bits() + 1));
+        assert!(verify(&proof, &other).is_err());
+        let mut forged = proof.clone();
+        forged.specs[0].act = other.model.layers[0].activation;
+        assert!(verify(&forged, &other).is_err());
+        // a slope outside [0, 1] is refused wherever it appears
+        other.model.layers[0].activation = Activation::LeakyRelu(1.5);
+        forged.specs[0].act = Activation::LeakyRelu(1.5);
+        assert!(verify(&forged, &other).is_err());
+        assert!(ModelCommitment::from_floats(Dtype::F32, other.model.layers.clone(), &original.w_float).is_err());
     }
 
     #[test]
@@ -732,7 +891,9 @@ mod tests {
         let proof = prove_witness(&original).unwrap();
         for edit in [
             |s: &mut LayerSpec| s.ko -= 1,
-            |s: &mut LayerSpec| s.relu = true,
+            |s: &mut LayerSpec| s.act = crate::Activation::Relu,
+            |s: &mut LayerSpec| s.act = crate::Activation::Tanh,
+            |s: &mut LayerSpec| s.act = crate::Activation::LeakyRelu(0.5),
             |s: &mut LayerSpec| s.k = 16,
             |s: &mut LayerSpec| s.kw -= 1,
             |s: &mut LayerSpec| s.kx += 1,
@@ -769,7 +930,7 @@ mod tests {
         }
         // a commitment with the same weights but another architecture (activation), and one with a made-up root
         let mut forged = public.clone();
-        forged.model.layers[0].relu = !forged.model.layers[0].relu;
+        forged.model.layers[0].activation = (forged.model.layers[0].activation != crate::Activation::Relu).into();
         assert!(verify(&proof, &forged).is_err());
         let mut forged = public.clone();
         forged.model.root[0] ^= 1;
@@ -806,7 +967,7 @@ mod tests {
         assert!(json.len() < 1000);
         // the id names the whole commitment: the architecture and the dtype change it, not only the root
         let mut other = commitment.clone();
-        other.layers[0].relu = !other.layers[0].relu;
+        other.layers[0].activation = (other.layers[0].activation != crate::Activation::Relu).into();
         assert_ne!(other.id(), commitment.id());
         let mut other = commitment.clone();
         other.dtype = Dtype::Bf16;

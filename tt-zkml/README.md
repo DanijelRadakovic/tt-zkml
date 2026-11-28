@@ -15,7 +15,8 @@ tt-zkml run     --model model/ --input model/input.f32 [--trace-dir trace/]
 tt-zkml prove   --model model/ --input model/input.f32 [--proof proof.bin]   # exit code 2 until the prover exists
 ```
 
-Model format: a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "relu": true, "weights": "w0.f32"}, ...]}`) and the
+Model format: a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`;
+activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`; `tt-zkml example --activation ...` writes them) and the
 weights as little-endian f32, `[in, out]` row-major. Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8`,
 `acc_<layer>.u32` (little-endian raw sign-magnitude int32 bits) and `trace.json` (scalers and file names).
 
@@ -27,7 +28,7 @@ tt-zkml prove  --model model/ --input model/input.f32 [--proof proof.bin]       
 tt-zkml verify --proof proof.bin --commitment model.commitment --input input.f32    # no device, no weights
 ```
 
-**What the verifier holds.** Not the model: a `ModelCommitment` (the architecture: layer sizes, ReLU flags, dtype; and a 32-byte Merkle root of the
+**What the verifier holds.** Not the model: a `ModelCommitment` (the architecture: layer sizes, activations, dtype; and a 32-byte Merkle root of the
 weights' floats), the float input, and the proof with its public statement (the output and the scaler exponents). The commitment is computed once from
 the weights and depends on nothing else (not on the batch size or the input). The whole commitment (architecture, dtype and root) is what identifies the
 model: the root alone fits other shapes of the same numbers, so models are named by `ModelCommitment::id()`, a hash of all of it. A `VerifyingKey` is
@@ -52,14 +53,19 @@ output, converts everything to M31 columns (`air/trace.rs`) and proves the const
   themselves (sign a bit, significand limb checked). bf16 models: the floats are the bf16-rounded values.
 - `Matmul(l)`: `acc = sum_k x_k * w_k`, one row per output element; `x_k`, `w_k` and `acc` are tied by LogUp lookups to the tensors.
 - `Requant(l)`: ReLU, then `out = round_half_even(acc / 2^s)` (`acc = out * 2^s + rem`, `|rem| <= 2^(s-1)`, ties to even) or `acc * 2^ko`, and that the
-  exponent is the largest one (one row has `|acc| * 2^(ko+1) > 127`); its output is the next layer's `X`, so the layers are linked.
-- Tables: the range table `0 ..= 254` (values and 7-bit limbs) and the powers of two.
-- Public statement: the layer shapes, ReLU flags and exponents, the network output, the model commitment and (known to the verifier, not in the proof)
+  exponent is the largest one (one row has `|acc| * 2^(ko+1) > 127`); its output is the next layer's `X`, so the layers are linked. With a table
+  activation (sigmoid, tanh, swish, gelu, leaky ReLU) the requantized value `r` is followed by one more column `T[r]`, tied to it by a lookup
+  `(table, exponent index, r, T[r])`, and that column is the output. The table is the one of the layer's exponent `e = e_in + kw + ko` (`r` stands for
+  `r * 2^-e`); sigmoid and tanh results have the exponent 7, the others keep `e` (`air/act.rs`).
+- Tables: the range table `0 ..= 254` (values and 7-bit limbs), the powers of two, and one `ActTable` per table activation (its tables for every
+  exponent: constants of the statement, generated once with exact arithmetic and shared with the device).
+- Public statement: the layer shapes, activations and exponents, the network output, the model commitment and (known to the verifier, not in the proof)
   the float input: the verifier adds the input and the output to the LogUp sum and compares the model tree's root with the commitment, so a proof is about
   exactly that committed model on that input.
 
 Soundness: the constraints were audited (a manual review, an independent adversarial review, regression tests for every finding and mutation testing of
 those tests); see `docs/audit.md` for the findings (3 critical in the first version, all fixed), the argument for each component and the limits.
+The table activations were added after the audits and have not had an independent review (section 10 of the audit document says what was tested).
 Supported ranges: scaler exponents in [-122, 127] (every finite f32), `K <= 8192`, at most 64 layers; the verifier takes the layers and activations from its own model.
 
 The circuits are documented in full (every column, constraint and lookup, with worked examples) in `lib/tt-zkml/docs/zk-circuits.pdf`

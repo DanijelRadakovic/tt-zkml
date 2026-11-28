@@ -30,8 +30,8 @@ use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::SecureField;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, Relation};
 
-use tt_zkml::air::kind::{QCols, RqCols, tag_acc, tag_fhit, tag_hit, tag_w, tag_x};
-use tt_zkml::air::spec::{LayerSpec, Mode, activate};
+use tt_zkml::air::kind::{ActUse, QCols, RqCols, act_table_id, tag_acc, tag_fhit, tag_hit, tag_w, tag_x};
+use tt_zkml::air::spec::{Activation, LayerSpec, Mode, activate};
 use tt_zkml::air::{Kind, Lookups, NetEval, Which};
 
 const P: i64 = (1 << 31) - 1;
@@ -109,6 +109,8 @@ struct Oracle {
     lookups: Lookups,
     range: HashMap<SecureField, u32>,
     pow2: HashMap<SecureField, u32>,
+    /// the rows of the activation table component the row under test may look up (set by the test of the table activations)
+    act: std::cell::RefCell<std::collections::HashSet<SecureField>>,
 }
 
 impl Oracle {
@@ -116,7 +118,7 @@ impl Oracle {
         let lookups = Lookups::draw(&mut Blake2sChannel::default());
         let range = (0..=254u32).map(|v| (lookups.range.combine(&[BaseField::from(v)]), v)).collect();
         let pow2 = (1..=25u32).map(|s| (lookups.pow2.combine(&[BaseField::from(s), BaseField::from(1u32 << s)]), s)).collect();
-        Self { lookups, range, pow2 }
+        Self { lookups, range, pow2, act: Default::default() }
     }
 
     fn tensor(&self, tag: u32, i: u32, j: u32, v: BaseField) -> SecureField {
@@ -138,7 +140,7 @@ impl Oracle {
             if let Some(slot) = interface.iter().position(|d| *d == den) {
                 assert!(numerators[slot].is_none(), "an interface tuple is used twice by one row");
                 numerators[slot] = Some(num);
-            } else if self.range.contains_key(&den) || self.pow2.contains_key(&den) {
+            } else if self.range.contains_key(&den) || self.pow2.contains_key(&den) || self.act.borrow().contains(&den) {
                 if num != one {
                     return None;
                 }
@@ -257,7 +259,7 @@ struct Count {
 }
 
 fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], deviations: bool, count: &mut Count) {
-    let kind = Kind::Requant { layer: 0, spec, consumers: 3 };
+    let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: None };
     let c = RqCols::new(&spec);
     let (i, j) = (1u32, 2u32);
     let bound_ok = |acc: i64| match spec.mode() {
@@ -275,7 +277,7 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
     let flags: Vec<(u32, u32, u32, u32)> = if spec.mode() == Mode::Zero {
         vec![(0, 0, 0, 0)]
     } else {
-        let ps: &[u32] = if spec.relu { &[0, 1] } else { &[0] };
+        let ps: &[u32] = if spec.relu() { &[0, 1] } else { &[0] };
         let es: &[u32] = if matches!(spec.mode(), Mode::Right(_)) { &[0, 1] } else { &[0] };
         ps.iter().flat_map(|&p| es.iter().flat_map(move |&e| [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(hp, hn)| (p, e, hp, hn)))).collect()
     };
@@ -335,7 +337,7 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
 }
 
 fn spec(relu: bool, ko: i32) -> LayerSpec {
-    LayerSpec { m: 2, k: 2, n: 4, relu, ko, kw: 0, kx: 0 }
+    LayerSpec { m: 2, k: 2, n: 4, act: relu.into(), ko, kw: 0, kx: 0 }
 }
 
 #[test]
@@ -451,7 +453,7 @@ fn reference(m: i64, raw: i64) -> (i64, bool) {
 fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviations: bool, count: &mut Count) {
     let kexp = 3;
     let tid = if which == Which::W { 1 } else { 0 };
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, relu: false, ko: -5, kw: kexp, kx: 0 };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0 };
     let kind = Kind::Tensor { layer: 0, which, spec: layer_spec, kexp, tid };
     let c = QCols::new(kexp);
     let (i, j) = (1u32, 3u32);
@@ -571,7 +573,7 @@ fn tensor_rows_exhaustive() {
 
     let kexp = 3;
     let tid = 1;
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, relu: false, ko: -5, kw: kexp, kx: 0 };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0 };
     let (i, j) = (1u32, 3u32);
     // the all-zero mode: only a zero float with q = 0
     let kind = Kind::Tensor { layer: 0, which: Which::W, spec: LayerSpec { kw: 127, ..layer_spec }, kexp: 127, tid };
@@ -624,7 +626,7 @@ fn rows_with_one_deviating_column() {
 fn malformed_committed_floats_have_no_accepted_row() {
     let oracle = Oracle::new();
     let kexp = 3;
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, relu: false, ko: -5, kw: kexp, kx: 0 };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0 };
     let kind = Kind::Tensor { layer: 0, which: Which::W, spec: layer_spec, kexp, tid: 1 };
     let c = QCols::new(kexp);
     let n = c.nz.as_ref().unwrap();
@@ -655,4 +657,103 @@ fn malformed_committed_floats_have_no_accepted_row() {
         }
     }
     assert!(accepted_honest > 0);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------
+// Requantization rows with a table activation
+
+/// A requantization row with a table activation has one more column, `act`, and one more lookup: `(table, exponent index, out, act)` must be a row of
+/// the activation table component (which holds the tables of every exponent). For every accumulator, every requantized value `out` around the honest
+/// one and at the edges of the int8 range, and EVERY value of `act` in `-130 ..= 130`, an accepted row must have `act = T[out]` for the table of the
+/// layer's exponent (not of another exponent, not of another activation), `out` must still be the requantization, and the value the row yields to the
+/// next layer must be `act`, not `out`. Padding rows are looked up too: they are accepted only with a table row.
+#[test]
+fn requantization_rows_with_a_table_activation() {
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let acts = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.3)];
+    for act in acts {
+        let n_tables = act.n_tables();
+        let eidxs: Vec<usize> = if n_tables == 1 { vec![0] } else if full() { (0..n_tables).collect() } else { vec![0, 5, 6, n_tables - 1] };
+        for &eidx in &eidxs {
+            for ko in if full() { vec![-4i32, -1, 0, 2, 127] } else { vec![-4i32, 0, 127] } {
+                let spec = LayerSpec { m: 2, k: 2, n: 4, act, ko, kw: 0, kx: 0 };
+                let aid = act_table_id(&act, 0);
+                let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: Some(ActUse { aid, eidx: eidx as u32 }) };
+                let c = RqCols::new(&spec);
+                let act_col = c.act.expect("a table activation has its column");
+                let table = act.table(eidx).unwrap();
+                // every row of the table component of this activation: all exponents
+                *oracle.act.borrow_mut() = (0..n_tables)
+                    .flat_map(|e| {
+                        let t = act.table(e).unwrap();
+                        (-127i64..=127).map(move |r| (e, r, t[(r + 127) as usize] as i64)).collect::<Vec<_>>()
+                    })
+                    .map(|(e, r, v)| oracle.lookups.act.combine(&[BaseField::from(aid), BaseField::from(e as u32), f(r), f(v)]))
+                    .collect();
+                let (i, j) = (1u32, 2u32);
+                let bound: i64 = match spec.mode() {
+                    Mode::Zero => 0,
+                    Mode::Left(k) => 127 >> k,
+                    Mode::Right(s) => 127 << s,
+                };
+                let t = spec.hit_threshold() as i64;
+                let mut accs: Vec<i64> = vec![0, 1, -1, 2, -3, bound / 3, -bound / 2, bound - 1, bound, -bound, bound + 1, -bound - 1, t, -t, t - 1];
+                if full() {
+                    accs.extend((-40..=40).map(|v| v * bound.max(40) / 40));
+                }
+                accs.sort();
+                accs.dedup();
+                let flags: Vec<(u32, u32, u32)> = if spec.mode() == Mode::Zero {
+                    vec![(0, 0, 0)]
+                } else {
+                    let es: &[u32] = if matches!(spec.mode(), Mode::Right(_)) { &[0, 1] } else { &[0] };
+                    es.iter().flat_map(|&e| [(0, 0), (1, 0), (0, 1)].map(|(hp, hn)| (e, hp, hn))).collect()
+                };
+                for real in [1u32, 0] {
+                    let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(real), BaseField::from(3 * real)];
+                    for &acc in &accs {
+                        let honest = (acc.abs() <= bound).then(|| activate(acc as i32, &spec) as i64);
+                        let mut outs: Vec<i64> = vec![-128, -127, -126, -1, 0, 1, 126, 127, 128];
+                        if let Some(h) = honest {
+                            outs.extend(h - 2..=h + 2);
+                        }
+                        outs.sort();
+                        outs.dedup();
+                        let mut honest_accepted = false;
+                        for &out in &outs {
+                            for value in -130i64..=130 {
+                                for &(e, hp, hn) in &flags {
+                                    let Some(mut cols) = requant_row(&spec, &c, acc, out, 0, e, hp, hn, Dev::None) else { continue };
+                                    cols[act_col] = f(value);
+                                    count.candidates += 1;
+                                    // the row yields `value` (the activation column) to the next layer
+                                    let mut interface = vec![oracle.tensor(tag_acc(0), i, j, f(acc)), oracle.tensor(tag_x(1), i, j, f(value))];
+                                    if c.hit.is_some() {
+                                        interface.push(oracle.tensor(tag_hit(0), 0, 0, f(0)));
+                                    }
+                                    let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
+                                    count.accepted += 1;
+                                    let ctx = format!("{act:?} table {eidx} ko {ko} real {real} acc {acc} out {out} act {value} flags e={e} hp={hp} hn={hn}");
+                                    assert!((-127..=127).contains(&out), "SOUNDNESS: a requantized value outside the int8 range is accepted: {ctx}");
+                                    assert_eq!(value, table[(out + 127) as usize] as i64, "SOUNDNESS: an output that is not the table entry of the layer's exponent is accepted: {ctx}");
+                                    assert_eq!(field_int(nums[1]), Some(-(3 * real as i64)), "the output is yielded once per consumer: {ctx}");
+                                    if real == 1 {
+                                        assert_eq!(Some(out), honest, "SOUNDNESS: a requantized value that is not the requantization is accepted: {ctx}");
+                                        honest_accepted = true;
+                                    }
+                                }
+                            }
+                        }
+                        if real == 1 && honest.is_some() {
+                            assert!(honest_accepted, "COMPLETENESS: the honest row acc {acc} is not accepted ({act:?} table {eidx} ko {ko})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    oracle.act.borrow_mut().clear();
+    println!("requantization rows with a table activation: {} candidates, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 1000);
 }

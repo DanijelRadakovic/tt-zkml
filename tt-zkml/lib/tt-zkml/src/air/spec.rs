@@ -1,6 +1,7 @@
 //! The public description of a quantized network (the statement a proof is about) and the CPU reference of its integer arithmetic.
 //!
-//! A layer is `acc = q_x @ q_w` (int32, exact), then `out = relu?(requant(acc))`, and `out` is the `q_x` of the next layer. The requantization is the
+//! A layer is `acc = q_x @ q_w` (int32, exact), then `out = relu?(requant(acc))` or, for a table activation, `out = T[requant(acc)]` (see
+//! [`super::act`]), and `out` is the `q_x` of the next layer. The requantization is the
 //! one of the device: `out = round_half_even(acc / 2^shift)` (or `acc * 2^ko` when `ko >= 0`) with `ko` chosen as the largest exponent for which
 //! `max|acc| * 2^ko <= 127`. `ko` is the exponent of `scaler_out` of the device trace.
 
@@ -22,13 +23,73 @@ pub const MAX_SHIFT: u32 = 20;
 pub const MAX_LAYERS: usize = 64;
 pub const MAX_TENSOR_ELEMENTS: usize = 1 << 24;
 
+/// The activation of a layer. The ReLU is exact on the integer accumulator, before the requantization. The others are lookup tables on the
+/// requantized int8 value ([`super::act`] has their definitions): the constraints prove `out = T[r]` with a lookup.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activation {
+    #[default]
+    None,
+    Relu,
+    Sigmoid,
+    Tanh,
+    /// `x * sigmoid(x)` (SiLU).
+    Swish,
+    /// The tanh approximation.
+    Gelu,
+    /// `x` for `x >= 0`, `slope * x` otherwise; the slope is in `[0, 1]`.
+    LeakyRelu(f32),
+}
+
+/// Two activations are the same if they are the same function bit for bit (the slope is compared by its bits).
+impl PartialEq for Activation {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id() && self.slope().to_bits() == other.slope().to_bits()
+    }
+}
+impl Eq for Activation {}
+
+impl From<bool> for Activation {
+    /// `true`: ReLU, `false`: none.
+    fn from(relu: bool) -> Self {
+        if relu { Activation::Relu } else { Activation::None }
+    }
+}
+
+impl Activation {
+    /// The number of the activation in the C ABI (`ttzk_activation`), in the transcript and in the model id.
+    pub fn id(&self) -> u32 {
+        match self {
+            Activation::None => 0,
+            Activation::Relu => 1,
+            Activation::Sigmoid => 2,
+            Activation::Tanh => 3,
+            Activation::Swish => 4,
+            Activation::Gelu => 5,
+            Activation::LeakyRelu(_) => 6,
+        }
+    }
+
+    /// The slope of a leaky ReLU (0 for the others).
+    pub fn slope(&self) -> f32 {
+        if let Activation::LeakyRelu(s) = self { *s } else { 0.0 }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Activation::LeakyRelu(s) if !(*s >= 0.0 && *s <= 1.0) => Err(format!("the slope of a leaky ReLU must be in [0, 1], not {s}")),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// A layer of the statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerSpec {
     pub m: usize,
     pub k: usize,
     pub n: usize,
-    pub relu: bool,
+    pub act: Activation,
     /// The exponent of `scaler_out`: `out` is `acc * 2^ko` rounded. `ko >= 41` stands for "all accumulators are zero" (the device writes 127).
     pub ko: i32,
     /// The exponent of `scaler_w`: `q_w = round_half_even(w * 2^kw)`. `kw >= 127` stands for "all weights are zero".
@@ -71,6 +132,11 @@ impl std::fmt::Display for SpecError {
 impl std::error::Error for SpecError {}
 
 impl LayerSpec {
+    /// Whether the layer has a ReLU (on the accumulator).
+    pub fn relu(&self) -> bool {
+        self.act == Activation::Relu
+    }
+
     pub fn mode(&self) -> Mode {
         match self.ko {
             ko if ko >= 41 => Mode::Zero,
@@ -104,6 +170,7 @@ impl LayerSpec {
         if self.k > MAX_K {
             return Err(SpecError::TooLarge { layer, k: self.k });
         }
+        self.act.validate().map_err(|e| SpecError::Shape(format!("layer {layer}: {e}")))?;
         for (what, k) in [("kw", self.kw), ("kx", self.kx)] {
             // -122 is the exponent of the largest finite f32 (127 * 2^-122 < f32::MAX < 127 * 2^-121); the shift of every float then stays in the range the
             // constraints check (`diff = raw - 25 <= 254`)
@@ -134,6 +201,21 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
         }
     }
     Ok(())
+}
+
+/// Per layer `(e, e_out)`: the exponent of its requantized values (`e_in + kw + ko`, a value `r` stands for `r * 2^-e`; it selects the table of a
+/// table activation) and the exponent of its output, which is the `e_in` of the next layer (`kx` for layer 0). `e_out` is `e`, or 7 after a sigmoid
+/// or a tanh. The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
+pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
+    let mut e_in = specs.first().map_or(0, |s| s.kx as i64);
+    specs
+        .iter()
+        .map(|s| {
+            let e = e_in + s.kw as i64 + s.ko as i64;
+            e_in = s.act.output_exponent(e);
+            (e, e_in)
+        })
+        .collect()
 }
 
 /// The exponent of a power-of-two float (`scaler_out` of the device).
@@ -175,9 +257,10 @@ pub fn requant(acc: i32, mode: Mode) -> i32 {
     }
 }
 
-/// `out` of a layer for the accumulator `acc`: the ReLU, then the requantization.
+/// The requantized value of a layer for the accumulator `acc`: the ReLU (if the layer has one), then the requantization. This is the output of the
+/// layer unless it has a table activation, which is then applied to it ([`Activation::apply`]).
 pub fn activate(acc: i32, spec: &LayerSpec) -> i32 {
-    let a = if spec.relu { acc.max(0) } else { acc };
+    let a = if spec.relu() { acc.max(0) } else { acc };
     requant(a, spec.mode())
 }
 
@@ -240,9 +323,37 @@ mod tests {
             let fits = |k: i32| if k >= 0 { (amax as i64) << k <= 127 } else { amax as i64 <= 127i64 << -k };
             assert!(fits(ko), "amax {amax}: ko {ko} does not fit");
             assert!(!fits(ko + 1), "amax {amax}: ko {ko} is not the largest");
-            let spec = LayerSpec { m: 1, k: 1, n: 1, relu: false, ko, kw: 0, kx: 0 };
+            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0 };
             assert!(amax as u32 >= spec.hit_threshold(), "amax {amax} ko {ko} threshold {}", spec.hit_threshold());
         }
         assert_eq!(choose_ko(&[0, 0]), 127);
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn exponents_follow_the_layers() {
+        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5 };
+        let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
+        assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (260, 260)]);
+    }
+
+    #[test]
+    fn activations_compare_by_bits_and_validate() {
+        assert_eq!(Activation::LeakyRelu(0.1), Activation::LeakyRelu(0.1));
+        assert_ne!(Activation::LeakyRelu(0.1), Activation::LeakyRelu(f32::from_bits(0.1f32.to_bits() + 1)));
+        assert_ne!(Activation::LeakyRelu(0.0), Activation::LeakyRelu(-0.0));
+        assert_ne!(Activation::LeakyRelu(0.0), Activation::Relu);
+        for bad in [-0.5f32, 1.5, f32::NAN, f32::INFINITY, -0.0] {
+            assert!(Activation::LeakyRelu(bad).validate().is_err() || bad.to_bits() == (-0.0f32).to_bits(), "{bad}");
+        }
+        assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
+        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0 };
+        assert!(spec.validate(0).is_err());
+        assert_eq!(serde_json::to_string(&Activation::LeakyRelu(0.25)).unwrap(), r#"{"leaky_relu":0.25}"#);
+        assert_eq!(serde_json::from_str::<Activation>(r#""gelu""#).unwrap(), Activation::Gelu);
     }
 }

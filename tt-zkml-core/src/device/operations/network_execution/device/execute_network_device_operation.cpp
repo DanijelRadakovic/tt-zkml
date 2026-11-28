@@ -21,7 +21,7 @@ void ExecuteNetworkOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     TT_FATAL(!attributes.output_memory_config.is_sharded(), "execute_network: sharded output is not supported");
     // Checks the tensors, the dimensions of the chain, the activations and the number of layers.
-    (void)NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations);
+    (void)NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
 }
 
 ExecuteNetworkOperation::spec_return_value_t ExecuteNetworkOperation::compute_output_specs(

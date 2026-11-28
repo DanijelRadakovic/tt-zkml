@@ -480,12 +480,12 @@ fn g3_malformed_proofs_are_rejected_without_panicking() {
 #[test]
 fn g4_statements_with_too_many_range_lookups_are_refused() {
     use tt_zkml::air::{check_lookup_budget, layout, range_lookups};
-    let spec = |relu| LayerSpec { m: 2048, k: 1024, n: 1024, relu, ko: -18, kw: 7, kx: 5 };
+    let spec = |relu| LayerSpec { m: 2048, k: 1024, n: 1024, act: Activation::from(relu), ko: -18, kw: 7, kx: 5 };
     let big: Vec<LayerSpec> = (0..64).map(|l| spec(l % 2 == 0)).collect();
     validate(&big).unwrap(); // every limit of a single layer is respected
     assert!(range_lookups(&layout(&big)) >= (1u128 << 31) - 1);
     assert!(check_lookup_budget(&layout(&big)).is_err());
-    let small = vec![LayerSpec { m: 32, k: 64, n: 32, relu: true, ko: -12, kw: 7, kx: 5 }];
+    let small = vec![LayerSpec { m: 32, k: 64, n: 32, act: Activation::Relu, ko: -12, kw: 7, kx: 5 }];
     assert!(check_lookup_budget(&layout(&small)).is_ok());
 }
 
@@ -760,4 +760,121 @@ fn m3_tampered_queried_values_are_rejected_by_the_verifier_itself() {
         }
     }
     assert!(saw_duplicate_rejection, "the test did not exercise a repeated query position");
+}
+
+// ---- the table activations (written with the feature; reviewed by its author only, not by an independent audit) ----
+
+/// A one-layer network whose output is a table activation, with its proof inputs.
+fn activation_network(act: Activation) -> (NetworkWitness, PublicInputs) {
+    let honest = NetworkWitness::simulate_with(3, &[6, 5], &[act], &floats(3 * 6, 71, -2.0, 2.0), &[floats(6 * 5, 72, -1.0, 1.0)], Dtype::F32).unwrap();
+    honest.check().unwrap();
+    let public = honest.public_inputs();
+    proof::verify(&prove_witness(&honest).unwrap(), &public).unwrap();
+    (honest, public)
+}
+
+/// N1: every row of a requantization with a table activation is looked up in the table, padding rows included (15 real rows in 16 here). A padding row
+/// yields nothing to the next layer, but a free cell is how the earlier audits were bitten: it must hold a table row (`r = 0`, `T[0]`) or the proof fails.
+#[test]
+fn n1_padding_rows_of_an_activation_are_table_rows() {
+    for act in [Activation::Sigmoid, Activation::Tanh, Activation::LeakyRelu(0.25)] {
+        let (honest, public) = activation_network(act);
+        for (r, value) in [(0i32, 77i32), (5, 0), (5, 5)] {
+            set_hook(move |kind, cols| {
+                if let Kind::Requant { spec, .. } = kind {
+                    let c = RqCols::new(spec);
+                    cols[c.out].set(15, BaseField::from(r));
+                    cols[c.act.unwrap()].set(15, BaseField::from(value));
+                }
+            });
+            // (the tuple (0, 77) is in no table; (5, T[5]) would be, but r = 5 on a padding row breaks the rounding constraints of acc = 0)
+            assert_rejected(prove_unchecked(&honest), &public, "a padding row that is not a table row");
+        }
+    }
+}
+
+/// N2: the output of the network is the activation column, not the requantized value: a prover that publishes the requantized values (the activation
+/// skipped), or the entries of the table of another exponent, or of another activation, has no table rows for its tuples.
+#[test]
+fn n2_the_public_output_is_the_table_entry_of_the_layers_exponent() {
+    for act in [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.25)] {
+        let (honest, public) = activation_network(act);
+        let e = exponents(&honest.specs)[0].0;
+        let mut variants: Vec<(Vec<i32>, &str)> = vec![(honest.pre[0].clone(), "the activation skipped")];
+        for d in [-2i64, -1, 1, 2] {
+            variants.push((honest.pre[0].iter().map(|&r| act.apply(e + d, r).unwrap()).collect(), "the table of another exponent"));
+        }
+        let other = if act == Activation::Tanh { Activation::Swish } else { Activation::Tanh };
+        variants.push((honest.pre[0].iter().map(|&r| other.apply(e, r).unwrap()).collect(), "the table of another activation"));
+        let mut one = honest.out[0].clone();
+        one[7] = act.apply(e, (honest.pre[0][7] + 1).clamp(-127, 127)).unwrap() + if act.apply(e, (honest.pre[0][7] + 1).clamp(-127, 127)) == Some(one[7]) { 1 } else { 0 };
+        variants.push((one, "one output that is the entry of a neighbouring r, or off by one"));
+        let mut tried = 0;
+        for (out, what) in variants {
+            if out == honest.out[0] {
+                continue; // (the leaky ReLU does not depend on the exponent)
+            }
+            let mut forged = honest.clone();
+            forged.out[0] = out;
+            assert_rejected(prove_unchecked(&forged), &public, what);
+            tried += 1;
+        }
+        assert!(tried >= 3, "{act:?}: {tried} variants differ from the honest output");
+    }
+}
+
+/// N3: a prover that controls the columns cannot repair a wrong output by booking multiplicities: it adds, to the table component, a multiplicity for
+/// the row of its `r` (which holds the right output, not its own) and changes others; the tuple it needs is in no row.
+#[test]
+fn n3_table_multiplicities_cannot_cover_a_wrong_output() {
+    let (honest, public) = activation_network(Activation::Tanh);
+    let mut forged = honest.clone();
+    forged.out[0][3] = if forged.out[0][3] == 9 { 10 } else { 9 };
+    let e = Activation::Tanh.table_index(exponents(&honest.specs)[0].0);
+    let r = honest.pre[0][3];
+    for delta in [1i32, -1, 2] {
+        set_hook(move |kind, cols| {
+            if let Kind::ActTable { .. } = kind {
+                let row = e * 255 + (r + 127) as usize;
+                let v = cols[0].at(row) + BaseField::from(delta);
+                cols[0].set(row, v);
+                let v = cols[0].at(0) - BaseField::from(delta);
+                cols[0].set(0, v);
+            }
+        });
+        assert_rejected(prove_unchecked(&forged), &public, "a wrong activation output with adjusted multiplicities");
+    }
+    // the honest witness with a tampered multiplicity is rejected too
+    set_hook(move |kind, cols| {
+        if let Kind::ActTable { .. } = kind {
+            let v = cols[0].at(1) + BaseField::from(1u32);
+            cols[0].set(1, v);
+        }
+    });
+    assert_rejected(prove_unchecked(&honest), &public, "a tampered multiplicity of an activation table");
+}
+
+/// N4: the exponent of the table is not the prover's choice: it follows from the exponents of the statement (`kx + kw + ko`), which the other
+/// constraints pin. A statement with a requantization exponent one off (and outputs activated consistently with it) is rejected.
+#[test]
+fn n4_the_exponent_of_the_table_follows_the_statement() {
+    for act in [Activation::Sigmoid, Activation::Gelu] {
+        let (honest, public) = activation_network(act);
+        for d in [-1i32, 1] {
+            let mut forged = honest.clone();
+            forged.specs[0].ko += d;
+            let spec = forged.specs[0];
+            let e = exponents(&forged.specs)[0].0;
+            forged.pre[0] = forged.acc[0].iter().map(|&a| activate(a, &spec)).collect();
+            forged.out[0] = forged.pre[0].iter().map(|&r| act.apply(e, r.clamp(-127, 127)).unwrap()).collect();
+            assert_rejected(prove_unchecked(&forged), &public, "a table activation at an exponent that is not the largest");
+        }
+    }
+    // the tables live in the tree of constants: the layout of a statement has one table component per activation, whatever the exponents
+    let (honest, _) = activation_network(Activation::Sigmoid);
+    let mut moved = honest.specs.clone();
+    moved[0].kw -= 3;
+    let tables = |specs: &[LayerSpec]| tt_zkml::air::layout(specs).iter().filter_map(|k| if let Kind::ActTable { .. } = k { Some(k.pre_cols().iter().map(|c| c.values.clone()).collect::<Vec<_>>()) } else { None }).collect::<Vec<_>>();
+    assert_eq!(tables(&honest.specs), tables(&moved));
+    assert_eq!(tables(&honest.specs).len(), 1);
 }

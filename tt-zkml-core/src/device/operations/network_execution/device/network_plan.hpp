@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/host_api.hpp>
 
 #include "common/l1_check.hpp"
+#include "device/operations/network_execution/activation_bank.hpp"
 #include "device/operations/layer_execution/execute_layer.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -27,6 +29,7 @@ struct NetworkPlan {
     bool fp32_in = true;                    // fp32 or bf16 inputs
     std::vector<uint32_t> Kt, Nt;           // per layer: tiles of the input and of the output features
     std::vector<uint32_t> relu;             // per layer: 1 with ReLU
+    zkml::prim::LutLayout lut;              // the tables of the table activations (per layer: first table, number of tables, fixed exponent)
     std::vector<uint32_t> nt_off;           // per layer: the first column tile of its accumulator in the packed acc output
     uint32_t total_nt = 0;                  // column tiles of the packed acc output (sum of Nt)
     uint32_t cap_w = 0;                     // tiles of the weight buffer (the largest layer)
@@ -39,12 +42,14 @@ struct NetworkPlan {
     uint32_t x_tiles() const { return Mt * Kt.front(); }
     uint32_t w_tiles(uint32_t l) const { return Kt[l] * Nt[l]; }
     uint32_t out_tiles(uint32_t l) const { return Mt * Nt[l]; }
+    uint32_t lut_tiles() const { return lut.tiles(); }
 
     /// Checks the tensors and the activations (TT_FATAL on a violation) and plans the buffers.
     static NetworkPlan make(
         const ttnn::Tensor& x,
         const std::vector<ttnn::Tensor>& weights,
-        const std::vector<zkml::prim::Activation>& activations) {
+        const std::vector<zkml::prim::Activation>& activations,
+        const std::optional<ttnn::Tensor>& lut_bank) {
         namespace n = zkml::network;
         using tt::tt_metal::DataType;
         TT_FATAL(!weights.empty(), "execute_network: at least one weight tensor is needed");
@@ -107,7 +112,8 @@ struct NetworkPlan {
             p.Nt.push_back(nt);
             p.relu.push_back(activations[l] == zkml::prim::Activation::ReLU ? 1u : 0u);
             TT_FATAL(
-                activations[l] == zkml::prim::Activation::None || activations[l] == zkml::prim::Activation::ReLU,
+                activations[l] == zkml::prim::Activation::None || activations[l] == zkml::prim::Activation::ReLU ||
+                    zkml::prim::lut_of(activations[l]).has_value(),
                 "execute_network: unknown activation in layer {}",
                 l);
             k = nw;
@@ -120,6 +126,17 @@ struct NetworkPlan {
             p.cap_act = std::max(p.cap_act, p.Mt * p.Kt[l]);  // the input of layer l; the output of layer l is the input of l + 1
         }
         p.cap_qw = p.cap_w;
+        p.lut = zkml::prim::LutLayout::make(activations);
+        if (p.lut.tables != 0) {
+            TT_FATAL(lut_bank.has_value(), "execute_network: the table activations need their lookup tables (see make_activation_bank)");
+            const auto& t = *lut_bank;
+            TT_FATAL(
+                t.storage_type() == ttnn::StorageType::DEVICE && t.buffer() != nullptr && t.layout() == ttnn::Layout::TILE &&
+                    t.dtype() == DataType::UINT8 && !t.memory_config().is_sharded() && t.logical_shape().rank() == 2 &&
+                    t.logical_shape()[0] == tt::constants::TILE_HEIGHT * p.lut.tiles() && t.logical_shape()[1] == tt::constants::TILE_WIDTH,
+                "execute_network: the lookup tables must be a UINT8 [{}, 32] tensor in TILE layout on the device",
+                tt::constants::TILE_HEIGHT * p.lut.tiles());
+        }
         p.out_ring_pages = 2 * n::dst_tiles;
 
         const uint32_t in_bytes = tt::tile_size(p.fp32_in ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
@@ -132,6 +149,9 @@ struct NetworkPlan {
         p.cbs.push_back({n::c_acc, p.cap_acc, i32_bytes});
         p.cbs.push_back({n::c_act_a, p.cap_act, u8_bytes});
         p.cbs.push_back({n::c_act_b, p.cap_act, u8_bytes});
+        if (p.lut.tables != 0) {
+            p.cbs.push_back({n::c_lut, p.lut.tiles(), u8_bytes});
+        }
         p.cbs.push_back({n::c_out, p.out_ring_pages, u8_bytes});
         p.cbs.push_back({n::c_scale_x, n::scaler_pages, f32_bytes});
         p.cbs.push_back({n::c_scale_w, n::scaler_pages, f32_bytes});

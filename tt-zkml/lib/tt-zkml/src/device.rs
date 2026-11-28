@@ -96,12 +96,22 @@ impl Dtype {
     }
 }
 
-/// A fully connected layer `y = x @ W`, `W` of shape `[in_features, out_features]`, with an optional ReLU on the accumulator.
+pub use crate::air::spec::Activation;
+
+/// A fully connected layer `y = activation(x @ W)`, `W` of shape `[in_features, out_features]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Layer {
     pub in_features: u32,
     pub out_features: u32,
-    pub relu: bool,
+    /// None, ReLU (exact, on the accumulator) or a table activation on the requantized int8 output (sigmoid, tanh, swish, gelu, leaky ReLU).
+    #[serde(default)]
+    pub activation: Activation,
+}
+
+impl Layer {
+    pub fn new(in_features: u32, out_features: u32, activation: Activation) -> Self {
+        Self { in_features, out_features, activation }
+    }
 }
 
 /// An open device.
@@ -138,7 +148,10 @@ impl<'d> Model<'d> {
     /// The layers must chain (`in_features` of a layer is `out_features` of the previous one); all sizes are multiples of 32.
     pub fn new(device: &'d Device, layers: &[Layer], dtype: Dtype) -> Result<Model<'d>> {
         let raw_layers: Vec<sys::ttzk_layer> =
-            layers.iter().map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, relu: l.relu as u32 }).collect();
+            layers
+                .iter()
+                .map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, activation: l.activation.id(), leaky_slope: l.activation.slope() })
+                .collect();
         let mut raw = ptr::null_mut();
         // SAFETY: the pointers are valid for the call; the library copies the layer descriptions.
         check(unsafe { sys::ttzk_model_create(device.raw, raw_layers.as_ptr(), raw_layers.len(), dtype.raw(), &mut raw) })?;
@@ -204,6 +217,9 @@ pub struct Trace {
     pub layers: Vec<LayerTrace>,
     /// `[batch, out_features of the last layer]`: sign-magnitude int8 bytes (bit 7 = sign).
     pub output: Vec<u8>,
+    /// An output value `v` stands for the real `v * 2^-output_exponent`: `kx + sum(kw + ko)` over the layers, restarted at 7 after a sigmoid or a
+    /// tanh layer (whose results are in units of 1/128).
+    pub output_exponent: i32,
 }
 
 impl Trace {
@@ -212,16 +228,16 @@ impl Trace {
         self.output.iter().map(|&b| if b & 0x80 != 0 { -((b & 0x7F) as i32) } else { b as i32 }).collect()
     }
 
-    /// The output as floats, approximately what the unquantized network computes: the int8 output divided by the product of all the scalers
-    /// (`scaler_x`, and `scaler_w` and `scaler_out` of every layer; all powers of two, so the scaling is exact). The quantization error stays in it.
+    /// The output as floats, approximately what the unquantized network computes: the int8 output times `2^-output_exponent` (a power of two, so
+    /// the scaling is exact). The quantization error stays in it.
     pub fn dequantized_output(&self) -> Vec<f32> {
-        let scale: f64 = self.layers.iter().fold(self.scaler_x as f64, |s, l| s * l.scaler_w as f64 * l.scaler_out as f64);
+        let scale = 2f64.powi(self.output_exponent.clamp(-2000, 2000));
         self.output_values().iter().map(|&v| (v as f64 / scale) as f32).collect()
     }
 }
 
 fn read_trace(t: *const sys::ttzk_trace) -> Result<Trace> {
-    let mut info = sys::ttzk_trace_info { batch: 0, in_features: 0, layers: 0, scaler_x: 0.0 };
+    let mut info = sys::ttzk_trace_info { batch: 0, in_features: 0, layers: 0, scaler_x: 0.0, output_exponent: 0 };
     // SAFETY: `t` is a live trace, `info` a valid out pointer.
     check(unsafe { sys::ttzk_trace_get_info(t, &mut info) })?;
     let mut layers = Vec::new();
@@ -239,5 +255,5 @@ fn read_trace(t: *const sys::ttzk_trace) -> Result<Trace> {
     check(unsafe { sys::ttzk_trace_get_output(t, &mut data, &mut len) })?;
     // SAFETY: `data` points to `len` bytes that live as long as the trace; they are copied.
     let output = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-    Ok(Trace { batch: info.batch, in_features: info.in_features, scaler_x: info.scaler_x, layers, output })
+    Ok(Trace { batch: info.batch, in_features: info.in_features, scaler_x: info.scaler_x, layers, output, output_exponent: info.output_exponent })
 }

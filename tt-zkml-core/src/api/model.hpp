@@ -41,11 +41,25 @@ private:
 /// The type of the floats on the device (the input and the weights; the arithmetic is int8 either way).
 enum class DataType { Float32, BFloat16 };
 
-/// One fully connected layer `y = x @ W`, `W` of shape `[in_features, out_features]`, with an optional ReLU on the accumulator.
+/// The activation of a layer. ReLU is exact on the integer accumulator; the others are lookup tables on the requantized int8 output of the layer
+/// (`out = T[requantize(acc)]`, see common/activation.hpp for the definitions and the exponent of their result).
+enum class Activation : uint32_t {
+    None = 0,
+    ReLU = 1,
+    Sigmoid = 2,
+    Tanh = 3,
+    Swish = 4,  ///< `x * sigmoid(x)` (SiLU)
+    Gelu = 5,   ///< the tanh approximation
+    LeakyReLU = 6,
+};
+
+/// One fully connected layer `y = activation(x @ W)`, `W` of shape `[in_features, out_features]`.
 struct LayerSpec {
     uint32_t in_features = 0;
     uint32_t out_features = 0;
-    bool relu = false;
+    Activation activation = Activation::None;
+    /// The slope of a leaky ReLU, in [0, 1]; ignored for the other activations.
+    float leaky_slope = 0.01f;
 };
 
 /// A chain of quantized fully connected layers executed as one device program (`zkml::prim::execute_network`).
@@ -63,7 +77,8 @@ public:
     /// Copies the weights to the device: `weights[l]` is `[in_features, out_features]` row-major, for every layer.
     void load_parameters(const std::vector<std::vector<float>>& weights);
 
-    /// Runs the network on `x` (`[batch, in_features]` row-major, `batch` a multiple of 32) and returns the trace.
+    /// Runs the network on `x` (`[batch, in_features]` row-major, `batch` a multiple of 32) and returns the trace. The exponent of the output
+    /// (`Trace::output_exponent`) follows from the scalers and the activations.
     Trace forward(const std::vector<float>& x, uint32_t batch) const;
 
 private:
@@ -71,6 +86,7 @@ private:
     std::vector<LayerSpec> layers_;
     DataType dtype_;
     std::vector<ttnn::Tensor> weights_;
+    std::vector<ttnn::Tensor> lut_;  // the lookup tables of the table activations: empty, or one tensor
 };
 
 }  // namespace zkml

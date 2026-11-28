@@ -7,7 +7,7 @@
 use std::os::raw::{c_char, c_void};
 
 /// The ABI version these declarations were written against.
-pub const TTZK_ABI_VERSION: u32 = 1;
+pub const TTZK_ABI_VERSION: u32 = 2;
 
 pub type ttzk_status = i32;
 pub const TTZK_OK: ttzk_status = 0;
@@ -38,7 +38,10 @@ pub struct ttzk_trace {
 pub struct ttzk_layer {
     pub in_features: u32,
     pub out_features: u32,
-    pub relu: u32,
+    /// A `ttzk_activation`: 0 none, 1 ReLU, 2 sigmoid, 3 tanh, 4 swish, 5 gelu, 6 leaky ReLU.
+    pub activation: u32,
+    /// The slope of a leaky ReLU, in [0, 1]; ignored for the other activations.
+    pub leaky_slope: f32,
 }
 
 #[repr(C)]
@@ -48,6 +51,7 @@ pub struct ttzk_trace_info {
     pub in_features: u32,
     pub layers: u32,
     pub scaler_x: f32,
+    pub output_exponent: i32,
 }
 
 #[repr(C)]

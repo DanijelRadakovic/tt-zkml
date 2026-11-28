@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -29,6 +30,8 @@ struct ExecuteNetworkOperation {
     struct tensor_args_t {
         const ttnn::Tensor& x;
         const std::vector<ttnn::Tensor>& weights;
+        /// The lookup tables of the table activations (`make_activation_bank`); none if no layer has one.
+        std::optional<ttnn::Tensor> lut;
     };
 
     // Three outputs, however many layers: allocating an output tensor costs the host about 3.6 us, so the intermediate results are packed.
