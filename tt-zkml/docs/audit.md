@@ -464,10 +464,10 @@ never reaches its tie and the rounding at `e = 15` holds for every larger expone
   long-double / mpmath recomputation, not those tests.
 * Accuracy (section 10.4) is unchanged: it is a property of the quantization, not of the proof.
 
-## 12. The softmax (added after round 5; not independently audited)
+## 12. The softmax (added after round 5; audited in round 6, section 13)
 
-The softmax was added after the review of section 11. **No independent reviewer has looked at it**; what follows is the author's description and
-tests, and it should get the same treatment as section 10 got in round 5 before it is relied on.
+The softmax was added after the review of section 11. This section is the author's own description, written before any review; section 13 is the
+independent review of it (round 6), which corrected two statements below (the list of mutation survivors and the stated bound).
 
 ### 12.1 What it is
 
@@ -512,16 +512,91 @@ A softmax layer works on each row of the batch, `r_0 .. r_{N-1}` (the requantize
   candidate rows by default; a larger domain of 180 million was run once; the full `ROW_FULL=1` domain, an estimated 2 billion, was not run): only softmax rows are accepted.
 * The forgery fuzz draws softmax layers.
 * Mutation, 17 mutants of the component: 15 killed. The two survivors are the redundant constraints named above (the bit check of `z_j`, the
-  lower range check of `out_j`). Three mutants first survived because of gaps in the row test, not in the code (the bit check of `c_j`, the range
+  lower range check of `out_j`). (Round 6 found two more survivors with finer mutants: see R6-1.) Three mutants first survived because of gaps in the row test, not in the code (the bit check of `c_j`, the range
   checks of the two remainder limb groups: the test never tried a non-bit clamp value or a limb outside the table); the test was extended and
   kills them now.
 
 ### 12.4 Open
 
-* No independent review of the circuit or of the kernel pass.
+* (Closed by round 6: an independent review of the circuit and of the kernel pass.)
 * The component is wide (15 columns and 12 lookups per class per row of the batch): 1024 classes at batch 64 give a 12.8 MB proof and about 3 s
   of proving for a 64-256-1024 network.
 * The device pass costs about 65 microseconds per output tile (1024 values), dominated by the integer division on the RISC-V.
 * Rounding: `out_j` is within about 1/128 of the softmax of the requantized values; the outputs of a row sum to 128 up to the rounding of each
   element (not exactly 128).
+
+## 13. Round 6: the softmax
+
+Scope: commit `5cf21c8` against `06c227e` (the softmax: device kernel pass, host code, bindings, witness, the `Softmax` component, verifier).
+Method as in round 5: two independent reviewers given the code and the questions, not the author's conclusions, and told to break section 12. One
+worked on the circuit and the verifier on a private copy (20 mutants, its own tests), one on the device with its own reference (its own tables,
+quantizer and requantizer); plus the author's pass.
+
+### 13.1 Result
+
+**No soundness or completeness bug was found in the softmax circuit, its link to the requantization, the statement binding or the verifier, and no
+device result differed from the independent reference** (about 990 forward passes over about 480 configurations). What was found is below; all of
+it is fixed or documented.
+
+| Id | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| R6-1 | low, confirmed (test gap) | The range checks of the upper limbs of the two remainder groups were untested: with the check of the top limb of `rem` or of `rb` removed, the whole suite passed, and under that mutant a forged proof (an output off by one) verified. The row test only ever put an out-of-range value into limb 0. | the row test also puts the value into the last limb; the reviewer's proof-level tests adopted | `row_exhaustive::softmax_rows`, `audit_softmax::a11`, `a12` |
+| R6-2 | low, confirmed (test gap) | Nine constraints and lookups of the component were guarded by the row test only: no prove-and-verify test noticed their removal, because the trace builder never writes a self-consistent forged row. `d = mx - r` was killed only incidentally. | `audit_softmax::a12`: one complete forged row per constraint, rejected by the real code (the reviewer showed each is accepted under exactly its own mutant, so every attack is real) | `audit_softmax::a12` |
+| R6-3 | low, confirmed (prover side) | `softmax_row` summed in `u32` without bounding the row: 2^20 equal values sum to 2^32, wrap to 0 and divide by zero, a panic also in release builds, reachable from the witness builders before the specs are validated. The verifier never calls it. | a row wider than a softmax layer may be has no softmax | `audit_softmax::a13` |
+| R6-4 | info | The 1024-feature limit has less than a factor of two of margin, and section 12 stated a looser bound than the exact one: the division holds in the integers while `257 S < p + 1`, i.e. `S < 8,355,968` (2039 features at a table scale of 4096). At that value a quotient of 128 is accepted for an element with `E = 0`. 2048 features, or a table scale of 2^13, would be silently unsound. | a compile-time assertion next to the constant | `spec.rs` |
+| R6-5 | low, not reproduced | The byte-rewriting passes on the pack RISC-V ordered their stores against the push by reading back one word, which proves nothing about earlier stores if the load is forwarded from a store buffer (hardware semantics not verifiable from the sources). 500 repeated runs on cached programs: no mismatch. | a fence after the last store, in `apply` and in `softmax` | device suites |
+| R6-6 | low, confirmed from source | Limits and ids were written in several places without a tie (1024 features twice in C++ and once in Rust; two C++ enums converted by a numeric cast; a table of shared bank positions sized exactly for the current kinds). | compile-time assertions in C++ | |
+| R6-7 | info | A property of the definition: the output has 7 bits, so a probability below 1/256 is 0. A flat row of more than 256 features is all zeros; a lone maximum gives 127, not 128. Device, reference and circuit agree. | documented | |
+| R6-8 | info | Section 12.3 said the two redundant constraints were the only mutation survivors; with finer mutants four survived (R6-1). The doc of `dequantized_output` omitted the softmax; stale comments. | corrected | |
+
+### 13.2 What the reviewers established independently
+
+Circuit and verifier:
+
+* A real softmax row that satisfies the constraints and lookups is exactly the definition. `d` is a field value in `[0, 254]` with an int8 `r`, so a
+  free `mx` cannot wrap; the maximum is forced, ties are harmless (either tied element may be marked, a non-maximum cannot); `S` is a sum of at most
+  1024 entries of at most 4096; the clamp is airtight for nine `(out, c)` combinations including non-bit `c`; `rem` is in `[0, 2S - 1]`
+  (`rem + rb = 2S - 1`, both below 2^29). A field-level sweep over every `E`, every `q` in `[-127, 128]` and 1,800 values of `S` up to 2^22 found no
+  wrong acceptance.
+* **Both redundancy claims of section 12 are true.** The bit check of `z_j`: under its removal 762 rows with non-bit selectors (2, -1, 1/2, 3) are
+  accepted out of 12 million candidates, every one the honest softmax row with the true maximum. The lower range check of `out_j`: under its removal
+  the accepted set is identical, including 1024-feature rows at `S = 2^22`. The second depends on the margin of R6-4 and on the division, the `rb`
+  constraint, the limb checks and the range check of `g`: both checks stay in the code.
+* Linking: `(pre_l, i, j, r)` is yielded once per real row by the layer's `Requant` only and consumed once per real softmax row; the tags are
+  distinct for every layer; verified end to end for batches of 1, 3, 17 and 33, for 1 and 1024 features, softmax last, intermediate, twice in a row,
+  and after a left-shift requantization.
+* Padding rows may hold the softmax of any values (accepted, changes nothing); the same on a real row, or a padding row that is not a softmax row,
+  is rejected. Another softmax layer's table of exp with the multiplicities rebooked is rejected.
+* The exponent index is pinned: moving `ko`, `kw` or `kx` by one or two is rejected in the statement and for a prover that rebuilds everything
+  consistently, on four networks including softmax after and before other resets.
+* stwo imposes no limit on the number of lookup columns; the constraints have degree at most 2 and the lookup pairs 3, as in the audited components.
+  An honest 1024-class statement verifies. More than 1024 features (1025 to 2^20) are refused by `verify`, `VerifyingKey::new` and the commitment
+  without a panic.
+* No regression: with the sources of the previous commit rebuilt, seven networks without a softmax give byte-identical proofs in both versions, and
+  each version verifies the other's.
+* 20 mutants: 16 killed by the author's suite, 2 are the redundant constraints, 2 were the gap of R6-1. After the fixes, 12 of them re-run on the
+  final tree are killed at the row level and at the proof level (one, `d = mx - r`, at the proof level only).
+
+Device:
+
+* The packer's write address across several blocks that are not pushed, `reserve_back` of a band on every buffer, the output ring (a multiple of
+  the band for every width, the writer's arithmetic and its assertion), and the padding of an intermediate softmax layer are right, from the LLK
+  sources and on the device for every band width from 1 to 32 tiles.
+* The pass itself: byte addressing, bounds of every read and write, the table as 16-bit entries across two faces, index range including the `-0`
+  byte, no overflow and no division by zero, and a hardware divide instruction (no library call) in the compiled kernel.
+* Exponent tracking and the bank layout match the definition: every table of exp and the clamping on both sides, 60 random mixes of all eight
+  activations, 32 softmax layers sharing one set of tables.
+* No measurable slowdown for networks without a softmax against the previous commit built separately.
+* Both reviewers recomputed all 6,630 table entries independently (no mismatch; the closest rounding tie is 3e-5 away) and confirmed that the
+  tables are constant for every exponent outside `[-4, 21]`; the integer softmax of a row equals exact rational arithmetic on thousands of rows.
+
+### 13.3 Left open
+
+* The hardware ordering of R6-5 rests on the documentation, not on a proof or a reproduction.
+* Not reviewed: stwo itself; watcher, assert and profiler builds of the kernel; shapes that do not fit the L1 of this card; the full `ROW_FULL=1`
+  domain of the row test; measured verifier cost on hostile statements; proving time and memory for 1024 classes at a large batch.
+* The host model of the C++ device tests uses the same table and the same `softmax_row` as the device's bank; the independent checks are the
+  reviewers' references and the recomputation of the tables, which are not part of the repository's tests.
+* Cost is unchanged: 15 columns per class per row of the batch (a 1024-class softmax alone is a 12 MB proof), and about 70 ns per element on the
+  device, one division each (a reciprocal per row would remove most of it).
 

@@ -27,6 +27,19 @@ namespace {
 
 tt::tt_metal::DataType to_tt(DataType t) { return t == DataType::Float32 ? tt::tt_metal::DataType::FLOAT32 : tt::tt_metal::DataType::BFLOAT16; }
 
+// The two enums have the same values (the public header does not include the operation's): checked here, converted by value.
+#define ZKML_SAME_ACTIVATION(name) \
+    static_assert(static_cast<uint32_t>(Activation::name) == static_cast<uint32_t>(zkml::prim::Activation::name), "activation ids differ")
+ZKML_SAME_ACTIVATION(None);
+ZKML_SAME_ACTIVATION(ReLU);
+ZKML_SAME_ACTIVATION(Sigmoid);
+ZKML_SAME_ACTIVATION(Tanh);
+ZKML_SAME_ACTIVATION(Swish);
+ZKML_SAME_ACTIVATION(Gelu);
+ZKML_SAME_ACTIVATION(LeakyReLU);
+ZKML_SAME_ACTIVATION(Softmax);
+#undef ZKML_SAME_ACTIVATION
+
 zkml::prim::Activation to_prim(Activation a) { return static_cast<zkml::prim::Activation>(static_cast<uint32_t>(a)); }
 
 std::vector<zkml::prim::Activation> activations_of(const std::vector<LayerSpec>& layers) {

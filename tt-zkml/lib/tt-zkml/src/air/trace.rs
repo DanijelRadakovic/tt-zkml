@@ -230,7 +230,7 @@ pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i3
 /// as they can); `None` writes the honest ones.
 pub fn softmax_columns(c: &SmCols, eidx: usize, r: &[i32], outs: Option<&[i32]>) -> Option<Vec<BaseField>> {
     let t = super::act::tables::SOFTMAX_TABLES.get(eidx)?;
-    if r.iter().any(|v| !(-127..=127).contains(v)) {
+    if r.len() > super::spec::MAX_SOFTMAX_FEATURES || r.iter().any(|v| !(-127..=127).contains(v)) {
         return None;
     }
     let mx = *r.iter().max()?;

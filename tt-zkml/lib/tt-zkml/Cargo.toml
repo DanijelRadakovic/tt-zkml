@@ -48,6 +48,11 @@ path = "tests/review_act.rs"
 required-features = ["forgery"]
 
 [[test]]
+name = "audit_softmax"
+path = "tests/audit_softmax.rs"
+required-features = ["forgery"]
+
+[[test]]
 name = "forgery_fuzz"
 path = "tests/forgery_fuzz.rs"
 required-features = ["forgery"]

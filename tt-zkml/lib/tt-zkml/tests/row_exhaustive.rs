@@ -785,9 +785,10 @@ fn softmax_rows() {
         G(i64),
         Rem(i64),
         Rb(i64),
-        /// the whole remainder (or the whole `2S - 1 - rem`) in its first limb, whatever it is: only the range check of the limb can refuse it
-        RawRem,
-        RawRb,
+        /// the whole remainder (or the whole `2S - 1 - rem`) in ONE limb (first or last), scaled so that the limb sum is the value, whatever it is:
+        /// only the range check of that limb can refuse it (audit round 6: the last limb was not tried)
+        RawRem(usize),
+        RawRb(usize),
     }
     for n in [2usize, 3] {
         for eidx in if full() { vec![0usize, 4, 6, 9, 25] } else if n == 2 { vec![4, 7] } else { vec![5] } {
@@ -825,9 +826,9 @@ fn softmax_rows() {
                                         // the clamp "bit": 0, 1, and values that are not bits (128 - out makes the quotient 128 for any output)
                                         for carry in [0i64, 1, 2, 128 - out_v] {
                                             let devs = if out_v == honest[vary] || out_v == honest[vary] + 1 {
-                                                vec![SDev::None, SDev::D(0), SDev::D(mx - r[vary] + 1), SDev::E(e[vary] + 1), SDev::E(4096), SDev::G(0), SDev::G(128 - out_v), SDev::Rem(0), SDev::Rb(0), SDev::RawRem, SDev::RawRb]
+                                                vec![SDev::None, SDev::D(0), SDev::D(mx - r[vary] + 1), SDev::E(e[vary] + 1), SDev::E(4096), SDev::G(0), SDev::G(128 - out_v), SDev::Rem(0), SDev::Rb(0), SDev::RawRem(0), SDev::RawRb(0), SDev::RawRem(3), SDev::RawRb(3)]
                                             } else {
-                                                vec![SDev::None, SDev::RawRem, SDev::RawRb]
+                                                vec![SDev::None, SDev::RawRem(0), SDev::RawRb(0), SDev::RawRem(3), SDev::RawRb(3)]
                                             };
                                             for dev in devs {
                                                 let mut cols = vec![BaseField::from(0u32); c.total];
@@ -849,8 +850,10 @@ fn softmax_rows() {
                                                     let ej = if let SDev::E(v) = mine { v } else { e[j] };
                                                     let rem = if let SDev::Rem(v) = mine { f(v) } else { f(256 * ej + sum) - f(sum) * f(2 * (o + cy)) };
                                                     let rb = if let SDev::Rb(v) = mine { f(v) } else { f(2 * sum - 1) - rem };
-                                                    if mine == SDev::RawRem { cols[ft.rem[0]] = rem } else { put(&mut cols, &ft.rem, rem) }
-                                                    if mine == SDev::RawRb { cols[ft.rb[0]] = rb } else { put(&mut cols, &ft.rb, rb) }
+                                                    // limb k has the weight 128^k: the value divided by it in the field
+                                                    let scaled = |v: BaseField, k: usize| v * f(128i64.pow(k as u32)).inverse();
+                                                    if let SDev::RawRem(k) = mine { cols[ft.rem[k]] = scaled(rem, k) } else { put(&mut cols, &ft.rem, rem) }
+                                                    if let SDev::RawRb(k) = mine { cols[ft.rb[k]] = scaled(rb, k) } else { put(&mut cols, &ft.rb, rb) }
                                                 }
                                                 count.candidates += 1;
                                                 let interface: Vec<SecureField> = (0..n)
@@ -880,4 +883,143 @@ fn softmax_rows() {
     }
     oracle.act.borrow_mut().clear();
     println!("softmax rows: {} candidates, {} accepted", count.candidates, count.accepted);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------
+// Independent review of the softmax (reviewer's tests; names start with `audit_`)
+
+/// The two constraints the author calls redundant, on the real constraint code. Small rows (2 and 3 features) with selectors that are not bits
+/// (2, -1, 1/2, 3) and outputs in `-130 ..= 130`; a row of 1024 features at the largest sum (2^22) and with a dominant element, with every output
+/// in `-127 ..= 129`. Whatever the mutant (`TTZK_MUT=S1`: no bit check of z; `L_OUT0`: no lower range check of out), an accepted row is the softmax
+/// of its values with the true maximum.
+#[test]
+fn audit_softmax_nonbit_selectors_and_signed_outputs() {
+    use tt_zkml::air::act::{softmax_row, tables::SOFTMAX_TABLES};
+    let oracle = Oracle::new();
+    let aid = act_table_id(&Activation::Softmax, 0);
+    *oracle.act.borrow_mut() = (0..SOFTMAX_TABLES.len())
+        .flat_map(|e| (0..255usize).map(move |d| (e, d)))
+        .map(|(e, d)| oracle.lookups.act.combine(&[BaseField::from(aid), BaseField::from(e as u32), f(d as i64), f(SOFTMAX_TABLES[e][d] as i64)]))
+        .collect();
+    let p = (1i64 << 31) - 1;
+    let zs: [i64; 6] = [0, 1, 2, -1, (p + 1) / 2, 3];
+    use std::cell::Cell;
+    let (candidates, accepted, accepted_nonbit, accepted_negative) = (Cell::new(0u64), Cell::new(0u64), Cell::new(0u64), Cell::new(0u64));
+    let row = |kind: &Kind, c: &SmCols, t: &[u16; 255], r: &[i64], mx: i64, z: &[i64], vary: usize, out_v: i64, carry: i64, honest: &[i64], top: i64| {
+        let n = r.len();
+        let e: Vec<i64> = r.iter().map(|&v| usize::try_from(mx - v).ok().and_then(|d| t.get(d)).map_or(0, |&v| v as i64)).collect();
+        let sum: i64 = e.iter().sum();
+        let mut cols = vec![BaseField::from(0u32); c.total];
+        cols[c.mx] = f(mx);
+        cols[c.s] = f(sum);
+        let mut outs = honest.to_vec();
+        outs[vary] = out_v;
+        for j in 0..n {
+            let ft = c.feature(j);
+            let (o, cy) = if j == vary { (out_v, carry) } else { (honest[j], ((256 * e[j] + sum) / (2 * sum.max(1)) == 128) as i64) };
+            cols[ft.r] = f(r[j]);
+            cols[ft.d] = f(mx - r[j]);
+            cols[ft.z] = f(z[j]);
+            cols[ft.e] = f(e[j]);
+            cols[ft.c] = f(cy);
+            cols[ft.out] = f(o);
+            cols[ft.g] = f(127 - o);
+            let rem = f(256 * e[j] + sum) - f(sum) * f(2 * (o + cy));
+            let rb = f(2 * sum - 1) - rem;
+            put(&mut cols, &ft.rem, rem);
+            put(&mut cols, &ft.rb, rb);
+        }
+        candidates.set(candidates.get() + 1);
+        let pre = [BaseField::from(1u32), BaseField::from(1u32), BaseField::from(3u32)];
+        let interface: Vec<SecureField> = (0..n).flat_map(|j| [oracle.tensor(tag_pre(0), 1, j as u32, f(r[j])), oracle.tensor(tag_x(1), 1, j as u32, f(outs[j]))]).collect();
+        if oracle.accept(kind, &pre, &[], &cols, &interface).is_some() {
+            accepted.set(accepted.get() + 1);
+            accepted_nonbit.set(accepted_nonbit.get() + z.iter().any(|v| !(0..=1).contains(v)) as u64);
+            accepted_negative.set(accepted_negative.get() + (out_v < 0) as u64);
+            assert_eq!(outs, honest, "SOUNDNESS: not the softmax: r {r:?} mx {mx} z {z:?} outs {outs:?} carry {carry}");
+            assert_eq!(mx, top, "SOUNDNESS: a wrong maximum: r {r:?} mx {mx} z {z:?}");
+        }
+    };
+    for n in [2usize, 3] {
+        for eidx in [3usize, 5, 9] {
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0 };
+            let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
+            let c = SmCols::new(n);
+            let t = &SOFTMAX_TABLES[eidx];
+            let values: Vec<i64> = if n == 3 { vec![-127, 0, 5] } else { vec![-127, -3, 0, 1, 5, 127] };
+            let mut rs: Vec<Vec<i64>> = vec![vec![]];
+            for _ in 0..n {
+                rs = rs.into_iter().flat_map(|r| values.iter().map(move |&v| [r.clone(), vec![v]].concat()).collect::<Vec<_>>()).collect();
+            }
+            for r in &rs {
+                let honest: Vec<i64> = softmax_row(eidx, &r.iter().map(|&v| v as i32).collect::<Vec<_>>()).unwrap().iter().map(|&v| v as i64).collect();
+                let top = *r.iter().max().unwrap();
+                let mut mxs: Vec<i64> = r.iter().copied().chain([top + 1, top - 1]).collect();
+                mxs.sort();
+                mxs.dedup();
+                let mut zc: Vec<Vec<i64>> = vec![vec![]];
+                for _ in 0..n {
+                    zc = zc.into_iter().flat_map(|z| zs.iter().map(move |&v| [z.clone(), vec![v]].concat()).collect::<Vec<_>>()).collect();
+                }
+                for &mx in &mxs {
+                    for z in &zc {
+                        // every output only for the selectors that sum to one; the honest outputs for the others
+                        let sums_to_one = z.iter().sum::<i64>().rem_euclid(p) == 1;
+                        for vary in 0..n {
+                            let outs: Vec<i64> = if sums_to_one { (-130..=130).collect() } else { vec![honest[vary]] };
+                            for out_v in outs {
+                                for carry in [0i64, 1] {
+                                    row(&kind, &c, t, r, mx, z, vary, out_v, carry, &honest, top);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("small rows: {} candidates, {} accepted, {} with a selector that is not a bit, {} with a negative output", candidates.get(), accepted.get(), accepted_nonbit.get(), accepted_negative.get());
+    // 1024 features: the largest sum, a dominant element, a tie of two
+    let n = 1024;
+    for eidx in [25usize, 12, 0] {
+        let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0 };
+        let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
+        let c = SmCols::new(n);
+        let t = &SOFTMAX_TABLES[eidx];
+        let mut dominant = vec![-127i64; n];
+        dominant[7] = 127;
+        let mut tie = vec![-100i64; n];
+        (tie[0], tie[1023]) = (99, 99);
+        for r in [vec![127i64; n], dominant, tie] {
+            let honest: Vec<i64> = softmax_row(eidx, &r.iter().map(|&v| v as i32).collect::<Vec<_>>()).unwrap().iter().map(|&v| v as i64).collect();
+            let top = *r.iter().max().unwrap();
+            let first = r.iter().position(|&v| v == top).unwrap();
+            let mut z = vec![0i64; n];
+            z[first] = 1;
+            let mut honest_ok = false;
+            for vary in [first, 1023] {
+                for out_v in -127..=129 {
+                    for carry in [0i64, 1] {
+                        let before = accepted.get();
+                        row(&kind, &c, t, &r, top, &z, vary, out_v, carry, &honest, top);
+                        honest_ok |= accepted.get() > before;
+                    }
+                }
+            }
+            assert!(honest_ok, "COMPLETENESS: the honest row of 1024 features is not accepted (table {eidx})");
+            // a non-bit selector pair on the tie / on two elements of which one is not the largest
+            if let Some(second) = r.iter().rposition(|&v| v == top).filter(|&s| s != first) {
+                let mut z2 = z.clone();
+                (z2[first], z2[second]) = (2, -1);
+                for carry in [0i64, 1] {
+                    row(&kind, &c, t, &r, top, &z2, first, honest[first], carry, &honest, top);
+                }
+            }
+        }
+    }
+    oracle.act.borrow_mut().clear();
+    println!("with the rows of 1024 features: {} candidates, {} accepted, {} with a selector that is not a bit, {} with a negative output", candidates.get(), accepted.get(), accepted_nonbit.get(), accepted_negative.get());
+    let mutant = std::env::var("TTZK_MUT").unwrap_or_default();
+    assert_eq!(accepted_negative.get(), 0, "no row with a negative output is ever accepted, with or without its lower range check");
+    assert_eq!(accepted_nonbit.get() > 0, mutant == "S1", "rows with selectors that are not bits are accepted exactly without the bit check (and are softmax rows)");
 }

@@ -139,8 +139,8 @@ def _ptr(a: "array"):
     return ctypes.cast(addr, ctypes.POINTER(ctypes.c_float))
 
 
-#: The activations of a layer (`ttzk_activation`). "relu" is exact on the integer accumulator; the others are lookup tables on the requantized
-#: int8 output of the layer.
+#: The activations of a layer (`ttzk_activation`). "relu" is exact on the integer accumulator; "softmax" works on every row of the batch (at most
+#: 1024 features; probabilities in units of 1/128, so anything below 1/256 is 0); the others are lookup tables on the requantized int8 output.
 ACTIVATIONS = {"none": 0, "relu": 1, "sigmoid": 2, "tanh": 3, "swish": 4, "gelu": 5, "leaky_relu": 6, "softmax": 7}
 
 

@@ -107,7 +107,8 @@ pub use crate::air::spec::Activation;
 pub struct Layer {
     pub in_features: u32,
     pub out_features: u32,
-    /// None, ReLU (exact, on the accumulator) or a table activation on the requantized int8 output (sigmoid, tanh, swish, gelu, leaky ReLU).
+    /// None, ReLU (exact, on the accumulator), a table activation on the requantized int8 output (sigmoid, tanh, swish, gelu, leaky ReLU), or the
+    /// softmax of every row of the batch (at most 1024 features).
     pub activation: Activation,
 }
 

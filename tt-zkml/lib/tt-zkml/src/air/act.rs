@@ -42,12 +42,12 @@ pub fn softmax_exponent_index(e: i64) -> usize {
     (e.clamp(tables::SOFTMAX_E_MIN as i64, tables::SOFTMAX_E_MAX as i64) - tables::SOFTMAX_E_MIN as i64) as usize
 }
 
-/// The softmax of one row of requantized values with the table of exp `index`: values in `[0, 127]`. `None` if a value is outside `[-127, 127]` or
-/// the row is empty.
+/// The softmax of one row of requantized values with the table of exp `index`: values in `[0, 127]`. `None` if a value is outside `[-127, 127]`,
+/// the row is empty, or it has more features than a softmax layer may have (the sum below then stays far inside `u32`).
 pub fn softmax_row(index: usize, r: &[i32]) -> Option<Vec<i32>> {
     let t = tables::SOFTMAX_TABLES.get(index)?;
     let m = *r.iter().max()?;
-    if r.iter().any(|v| !(-127..=127).contains(v)) {
+    if r.len() > super::spec::MAX_SOFTMAX_FEATURES || r.iter().any(|v| !(-127..=127).contains(v)) {
         return None;
     }
     let sum: u32 = r.iter().map(|&v| t[(m - v) as usize] as u32).sum();

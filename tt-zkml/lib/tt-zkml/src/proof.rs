@@ -294,7 +294,7 @@ fn constants_evals(kinds: &[Kind]) -> Vec<stwo::prover::poly::circle::CircleEval
 
 impl Proof {
     /// The output as floats, approximately what the unquantized network computes: the public int8 output divided by `2^e`, the exponent of the output
-    /// ([`spec::exponents`]: `kx + sum(kw + ko)` of the statement, restarted at 7 after a sigmoid or a tanh). Anyone can compute it from the proof
+    /// ([`spec::exponents`]: `kx + sum(kw + ko)` of the statement, restarted at 7 after a sigmoid, a tanh or a softmax). Anyone can compute it from the proof
     /// alone; it is the same as [`crate::Trace::dequantized_output`] of the execution.
     ///
     /// Meaningful only for a proof that [`verify`] accepted: the exponents of an unverified proof are whatever its author wrote.

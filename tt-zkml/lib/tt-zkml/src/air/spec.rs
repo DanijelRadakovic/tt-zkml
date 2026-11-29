@@ -47,6 +47,10 @@ pub enum Activation {
 /// The largest number of output features of a softmax layer: the sum of a row, at most `1024 * 4096 = 2^22`, keeps every product of the division
 /// constraint below the modulus.
 pub const MAX_SOFTMAX_FEATURES: usize = 1024;
+// The exact condition (audit round 6): with S <= MAX_SOFTMAX_FEATURES * 4096 the division `256 E + S = 2 S q + rem`, q in [-127, 128], holds in the
+// integers as long as 257 * S stays below the modulus (S < 8,355,968, i.e. 2039 features). 2048 features, or a table scale of 2^13, would be
+// silently unsound; this assertion fails first.
+const _: () = assert!(257 * (MAX_SOFTMAX_FEATURES as u64) * (1u64 << super::act::tables::SOFTMAX_BITS) < (1u64 << 31) - 1);
 
 /// Two activations are the same if they are the same function bit for bit (the slope is compared by its bits).
 impl PartialEq for Activation {

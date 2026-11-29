@@ -210,6 +210,21 @@ TEST(Abi, ForwardOnDevice) {
         ttzk_model* none = nullptr;
         const ttzk_layer unknown = {32, 32, 8, 0.0f};
         EXPECT_EQ(ttzk_model_create(dev, &unknown, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
+        // a softmax output: accepted, probabilities in units of 1/128; more than 1024 features is refused
+        const ttzk_layer sm[2] = {{64, 64, TTZK_ACT_RELU, 0.0f}, {64, 96, TTZK_ACT_SOFTMAX, 0.0f}};
+        ttzk_model* smodel = nullptr;
+        ASSERT_EQ(ttzk_model_create(dev, sm, 2, TTZK_BFLOAT16, &smodel), TTZK_OK) << ttzk_last_error();
+        const auto sw = uniform(64 * 64 + 64 * 96, 7, -1.f, 1.f);
+        ASSERT_EQ(ttzk_model_load_parameters(smodel, sw.data(), sw.size()), TTZK_OK) << ttzk_last_error();
+        ttzk_trace* strace = nullptr;
+        ASSERT_EQ(ttzk_model_forward(smodel, x.data(), x.size(), 32, &strace), TTZK_OK) << ttzk_last_error();
+        ttzk_trace_info sinfo{};
+        ASSERT_EQ(ttzk_trace_get_info(strace, &sinfo), TTZK_OK);
+        EXPECT_EQ(sinfo.output_exponent, 7);
+        ttzk_trace_destroy(strace);
+        ttzk_model_destroy(smodel);
+        const ttzk_layer wide = {32, 1056, TTZK_ACT_SOFTMAX, 0.0f};
+        EXPECT_EQ(ttzk_model_create(dev, &wide, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
         const ttzk_layer steep = {32, 32, TTZK_ACT_LEAKY_RELU, 1.5f};
         EXPECT_EQ(ttzk_model_create(dev, &steep, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
         EXPECT_EQ(none, nullptr);

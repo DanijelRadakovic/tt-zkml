@@ -36,7 +36,8 @@ namespace zkml::activation {
 //     E_j = SOFTMAX_TABLES[e][d_j] = RNE(4096 * exp(-d_j * 2^-e))       (the table of exp for the exponent e, clamped to its own range)
 //     S = sum_j E_j,    out_j = min(127, floor((256 * E_j + S) / (2 * S)))    (128 * E_j / S rounded half up; the output has exponent 7)
 //
-// in integers: the same on the device (`act_lut.hpp`), here (`softmax_row`) and in the circuit.
+// in integers: the same on the device (`act_lut.hpp`), here (`softmax_row`) and in the circuit. The output has 7 bits: a probability below
+// 1/256 is 0, so a flat row of more than 256 features is all zeros, and a lone maximum gives 127 (not 128).
 
 /// The table activations, in the order of `activation_tables::TABLES`; `Leaky` has no generated table, `Softmax` its own tables of exp.
 enum class Lut : uint32_t { Sigmoid = 0, Tanh = 1, Swish = 2, Gelu = 3, Leaky = 4, Softmax = 5 };

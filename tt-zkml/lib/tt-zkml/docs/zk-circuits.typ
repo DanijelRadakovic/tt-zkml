@@ -48,7 +48,7 @@ weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for th
 The verifier is not given the weights: it holds the commitment $C$, computed once by whoever holds the model, and the proof shows that the committed
 weights were used (sections 3 and 4). This is not zero knowledge: each proof opens a few values of the committed columns, so enough proofs of one model reveal
 it. The input and the output are public. The device and its trace are not trusted: only the proof matters. The circuits were audited in five rounds (see docs/audit.md; the fourth on the commitment design, the fifth on the table activations of section 7); every constraint below is the fixed one.
-The softmax (section 8) was added after the fifth round and has not had an independent review.
+The softmax (section 8) was audited in a sixth round.
 
 == The pieces and how they are linked
 
@@ -501,7 +501,8 @@ as the next layer's input. With $q_j := o_j + c_j$ and $"rem"_j := sum "rm"_j$:
 
 *No wrap-around.* $S <= 1024 dot 4096 = 2^(22)$ (a sum of at most 1024 table entries), $q_j <= 128$, $"rem"_j < 2^(29)$ and in fact $<= 2S - 1$:
 the right side of S5 is below $2^(30) + 2^(23) < p$ and the left side below $2^(23)$, so S5 holds in the integers and the quotient is unique. This is
-why a softmax layer has at most 1024 features. A padding row is the softmax of a row of zeros (every constraint holds on it; it consumes and yields
+why a softmax layer has at most 1024 features. The exact condition is $257 S < p + 1$, i.e. $S < 8 thin 355 thin 968$ ($2039$ features): the margin is
+less than a factor of two, and $2048$ features or a table scale of $2^(13)$ would be unsound (a compile-time assertion guards the constant). A padding row is the softmax of a row of zeros (every constraint holds on it; it consumes and yields
 nothing). Two constraints are redundant and kept for clarity: the bit check of $z_j$ (a non-bit $z_j$ is still only non-zero where $d_j = 0$) and the
 lower range check of $o_j$ (a negative quotient contradicts S5).
 
@@ -516,7 +517,8 @@ $m = 31$, $d = [0, 109, 22]$, $X_6[d] = op("rne")(4096 dot e^(-d slash 64)) = [4
   [2], [9], [2904], [751170], [$48$, $7554$], [48 (48.0)],
 )
 
-The outputs sum to $128$. Claiming $o_0 = 69$ needs $"rem"_0 = 1056322 - 15492 dot 69 = -12626 < 0$, which has no limbs; $o_0 = 67$ needs
+The outputs sum to $128$ here; in general only up to the rounding of each element. The output has 7 bits: a probability below $1 slash 256$ is $0$
+(a flat row of more than 256 features is all zeros) and a lone maximum gives $127$. Claiming $o_0 = 69$ needs $"rem"_0 = 1056322 - 15492 dot 69 = -12626 < 0$, which has no limbs; $o_0 = 67$ needs
 $"rem"_0 = 18358 > 2S - 1 = 15491$, so $"rb"_0$ has none.
 
 *Cost.* The component is wide: $15 N$ columns and $12 N$ lookups per row of the batch. A softmax over 32 classes adds little; over 1024 classes at a

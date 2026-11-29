@@ -25,6 +25,14 @@
 
 namespace zkml::prim {
 
+// The limits and the numbering are written down in several places (kernel layout, host, C ABI, Python, Rust): tie the ones C++ can see.
+static_assert(zkml::network::softmax_max_n_tiles * 32 == zkml::activation::softmax_max_features, "the two limits of a softmax layer differ");
+static_assert(
+    static_cast<uint32_t>(Activation::None) == 0 && static_cast<uint32_t>(Activation::ReLU) == 1 && static_cast<uint32_t>(Activation::Sigmoid) == 2 &&
+        static_cast<uint32_t>(Activation::Tanh) == 3 && static_cast<uint32_t>(Activation::Swish) == 4 && static_cast<uint32_t>(Activation::Gelu) == 5 &&
+        static_cast<uint32_t>(Activation::LeakyReLU) == 6 && static_cast<uint32_t>(Activation::Softmax) == 7,
+    "the activation ids are part of the C ABI and of the proofs");
+
 /// The table activation of `a`, if it is one.
 inline std::optional<zkml::activation::Lut> lut_of(Activation a) {
     using zkml::activation::Lut;
@@ -51,7 +59,7 @@ struct LutLayout {
 
     static LutLayout make(const std::vector<Activation>& activations) {
         LutLayout p;
-        std::vector<uint32_t> shared(zkml::activation_tables::N_KINDS + 2, zkml::network::no_lut);
+        std::vector<uint32_t> shared(static_cast<uint32_t>(zkml::activation::Lut::Softmax) + 1, zkml::network::no_lut);  // by Lut value
         for (const Activation a : activations) {
             const auto lut = lut_of(a);
             if (!lut) {

@@ -52,7 +52,7 @@ Activations of a layer: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"
 the integer accumulator. The next five are lookup tables on the requantized int8 output of the layer, the same tables on the device (a pass over
 the output bytes in the kernel) and in the circuit (a lookup argument), so they are proven like everything else. The softmax works on each row of
 the batch (at most 1024 classes): a table of exp, an integer sum and a division, again the same integers on the device and in the circuit; its
-output is a probability in units of 1/128.
+output is a probability in units of 1/128 (so anything below 1/256 is 0: a flat row over more than 256 classes is all zeros).
 
 ```bash
 # an example with other activations (one per layer), proven and verified the same way

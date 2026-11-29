@@ -810,3 +810,39 @@ TEST_F(ExecuteNetworkBf16, Softmax) {
     const std::vector<uint32_t> Ns = {128, 64, 96};
     run("bf16, softmax", uniform(static_cast<size_t>(M) * K, 60, -2.f, 2.f), make_weights(K, Ns, 6000), M, K, Ns, {Activation::Tanh, Activation::Softmax, Activation::Softmax});
 }
+
+// Cases the review of the softmax (audit round 6) ran with its own reference and found missing here.
+TEST_F(ExecuteNetwork, SoftmaxReviewCases) {
+    const uint32_t M = 32, K = 32;
+    // adversarial rows: a dominant element, a row whose largest value is negative, rows at the edges of a band, a constant row
+    auto x = uniform(static_cast<size_t>(M) * K, 70, -1.f, 1.f);
+    for (uint32_t k = 0; k < K; k++) {
+        x[0 * K + k] = k == 3 ? 2.0f : 0.0f;    // one input: the row of the weights, scaled
+        x[1 * K + k] = k == 3 ? -2.0f : 0.0f;   // the same row negated
+        x[15 * K + k] = 0.0f;                   // a zero row (all classes equal) at the edge of a face
+        x[16 * K + k] = 1.0f;
+        x[31 * K + k] = -1.0f;
+    }
+    for (const uint32_t N : {32u, 96u, 288u, 1024u}) {
+        run("softmax, adversarial rows", x, make_weights(K, {N}, 7000 + N), M, K, {N}, {Activation::Softmax});
+    }
+    // the softmax's tables behind leaky ReLU tables (an odd position in the bank), in a deep network, and with several softmax layers sharing them
+    run("softmax after leaky tables",
+        uniform(M * K, 71, -2.f, 2.f),
+        make_weights(K, {64, 64, 32}, 7100),
+        M,
+        K,
+        {64, 64, 32},
+        {Activation::LeakyReLU, Activation::Softmax, Activation::Softmax},
+        {0.3f});
+    const std::vector<uint32_t> deep(32, 32);
+    std::vector<Activation> acts(32, Activation::Softmax);
+    run("32 softmax layers", uniform(M * K, 72, -2.f, 2.f), make_weights(K, deep, 7200), M, K, deep, acts);
+    // one tile per band and many bands: the output ring (8 pages) wraps several times
+    run("softmax, 13 bands of one tile", uniform(416 * K, 73, -2.f, 2.f), make_weights(K, {32}, 7300), 416, K, {32}, {Activation::Softmax});
+    // alternating two cached programs that differ in the position of the softmax only
+    for (int round = 0; round < 3; round++) {
+        run("softmax last", uniform(M * K, 74 + round, -2.f, 2.f), make_weights(K, {64, 64}, 7400), M, K, {64, 64}, {Activation::ReLU, Activation::Softmax});
+        run("softmax first", uniform(M * K, 74 + round, -2.f, 2.f), make_weights(K, {64, 64}, 7400), M, K, {64, 64}, {Activation::Softmax, Activation::ReLU});
+    }
+}

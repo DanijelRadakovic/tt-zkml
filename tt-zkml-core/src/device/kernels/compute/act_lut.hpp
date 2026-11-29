@@ -107,7 +107,8 @@ inline void apply(uint32_t cb, uint32_t tiles) {
         p[i + 2] = c;
         p[i + 3] = d;
     }
-    // read the last word back: the stores above are in L1 before the caller issues the push
+    // the stores above are in L1 before the caller issues the push: a fence (the documented ordering point), and the last word read back
+    invalidate_l1_cache();
     if (n != 0) {
         const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(p + n - 4);
         [[maybe_unused]] const uint32_t settled = *last;
@@ -153,7 +154,8 @@ inline void softmax(uint32_t cb, uint32_t nt) {
             }
         }
     }
-    // read the last word back: the stores above are in L1 before the caller issues the push
+    // the stores above are in L1 before the caller issues the push: a fence (the documented ordering point), and the last word read back
+    invalidate_l1_cache();
     const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(base + nt * tile_bytes - 4);
     [[maybe_unused]] const uint32_t settled = *last;
 }

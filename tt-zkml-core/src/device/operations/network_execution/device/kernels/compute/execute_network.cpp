@@ -47,8 +47,9 @@
  * capacity (every push and pop is the full capacity), so the pointers are back at the start (see network_layout.hpp).
  *
  * **Compile-time args**: `[0]` Mt, `[1]` fp32 input (1) or bf16 (0), `[2]` pages of the output ring, `[3]` `CAP_W`, `[4]` `CAP_QW`, `[5]`
- * `CAP_ACC`, `[6]` `CAP_ACT` (tiles), `[7]` tiles of the lookup tables (0: none), `[8]` the exponent of the first table of an activation.
- * **Runtime args**: `[0]` number of layers, then per layer `Kt, Nt, relu, first table (or no_lut), number of tables, fixed output exponent, softmax`. Compile-time `[9]`: the exponent of the softmax's first table.
+ * `CAP_ACC`, `[6]` `CAP_ACT` (tiles), `[7]` tiles of the lookup tables (0: none), `[8]` the exponent of the first table of an activation, `[9]`
+ * the exponent of the softmax's first table of exp.
+ * **Runtime args**: `[0]` number of layers, then per layer `Kt, Nt, relu, first table (or no_lut), number of tables, fixed output exponent, softmax`.
  * @pre  The program enables `fp32_dest_acc_en`, HiFi4. The input buffers use `UnpackToDestFp32` for fp32. Kt <= 2080.
  */
 // clang-format on
