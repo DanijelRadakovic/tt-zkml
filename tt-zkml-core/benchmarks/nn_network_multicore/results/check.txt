@@ -1,0 +1,18 @@
+# machine: AMD EPYC 7352 24-Core Processor, 24 usable CPUs
+# correctness: the AVX2 network against the scalar C++ one (no device)
+simdcheck M=32 W=64 L=3 threads=1 x in +-2 w in +-2 (requant exponents -9..-7): identical (bytes, accumulators, scalers)
+simdcheck M=32 W=128 L=8 threads=4 x in +-2 w in +-2 (requant exponents -9..-7): identical (bytes, accumulators, scalers)
+simdcheck M=128 W=256 L=6 threads=24 x in +-2 w in +-2 (requant exponents -10..-8): identical (bytes, accumulators, scalers)
+simdcheck M=64 W=512 L=4 threads=7 x in +-2 w in +-2 (requant exponents -11..-9): identical (bytes, accumulators, scalers)
+simdcheck M=32 W=32 L=2 threads=3 x in +-2 w in +-2 (requant exponents -8..-8): identical (bytes, accumulators, scalers)
+simdcheck M=96 W=96 L=5 threads=5 x in +-0.001 w in +-300 (requant exponents -9..-8): identical (bytes, accumulators, scalers)
+simdcheck M=32 W=64 L=32 threads=2 x in +-2 w in +-2 (requant exponents -9..-7): identical (bytes, accumulators, scalers)
+simdcheck M=32 W=32 L=3 threads=1 x in +-1e-06 w in +-1e-06 (requant exponents -8..-7): identical (bytes, accumulators, scalers)
+simdcheck M=160 W=320 L=3 threads=16 x in +-50 w in +-0.01 (requant exponents -11..-9): identical (bytes, accumulators, scalers)
+simdcheck sparse, tiny accumulator, 2 layers (layer 0: acc[0][4] = 6, requant exponent 4): identical (bytes, accumulators, scalers)
+simdcheck sparse, tiny negative accumulator, last layer (layer 0: acc[0][4] = -6, requant exponent 4): identical (bytes, accumulators, scalers)
+simdcheck sparse, all-zero accumulator (layer 0: acc[0][4] = 0, requant exponent 127): identical (bytes, accumulators, scalers)
+# correctness: the AVX2 network against execute_network (fp32): output bytes, every accumulator, every scaler
+check M=32 W=64 L=3: 0 differences (output bytes, scalers, accumulators)
+check M=128 W=256 L=6: 0 differences (output bytes, scalers, accumulators)
+check M=64 W=128 L=4: 0 differences (output bytes, scalers, accumulators)

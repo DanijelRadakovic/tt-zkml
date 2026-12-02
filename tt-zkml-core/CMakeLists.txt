@@ -31,7 +31,7 @@ add_library(
     src/device/operations/layer_execution/device/execute_layer_program_factory.cpp
     src/device/operations/network_execution/execute_network.cpp
     src/device/operations/network_execution/device/execute_network_device_operation.cpp
-    src/device/operations/network_execution/device/execute_network_program_factory.cpp
+    src/device/operations/network_execution/device/execute_network_single_core_program.cpp
 )
 target_include_directories(zkml_ops PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_ops PUBLIC TTNN::TTNN)
@@ -120,6 +120,12 @@ target_include_directories(zkml_execute_layer_2s_vs_sm_acc_bench PRIVATE ${CMAKE
 target_link_libraries(zkml_execute_layer_2s_vs_sm_acc_bench PRIVATE TT::Metalium)
 target_compile_definitions(zkml_execute_layer_2s_vs_sm_acc_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
+# NoC / DRAM microbenchmark (latency per bank and per core distance, bandwidth); see benchmarks/noc_bench/
+add_executable(zkml_noc_bench benchmarks/noc_bench/noc_bench.cpp)
+target_include_directories(zkml_noc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_noc_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_noc_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
 # A network of identical quantized layers: CPU (1 and N threads) against the device; see benchmarks/nn_layers/README.md
 find_package(Threads REQUIRED)
 add_executable(zkml_nn_bench benchmarks/nn_layers/bench.cpp)
@@ -132,6 +138,12 @@ add_executable(zkml_nn_network_bench benchmarks/nn_network/bench.cpp)
 target_link_libraries(zkml_nn_network_bench PRIVATE zkml_ops Threads::Threads)
 target_compile_options(zkml_nn_network_bench PRIVATE -O3 -march=native -fno-math-errno)
 target_compile_definitions(zkml_nn_network_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# The chained network on a CPU with hand-written SIMD on all threads, against the device; see benchmarks/nn_network_multicore/README.md
+add_executable(zkml_nn_network_multicore_bench benchmarks/nn_network_multicore/bench.cpp)
+target_link_libraries(zkml_nn_network_multicore_bench PRIVATE zkml_ops Threads::Threads)
+target_compile_options(zkml_nn_network_multicore_bench PRIVATE -O3 -march=native -fno-math-errno)
+target_compile_definitions(zkml_nn_network_multicore_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
 # API documentation from the Doxygen comments in src/: `cmake --build .build/default --target docs`,
 # output in <build dir>/docs/html/index.html. Optional: the target exists only if Doxygen is installed.
