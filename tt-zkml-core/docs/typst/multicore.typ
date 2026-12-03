@@ -146,7 +146,7 @@ That is 16 tile multiplies for one output tile and 4 x 16 x 16 = 1024 tile multi
 )
 
 #figure(
-  image("img/tiles_both.png", width: 100%),
+  image("img/tiles_both.png", width: 93%),
   caption: [Both splits on four cores, a 2 x 2 grid. Each core holds two tile rows of `x` and eight tile columns of `W`. The exchange stays inside a grid row: core (0, 0) and core (0, 1) hold the same inputs and swap their halves of the output; the cores of grid row 1 do the same.],
 )
 
@@ -162,11 +162,184 @@ That is 16 tile multiplies for one output tile and 4 x 16 x 16 = 1024 tile multi
 
 #pagebreak()
 
+= The same example with quantization, matmul and activation <quant>
+
+In @example the matmul was cut into pieces. On the card the matmul does not run on floats: the tensors are first turned into 8-bit integers, and the result is turned back into 8-bit integers for the next layer. This section adds those steps to the same small network, first on one core and then with each split. The figures are drawn from the numbers by `docs/typst/img/multicore_quant.py`, with the rules of the operation.
+
+== The three steps of a layer
+
++ *Quantize.* A tensor is multiplied by its *scaler*, a power of two, and rounded to integers. The scaler is the largest power of two that keeps the largest absolute value of the *whole tensor* at or below 127. So one tensor has one scaler, and every value fits in 8 bits.
++ *Matmul and activation.* The 8-bit integers are multiplied and summed exactly into a 32-bit integer, the *accumulator*. ReLU runs on the accumulator: a negative sum becomes 0.
++ *Requantize.* The accumulator is too large for 8 bits, so it is quantized again by the same rule: one power of two for the whole accumulator, chosen from its largest absolute value after ReLU. The result is 8-bit again and is the input of the next layer. Only the first layer quantizes its input from floats.
+
+== On one core
+
+#figure(
+  image("img/quant_single.png", width: 100%),
+  caption: [The network of @example in integers, on one core. Each scaler is chosen from the largest value of the whole tensor, written under it.],
+)
+
+Step by step, with the numbers of the figure:
+
+- *Scaler of `x`.* The largest absolute value of `x` is 3. `3 * 32 = 96` fits in 127 and `3 * 64 = 192` does not, so the scaler is 32 = 2#super[5]. Input A becomes `[32 64 96]`.
+- *Scaler of `W1`.* Its largest value is 3 as well, so again 2#super[5].
+- *Matmul.* `acc1[A][0] = 32*32 + 64*64 + 96*0 = 5120`. This is the float result 5 times `32 * 32 = 1024`: the two scalers multiply.
+- *ReLU.* `acc1[B][0] = -2048` becomes 0. The other three stay.
+- *Requantize.* The largest value is 7168. `7168 / 64 = 112` fits in 127 and `7168 / 32 = 224` does not, so the scaler is 1/64. `out1` is `[80 112]` for input A and `[0 112]` for input B.
+- *Layer 2.* Its input is `out1`, which is already 8-bit, so only `W2` is quantized (largest value 2, scaler 2#super[5]). `acc2[A][1] = 80*64 + 112*32 = 8704`, the largest value, and `8704 / 128 = 68`, so the scaler is 1/128.
+
+Every integer is the float value of @example times a known power of two, so nothing is lost in this example:
+
+#tbl((auto, auto, auto, 1fr),
+  [*Tensor*], [*Integers*], [*Divide by*], [*Float values, as in @example*],
+  [`out1`], [`[80 112]`, `[0 112]`], [`32 * 32 / 64 = 16`], [`[5 7]`, `[0 7]`],
+  [`out2`], [`[-8 68]`, `[-28 28]`], [`16 * 32 / 128 = 4`], [`[-2 17]`, `[-7 7]`],
+)
+
+#note[The example has values that divide evenly. With real data the multiplication by the scaler leaves a fraction, which is rounded to the nearest integer. That rounding is the only place where the integer network differs from the float one.]
+
+== What a split changes: a core sees only its part
+
+The matmul and ReLU are cut exactly as in @example, number by number. The new problem is the scaler. It is one number for the *whole* tensor, chosen from the largest value of the whole tensor, and a core that holds a part sees only the largest value of its part.
+
+So every scaler of a tensor that is spread over several cores takes two steps: each core computes the scaler of its own part, the cores send each other that one number, and all use the *smallest*. The smallest scaler belongs to the core with the largest value, so it is the scaler one core would have chosen for the whole tensor. Only then the cores quantize. This is the *agreement*, the red arrows of the figures. It is one number per core and per tensor; the exchange of @example (blue) is a whole part of a tensor.
+
+== Batch split
+
+#figure(
+  image("img/quant_batch.png", width: 100%),
+  caption: [Batch split with quantization. Under each tensor: the scaler the core finds from its own part, and the one the two cores agree on.],
+)
+
+#tbl((auto, auto, auto, auto, 1fr),
+  [*Scaler of*], [*Core 0 (input A)*], [*Core 1 (input B)*], [*Agreed*], [*Why*],
+  [`x`], [largest 3: 2#super[5]], [largest 2: 2#super[5]], [2#super[5]], [each core holds one row of `x`],
+  [`W1`, `W2`], [2#super[5]], [2#super[5]], [no agreement], [both cores hold all of the weights, so they compute the same scaler],
+  [requantization 1], [largest 7168: 1/64], [largest 7168: 1/64], [1/64], [each core holds one row of the accumulator],
+  [requantization 2], [largest 8704: 1/128], [largest 3584: 1/32], [1/128], [core 1 alone would choose 1/32; with it `8704 / 32 = 272` of core 0 would not fit],
+)
+
+The batch split sends no tensor data, but it is not free of communication: one agreement for `x` and one per layer for the requantization.
+
+== Column split
+
+#figure(
+  image("img/quant_column.png", width: 100%),
+  caption: [Column split with quantization. The cores agree on the scaler of each weight tensor and of each requantization, and exchange the 8-bit output of layer 1.],
+)
+
+#tbl((auto, auto, auto, auto, 1fr),
+  [*Scaler of*], [*Core 0 (neuron 0)*], [*Core 1 (neuron 1)*], [*Agreed*], [*Why*],
+  [`x`], [2#super[5]], [2#super[5]], [no agreement], [both cores hold all of `x`],
+  [`W1`], [largest 2: 2#super[5]], [largest 3: 2#super[5]], [2#super[5]], [each core holds one column of `W1`],
+  [requantization 1], [largest 5120: 1/64], [largest 7168: 1/64], [1/64], [each core holds one column of the accumulator],
+  [`W2`], [largest 1: 2#super[6]], [largest 2: 2#super[5]], [2#super[5]], [core 0 alone would scale its column by 64, core 1 by 32: two scales in one tensor],
+  [requantization 2], [largest 3584: 1/32], [largest 8704: 1/128], [1/128], [as above],
+)
+
+The order matters. The requantization of layer 1 has to be agreed *before* a core can produce its 8-bit `out1`, and `out1` has to be exchanged before the matmul of layer 2 can start. So per layer the column split has two agreements and one exchange, and the cores wait for each other at each of them.
+
+== Both
+
+#figure(
+  image("img/quant_both.png", width: 100%),
+  caption: [Both splits with quantization. The scaler of `x` is agreed between the grid rows, the scaler of a weight tensor inside a grid row, the scaler of a requantization among all four cores. The 8-bit output is exchanged inside a grid row.],
+)
+
+Each core computes one number of each layer, so each core's own scaler comes from that single number. Core (B, 0) computes `acc1 = -2048`, which ReLU turns into 0: its own part is all zero and puts no limit on the scaler. Core (A, 0) computes `acc2 = -1024` and alone would choose 1/16; the four cores agree on 1/128, which core (A, 1) needs for its 8704.
+
+#tbl((auto, 1fr, 1fr),
+  [*Scaler of*], [*Who holds different parts*], [*Who agrees*],
+  [`x`], [the grid rows (different inputs)], [the cores of a grid column],
+  [the weights of a layer], [the grid columns (different neurons)], [the cores of a grid row],
+  [a requantization], [every core], [all cores: first inside the grid row, then along the grid column],
+)
+
+== In tiles
+
+For the layer of 128 x 512 of @example nothing changes but the sizes: a core quantizes, multiplies and requantizes the tiles it holds, and the scalers are still one number per tensor however many tiles the tensor has. The figures show the first layer, the one that quantizes `x` from floats; in the later layers the input is already the 8-bit output of the layer before. Hatched tiles are floats, plain tiles are 8-bit integers, dotted tiles are the 32-bit accumulator. A scaler written in red is one the cores have to agree on.
+
+#figure(
+  image("img/quant_tiles_single.png", width: 100%),
+  caption: [One layer on one core, in tiles, with the quantization. The core quantizes 64 tiles of `x` and 256 tiles of `W`, does 1024 tile multiplies and requantizes 64 accumulator tiles. Every scaler is its own.],
+)
+
+#figure(
+  image("img/quant_tiles_batch.png", width: 100%),
+  caption: [Batch split on four cores. Every core quantizes all 256 tiles of `W` (grey: the same work four times) and computes the same `W` scaler without asking. The scalers of `x` and of the requantization are agreed by the four cores. No tiles are sent.],
+)
+
+#figure(
+  image("img/quant_tiles_column.png", width: 100%),
+  caption: [Column split on four cores. Every core quantizes all 64 tiles of `x` (grey) and only its 64 tiles of `W`. The scalers of `W` and of the requantization are agreed by the four cores, then each core sends its 16 output tiles, 8-bit, to the three others.],
+)
+
+#figure(
+  image("img/quant_tiles_both.png", width: 100%),
+  caption: [Both splits on four cores, a 2 x 2 grid. The scaler of `x` is agreed by the two cores of a grid column, the scaler of `W` by the two cores of a grid row, the scaler of the requantization by all four. The 16 output tiles go to the other core of the grid row.],
+)
+
+#tbl((auto, auto, auto, auto, auto),
+  [*Per core, per layer*], [*One core*], [*Batch split 4 x 1*], [*Column split 1 x 4*], [*Both 2 x 2*],
+  [`x` tiles it quantizes (layer 1 only)], [64], [16], [64], [32],
+  [`W` tiles it quantizes], [256], [256], [64], [128],
+  [tile multiplies], [1024], [256], [256], [256],
+  [accumulator tiles: ReLU and requantize], [64], [16], [16], [16],
+  [agreement of the `x` scaler], [none], [4 cores], [none], [2 cores],
+  [agreement of the `W` scaler], [none], [none], [4 cores], [2 cores],
+  [agreement of the requantization scaler], [none], [4 cores], [4 cores], [4 cores],
+  [8-bit output tiles it sends], [none], [none], [16, to 3 cores], [16, to 1 core],
+)
+
+The table also shows why the batch split gains less than its tile multiplies suggest: every core still quantizes all 256 tiles of the weights. The measurements are in @measured.
+
+#pagebreak()
+
+= How many cores a network uses <cores>
+
+The sizes of the tensors set the limits. Between the limits the number of cores is a choice, and today it is made by hand.
+
+== What the sizes of the tensors limit
+
+A grid of R x C cores has R grid rows, each with a slice of the batch, and C grid columns, each with a slice of the neurons of every layer.
+
+#tbl((auto, 1fr, auto),
+  [*Limit*], [*Where it comes from*], [*For 128 x 512*],
+  [R is at most Mt], [The batch split cuts tile rows of `x`, and a core needs at least one. The Mt tile rows have to divide evenly over the R grid rows.], [R = 1, 2 or 4],
+  [C is at most Nt], [The column split cuts tile columns of the weights. The same C is used for every layer, so the tile columns of every layer have to divide evenly over the C grid columns.], [C = 1, 2, 4, 8 or 16],
+  [a smallest number of cores], [Each core has to hold its part of `x`, of the weights and of the accumulator in its L1, about 1.4 MB. Large tensors do not fit on few cores.], [fits on one core],
+  [R and C are at most 16], [The mailbox of the benchmark program has 16 places per grid row and per grid column.], [not reached by R],
+  [the grid fits on the chip], [The cores of a grid row are placed in one column of the 11 x 10 worker cores, or in two columns of 8.], [up to 4 x 16],
+)
+
+The memory limit is the one that forces several cores. A layer of 128 x 1024 does not fit on one core at all, and of the grids tried for 512 x 1024 only 4 x 16 fits (@measured).
+
+== What is a free choice
+
+Between the limits every grid computes the same result, bit for bit. Which grid is the fastest does not follow from the sizes alone, because more cores also mean more exchange and more agreement. Measured for 128 x 512, per layer on the chip:
+
+#tbl((auto, auto, auto, auto, auto, auto),
+  [*Grid*], [1 x 1], [4 x 1], [1 x 4], [1 x 16], [4 x 16],
+  [*Cores*], [1], [4], [4], [16], [64],
+  [*Time per layer*], [118.3 us], [68.0 us], [31.9 us], [15.9 us], [8.7 us],
+)
+
+Four times the cores never gives a quarter of the time. For a small network the exchange and the agreements can cost more than the split saves, and one core is the better choice.
+
+== How it is decided today
+
+- In the benchmark program (`benchmarks/nn_network_multicore`) the caller passes R and C. The program checks the limits above and refuses a grid that does not fit, with the reason.
+- The `execute_network` operation always uses one core. The multi-core program is not part of it yet.
+
+#note[Choosing the grid from the sizes of the tensors is still open. It needs a rule for when a network should stay on one core. See the last section.]
+
+#pagebreak()
+
 = The current implementation: one core
 
-#note[Both splits, and the two together, are *built and measured* as a benchmark program (`benchmarks/nn_network_multicore`, modes `mc` and `mccheck`). They are bit-exact against the CPU reference and against `execute_network` on one core. They are *not* part of the `execute_network` operation yet. The tables of sections 4 and 5 show the model (single-core stage times divided by the number of cores) next to the measurement; where they differ, the measurement is right.]
+#note[Both splits, and the two together, are *built and measured* as a benchmark program (`benchmarks/nn_network_multicore`, modes `mc` and `mccheck`). They are bit-exact against the CPU reference and against `execute_network` on one core. They are *not* part of the `execute_network` operation yet. The tables of sections 6 and 7 show the model (single-core stage times divided by the number of cores) next to the measurement; where they differ, the measurement is right.]
 
-After @example all examples use one network unless stated otherwise: batch M = 128, every layer 512 x 512, bf16 input, so in tiles Mt = 4, Kt = 16, Nt = 16. Card: Blackhole, 11 x 10 worker cores, 1350 MHz (1 cycle = 0.74 ns).
+After @quant all examples use one network unless stated otherwise: batch M = 128, every layer 512 x 512, bf16 input, so in tiles Mt = 4, Kt = 16, Nt = 16. Card: Blackhole, 11 x 10 worker cores, 1350 MHz (1 cycle = 0.74 ns).
 
 == What the operation computes
 

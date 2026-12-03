@@ -51,7 +51,7 @@ def space(size):
     return tw("a a", "r", size) - tw("aa", "r", size)
 
 
-SUPER = {"2": "²"}
+SUPER = {"2": "²", "5": "⁵", "6": "⁶"}
 
 
 def inline(s, labels, base="r"):
