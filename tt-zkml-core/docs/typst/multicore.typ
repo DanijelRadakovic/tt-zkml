@@ -27,16 +27,146 @@
 ]
 #v(6pt)
 
-This note has three parts. The first describes, step by step, how `execute_network` runs today on one Tensix core. It is taken from the code (`src/device/operations/network_execution/`) and from the profiler measurements in `benchmarks/nn_network/results/stages/`. The second describes the two ways to spread a layer over several cores, by output columns and by batch rows, with the steps each one needs and what each one costs. The third (@measured) is what the splits measure on the card.
-
-#note[Both splits, and the two together, are *built and measured* as a benchmark program (`benchmarks/nn_network_multicore`, modes `mc` and `mccheck`). They are bit-exact against the CPU reference and against `execute_network` on one core. They are *not* part of the `execute_network` operation yet. The tables of sections 3 and 4 show the model (single-core stage times divided by the number of cores) next to the measurement; where they differ, the measurement is right.]
-
-All examples use one network unless stated otherwise: batch M = 128, every layer 512 x 512, bf16 input, so in tiles Mt = 4, Kt = 16, Nt = 16. Card: Blackhole, 11 x 10 worker cores, 1350 MHz (1 cycle = 0.74 ns).
 
 #outline(indent: 1.2em, depth: 2)
 #pagebreak()
 
+= A small network with real numbers <example>
+
+Before the real sizes, the whole idea on a network small enough to compute by hand. This section is about the matmul only: how it is cut into pieces and what the cores have to send each other. The quantization and its scalers are left out here. Every number of this section is in the figures, and the figures are drawn from the numbers by `docs/typst/img/multicore_example.py`.
+
+== The network and how it is computed
+
+The network gets a *batch* of M = 2 inputs, A and B. Each input is one *row* of `x` and has K = 3 features, so `x` is 2 x 3. The first layer has N = 2 neurons. Each neuron is one *column* of the weights `W1`, with one weight per feature, so `W1` is 3 x 2. The second layer has 2 neurons with 2 weights each, so `W2` is 2 x 2.
+
+A layer is a matrix multiply. One number of the output is one row of the input times one column of the weights:
+
+- `y1[A][0] = 1*1 + 2*2 + 3*0 = 5` (input A, neuron 0)
+- `y1[A][1] = 1*0 + 2*(-1) + 3*3 = 7` (input A, neuron 1)
+- `y1[B][0] = 0*1 + (-1)*2 + 2*0 = -2` (input B, neuron 0)
+- `y1[B][1] = 0*0 + (-1)*(-1) + 2*3 = 7` (input B, neuron 1)
+
+The output `y1` has one row per input and one column per neuron. ReLU replaces the negative numbers by 0 and gives `a1`, which is the input of the second layer:
+
+- `y2[A][0] = 5*1 + 7*(-1) = -2` and `y2[A][1] = 5*2 + 7*1 = 17`
+- `y2[B][0] = 0*1 + 7*(-1) = -7` and `y2[B][1] = 0*2 + 7*1 = 7`
+
+#figure(
+  image("img/example_single.png", width: 100%),
+  caption: [The network on one core. The core holds every tensor whole and computes all four numbers of each layer.],
+)
+
+Two things can be read off the formulas, and each one allows one split:
+
+- *The rows are independent.* The results of input A never use a number of input B. So different cores can compute different inputs. This is the batch split.
+- *The columns are independent.* Column 0 of the output uses only column 0 of the weights. So different cores can compute different neurons. This is the column split.
+
+== Batch split: one input per core
+
+Core 0 gets row A of `x`, core 1 gets row B. Both need *all* of `W1` and all of `W2`, because every neuron is applied to every input.
+
+#figure(
+  image("img/example_batch.png", width: 100%),
+  caption: [Batch split on two cores. Each core computes one row of every layer. The row it needs for layer 2 is the row it has just computed, so nothing moves between the cores.],
+)
+
+#tbl((auto, 1fr, 1fr),
+  [], [*Core 0*], [*Core 1*],
+  [holds of `x`], [row A: `[1 2 3]`], [row B: `[0 -1 2]`],
+  [holds of `W1`, `W2`], [all of both], [all of both],
+  [layer 1, then ReLU], [`[5 7]`, then `[5 7]`], [`[-2 7]`, then `[0 7]`],
+  [sends to the other core], [nothing], [nothing],
+  [layer 2], [`[-2 17]`], [`[-7 7]`],
+)
+
+The price: the weights are loaded and prepared once per core. In the figure they are grey on both cores, the same data twice.
+
+== Column split: one neuron per core
+
+Core 0 gets column 0 of every weight matrix, core 1 gets column 1. Both need *all* of `x`, because a neuron is applied to every feature of every input.
+
+#figure(
+  image("img/example_column.png", width: 100%),
+  caption: [Column split on two cores. Each core computes one column of every layer. Layer 2 needs both columns of `a1`, so the cores send each other the column they computed (blue).],
+)
+
+#tbl((auto, 1fr, 1fr),
+  [], [*Core 0*], [*Core 1*],
+  [holds of `x`], [all of it], [all of it],
+  [holds of `W1`], [column 0: `(1, 2, 0)`], [column 1: `(0, -1, 3)`],
+  [layer 1, then ReLU], [A: 5, B: -2, then A: 5, B: 0], [A: 7, B: 7, then A: 7, B: 7],
+  [*sends to the other core*], [its column `(5, 0)`], [its column `(7, 7)`],
+  [input of layer 2], [A: `[5 7]`, B: `[0 7]`], [A: `[5 7]`, B: `[0 7]`],
+  [holds of `W2`], [column 0: `(1, -1)`], [column 1: `(2, 1)`],
+  [layer 2], [A: `5 - 7 = -2`, B: `0 - 7 = -7`], [A: `10 + 7 = 17`, B: `0 + 7 = 7`],
+)
+
+Each core loads only half of the weights. The price is the *exchange*: after every layer but the last, a core sends its part of the output to the other cores, because the next layer needs the whole row. In the figure the input of layer 2 has two colours on each core: the half the core computed and the half it received.
+
+== Both: one input and one neuron per core
+
+Four cores in a 2 x 2 grid. The grid row selects the input, the grid column selects the neuron, so each core computes a single number of each layer.
+
+#figure(
+  image("img/example_both.png", width: 100%),
+  caption: [Both splits on four cores. The exchange stays inside a grid row: the two cores of input A swap their numbers, the two cores of input B swap theirs. Nothing goes between the grid rows.],
+)
+
+#tbl((auto, auto, auto, auto, auto, 1fr),
+  [*Core*], [*Holds of `x`*], [*Holds of `W1`*], [*Layer 1, ReLU*], [*Receives*], [*Layer 2*],
+  [(A, 0)], [row A], [column 0], [5, then 5], [7 from (A, 1)], [`5*1 + 7*(-1) = -2`],
+  [(A, 1)], [row A], [column 1], [7, then 7], [5 from (A, 0)], [`5*2 + 7*1 = 17`],
+  [(B, 0)], [row B], [column 0], [-2, then 0], [7 from (B, 1)], [`0*1 + 7*(-1) = -7`],
+  [(B, 1)], [row B], [column 1], [7, then 7], [0 from (B, 0)], [`0*2 + 7*1 = 7`],
+)
+
+== The same in tiles: 128 inputs, layers of 512 x 512
+
+The card does not work on single numbers but on *tiles* of 32 x 32 numbers, so the real tensors are drawn in tiles. The network of the measurements has a batch of M = 128 inputs with K = 512 features each, and every layer has N = 512 neurons. In tiles: `x` is 4 x 16, the weights of a layer are 16 x 16, the output of a layer is 4 x 16. Because every layer is 512 x 512, the output of a layer has the shape of its input, and the pictures below hold for each of the layers.
+
+The matmul is the one of the small example with a tile in the place of a number. One output tile is one *row of tiles* of `x` times one *column of tiles* of `W`:
+
+- `y[m][n] = x[m][0]*W[0][n] + x[m][1]*W[1][n] + ... + x[m][15]*W[15][n]`
+
+That is 16 tile multiplies for one output tile and 4 x 16 x 16 = 1024 tile multiplies for a layer. In every picture one output tile is outlined in black, together with the row of `x` tiles and the column of `W` tiles it is computed from.
+
+#figure(
+  image("img/tiles_single.png", width: 100%),
+  caption: [One layer on one core, in tiles. The core holds all 64 tiles of `x` and all 256 tiles of `W`, and computes all 64 output tiles.],
+)
+
+#figure(
+  image("img/tiles_batch.png", width: 100%),
+  caption: [Batch split on four cores. Each core holds one tile row of `x` (32 inputs) and all of `W`, and computes one tile row of the output. The outlined row of `x` tiles is whole on the core, so is the column of `W` tiles. The output row stays on the core as the input of the next layer.],
+)
+
+#figure(
+  image("img/tiles_column.png", width: 100%),
+  caption: [Column split on four cores. Each core holds all of `x` and four tile columns of `W` (128 neurons), and computes four tile columns of the output. The next layer needs all 16 columns, so each core sends its 16 tiles to the three other cores and receives 48.],
+)
+
+#figure(
+  image("img/tiles_both.png", width: 100%),
+  caption: [Both splits on four cores, a 2 x 2 grid. Each core holds two tile rows of `x` and eight tile columns of `W`. The exchange stays inside a grid row: core (0, 0) and core (0, 1) hold the same inputs and swap their halves of the output; the cores of grid row 1 do the same.],
+)
+
+#tbl((auto, auto, auto, auto, auto),
+  [*Per core, per layer*], [*One core*], [*Batch split 4 x 1*], [*Column split 1 x 4*], [*Both 2 x 2*],
+  [tiles of `x` on the core], [4 x 16 = 64], [1 x 16 = 16], [4 x 16 = 64], [2 x 16 = 32],
+  [tiles of `W` on the core], [16 x 16 = 256], [16 x 16 = 256], [16 x 4 = 64], [16 x 8 = 128],
+  [output tiles it computes], [4 x 16 = 64], [1 x 16 = 16], [4 x 4 = 16], [2 x 8 = 16],
+  [tile multiplies], [1024], [256], [256], [256],
+  [output tiles it sends], [none], [none], [16, to 3 cores], [16, to 1 core],
+  [held by more than one core], [nothing], [`W`, by all 4], [`x`, by all 4], [`x` and `W`, by 2 each],
+)
+
+#pagebreak()
+
 = The current implementation: one core
+
+#note[Both splits, and the two together, are *built and measured* as a benchmark program (`benchmarks/nn_network_multicore`, modes `mc` and `mccheck`). They are bit-exact against the CPU reference and against `execute_network` on one core. They are *not* part of the `execute_network` operation yet. The tables of sections 4 and 5 show the model (single-core stage times divided by the number of cores) next to the measurement; where they differ, the measurement is right.]
+
+After @example all examples use one network unless stated otherwise: batch M = 128, every layer 512 x 512, bf16 input, so in tiles Mt = 4, Kt = 16, Nt = 16. Card: Blackhole, 11 x 10 worker cores, 1350 MHz (1 cycle = 0.74 ns).
 
 == What the operation computes
 
@@ -147,6 +277,15 @@ Once per network, QUANT_X adds 13.6 us (286 cycles per tile).
 - *Quantizing the weights is 38 % of a layer.* A split that leaves it on every core cannot gain much.
 - *The limit of one core is data, not code.* The kernels are about 43 KB and do not grow with the depth (the cap of 32 layers comes from the runtime arguments). The buffers have 1426 KB of L1 (1,460,288 B) and the example uses 1280 KB of it: about 3 W#super[2] + 8 M W bytes for bf16. Width 640 at M = 128 does not fit.]
 
+== The steps of one layer as a picture
+
+The pictures use a small layer so that every tile can be drawn: batch 128, 128 inputs and 128 outputs, so `x`, `W`, the accumulator and the output are each 4 x 4 tiles. All layers have the same shape. A filled tile is on the core; a white tile is not.
+
+#figure(
+  image("img/multicore_single.png", width: 100%),
+  caption: [One core. Steps 2 to 6 repeat for every layer; the two activation buffers swap roles each time.],
+)
+
 = What every multi-core split has to solve <agree>
 
 == The scalers are per tensor
@@ -233,6 +372,13 @@ Output column j of a layer depends on column j of the weights and on the *whole*
 )
 
 The last layer skips step 8: each core writes its slice of the output straight to DRAM.
+
+The same steps as a picture, on 4 cores. The pictures use a small layer so that every tile can be drawn: batch 128, 128 inputs and 128 outputs, so `x`, `W`, the accumulator and the output are each 4 x 4 tiles. All layers have the same shape. A filled tile is on the core; a white tile is not. Grey is data that every core holds a copy of; a colour is data that one core holds or produced.
+
+#figure(
+  image("img/multicore_column.png", width: 100%),
+  caption: [Column split, 1 x 4 cores. Each core holds one tile column of the weights and the whole input. Two agreements and one exchange per layer.],
+)
 
 == Costs
 
@@ -328,6 +474,13 @@ Row i of the output depends on row i of the input and on *all* of W. So give eac
   [6. Write], [Each core writes its rows of the accumulator to DRAM.], [divided by P],
 )
 
+The same steps as a picture, on 4 cores (same small layer as before):
+
+#figure(
+  image("img/multicore_batch.png", width: 100%),
+  caption: [Batch split, 4 x 1 cores. Each core holds one tile row of the batch and all of the weights. One agreement per layer, no exchange; the weight quantization is repeated on every core.],
+)
+
 == Costs
 
 *Per layer, model against measurement.* Only the matmul and the requantization are divided. Every core repeats the whole weight quantization, P times the same work with the same result:
@@ -387,6 +540,13 @@ The two splits combine: a grid of cores where the *grid column* selects the slic
 - quantizes the columns c of W (the cores of one grid column do the same slice, each for itself, so weight quantization time is divided by the number of grid columns);
 - needs only the rows r of the input, and those come from the cores of *its own grid row*. So the activations travel along rows, which is the cheapest direction on the NoC;
 - takes part in the two agreements with all cores.
+
+As a picture, on 2 x 2 cores (same small layer as before):
+
+#figure(
+  image("img/multicore_both.png", width: 100%),
+  caption: [Both splits, 2 x 2 cores. Core (r, c) holds batch slice r and column slice c. The weights are agreed and the bytes exchanged only inside a grid row; the requantization scaler is agreed among all cores.],
+)
 
 For the example on 16 x 4 = 64 cores the model gives 3.1 + 0.9 + 0.4 = 4.4 us of compute per layer. Measured: 8.7 us per layer, 12.2 times faster than one core for the whole 32-layer network. Splitting the batch as well helps the exchange too: each core sends a quarter of the bytes.
 
