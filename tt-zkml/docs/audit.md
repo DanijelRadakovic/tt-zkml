@@ -599,6 +599,9 @@ Device:
   reviewers' references and the recomputation of the tables, which are not part of the repository's tests.
 * Cost is unchanged: 15 columns per class per row of the batch (a 1024-class softmax alone is a 12 MB proof), and about 70 ns per element on the
   device, one division each (a reciprocal per row would remove most of it).
+  Done on 2026-12-04, after this round and not reviewed independently: the device computes the same bytes with a reciprocal per row and, from
+  128 features on, one division per distinct value of a row (`softmax_band`; measured in `tt-zkml-core/benchmarks/softmax_riscv`, where every
+  variant is compared with `softmax_row`). The definition and the circuit are unchanged; the device tests and the deep benchmark's checks pass.
 
 
 ## 14. Round 7: the multi-core execution

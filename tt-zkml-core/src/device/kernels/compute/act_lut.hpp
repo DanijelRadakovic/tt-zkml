@@ -42,6 +42,15 @@ struct State {
 };
 inline State state;
 
+// What the softmax keeps in the RISC-V's local memory (see `softmax_band`).
+struct SoftmaxLocal {
+    uint16_t exp[256];    // the table of exp of the layer
+    uint16_t count[256];  // per byte value: how often it occurs in the row; all zero between two rows
+    uint8_t out[256];     // per byte value: its result in the current row
+    const uint8_t* of;    // the table `exp` is a copy of; reset by `begin` and `select` (no initializer: nothing here may need a constructor)
+};
+inline SoftmaxLocal softmax_local;
+
 // The address of the first byte the packer writes for the pages reserved (not yet pushed) at the back of `cb`.
 inline uint8_t* reserved_bytes(uint32_t cb) {
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(get_local_cb_interface(cb).fifo_wr_ptr) << cb_addr_shift);
@@ -58,6 +67,7 @@ inline void note_scaler(uint32_t cb) {
 // Waits for the reader to have filled the table buffer (`tiles` tiles; the pack thread has no other way to know) and resets the state.
 inline void begin(uint32_t cb_lut, uint32_t tiles) {
     state = State{};
+    softmax_local.of = nullptr;
     if (tiles != 0) {
         volatile tt_l1_ptr uint32_t* received = get_cb_tiles_received_ptr(cb_lut);
         while (static_cast<uint16_t>(reg_read(reinterpret_cast<uint32_t>(received))) < tiles) {
@@ -76,6 +86,7 @@ inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int3
     state.e = e;
     state.table = nullptr;
     state.softmax = softmax;
+    softmax_local.of = nullptr;  // the tables of a new program may be at the same address
     if (base == no_lut) {
         return;
     }
@@ -121,35 +132,138 @@ inline void apply(uint32_t cb, uint32_t tiles) {
 //
 // `softmax_band` is the work: the band is the `nt` tiles at `base`, `base + stride`, `base + 2 * stride`, ... (bytes), already settled in L1.
 // `softmax` is the band the packer has just written to `cb`, tile after tile.
+//
+// How it is computed (benchmarks/softmax_riscv has the measurements; every way gives the same bytes, the division is the same):
+//  - The bytes are read and written as 32-bit words, the four words of a run of 16 bytes before anything is stored, and the table of exp is a
+//    copy in the RISC-V's local memory (made once per softmax layer).
+//  - floor(num / 2S) is a multiplication with the reciprocal of 2S (one division per row) and an exact correction (`softmax_div`).
+//  - From 128 features on, a row is two passes: one counts its byte values, then m, S and the result of every value that occurs come from the
+//    256 counts, and the second pass replaces every byte by the result of its value (one division per distinct value instead of per element).
+//    Narrower rows are three passes (the largest value, the sum, the results): the scans of the 256 counts would cost more than they save.
+
+using softmax_word = uint32_t __attribute__((may_alias));
+
+// floor(num / twice) for num < 2^23: `inv` = floor((2^32 - 1) / twice) is at most 2^32 / twice, so the estimate is not above the quotient and
+// less than 2 below it; the loop makes it exact.
+inline uint32_t softmax_div(uint32_t num, uint32_t twice, uint32_t inv) {
+    uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(num) * inv) >> 32);
+    uint32_t rem = num - q * twice;
+    while (rem >= twice) {
+        rem -= twice;
+        q++;
+    }
+    return q;
+}
+
 inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
-    const uint16_t* t = reinterpret_cast<const uint16_t*>(state.table);  // the bank is 16-byte aligned
+    SoftmaxLocal& L = softmax_local;
+    if (L.of != state.table) {  // a new layer (`select` and `begin` reset `of`)
+        const uint16_t* t = reinterpret_cast<const uint16_t*>(state.table);  // the bank is 16-byte aligned
+        for (uint32_t i = 0; i < 255; i++) {
+            L.exp[i] = t[i];
+        }
+        for (uint32_t i = 0; i < 256; i++) {
+            L.count[i] = 0;
+        }
+        L.of = state.table;
+    }
     const uint32_t chunks = 2 * nt;  // a row is 2 * nt runs of 16 bytes: the left and the right face of every tile
+    auto value = [](uint32_t b) { return (b & 0x80) ? -static_cast<int32_t>(b & 0x7f) : static_cast<int32_t>(b); };
     for (uint32_t row = 0; row < 32; row++) {
-        // the 16 bytes of the row in face `half` of tile `tile`
+        // the 16 bytes of the row in face `c & 1` of tile `c >> 1`
         const uint32_t in_tile = (row >> 4) * 512 + (row & 15) * 16;
-        auto run = [&](uint32_t c) { return base + (c >> 1) * tile_bytes + in_tile + (c & 1) * 256; };
-        auto value = [](uint8_t b) { return (b & 0x80) ? -static_cast<int32_t>(b & 0x7f) : static_cast<int32_t>(b); };
-        int32_t m = -127;
-        for (uint32_t c = 0; c < chunks; c++) {
-            const uint8_t* p = run(c);
-            for (uint32_t k = 0; k < 16; k++) {
-                const int32_t v = value(p[k]);
-                m = v > m ? v : m;
+        auto run = [&](uint32_t c) { return reinterpret_cast<softmax_word*>(base + (c >> 1) * tile_bytes + in_tile + (c & 1) * 256); };
+        if (nt >= 4) {
+            for (uint32_t c = 0; c < chunks; c++) {
+                const softmax_word* p = run(c);
+                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+                for (uint32_t i = 0; i < 4; i++) {
+                    L.count[w[i] & 0xff]++;
+                    L.count[(w[i] >> 8) & 0xff]++;
+                    L.count[(w[i] >> 16) & 0xff]++;
+                    L.count[w[i] >> 24]++;
+                }
             }
-        }
-        uint32_t sum = 0;
-        for (uint32_t c = 0; c < chunks; c++) {
-            const uint8_t* p = run(c);
-            for (uint32_t k = 0; k < 16; k++) {
-                sum += t[m - value(p[k])];
+            // the largest value: the positive bytes from 127 down (0x00 is 0), then -0 (0x80), then -1 (0x81) .. -127 (0xff)
+            int32_t m = -128;
+            for (int32_t b = 127; b >= 0; b--) {
+                if (L.count[b] != 0) {
+                    m = b;
+                    break;
+                }
             }
-        }
-        const uint32_t twice = 2 * sum;
-        for (uint32_t c = 0; c < chunks; c++) {
-            uint8_t* p = run(c);
-            for (uint32_t k = 0; k < 16; k++) {
-                const uint32_t q = (256u * t[m - value(p[k])] + sum) / twice;
-                p[k] = static_cast<uint8_t>(q > 127 ? 127 : q);
+            for (uint32_t b = 0x80; m == -128 && b < 0x100; b++) {
+                if (L.count[b] != 0) {
+                    m = -static_cast<int32_t>(b & 0x7f);
+                }
+            }
+            uint32_t sum = 0;
+            for (uint32_t b = 0; b < 256; b++) {
+                const uint32_t n = L.count[b];
+                if (n != 0) {
+                    sum += n * L.exp[m - value(b)];
+                }
+            }
+            const uint32_t twice = 2 * sum, inv = 0xffffffffu / twice;
+            for (uint32_t b = 0; b < 256; b++) {
+                if (L.count[b] != 0) {
+                    const uint32_t q = softmax_div(256u * L.exp[m - value(b)] + sum, twice, inv);
+                    L.out[b] = static_cast<uint8_t>(q > 127 ? 127 : q);
+                    L.count[b] = 0;
+                }
+            }
+            for (uint32_t c = 0; c < chunks; c++) {
+                softmax_word* p = run(c);
+                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+                uint32_t o[4];
+                for (uint32_t i = 0; i < 4; i++) {
+                    o[i] = L.out[w[i] & 0xff] | (L.out[(w[i] >> 8) & 0xff] << 8) | (L.out[(w[i] >> 16) & 0xff] << 16) |
+                           (static_cast<uint32_t>(L.out[w[i] >> 24]) << 24);
+                }
+                p[0] = o[0];
+                p[1] = o[1];
+                p[2] = o[2];
+                p[3] = o[3];
+            }
+        } else {
+            int32_t m = -127;
+            for (uint32_t c = 0; c < chunks; c++) {
+                const softmax_word* p = run(c);
+                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+                for (uint32_t i = 0; i < 4; i++) {
+                    for (uint32_t k = 0; k < 32; k += 8) {
+                        const int32_t v = value((w[i] >> k) & 0xff);
+                        m = v > m ? v : m;
+                    }
+                }
+            }
+            uint32_t sum = 0;
+            for (uint32_t c = 0; c < chunks; c++) {
+                const softmax_word* p = run(c);
+                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+                for (uint32_t i = 0; i < 4; i++) {
+                    for (uint32_t k = 0; k < 32; k += 8) {
+                        sum += L.exp[m - value((w[i] >> k) & 0xff)];
+                    }
+                }
+            }
+            const uint32_t twice = 2 * sum, inv = 0xffffffffu / twice;
+            for (uint32_t c = 0; c < chunks; c++) {
+                softmax_word* p = run(c);
+                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+                uint32_t o[4];
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t ow = 0;
+                    for (uint32_t k = 0; k < 32; k += 8) {
+                        const uint32_t q = softmax_div(256u * L.exp[m - value((w[i] >> k) & 0xff)] + sum, twice, inv);
+                        ow |= (q > 127 ? 127u : q) << k;
+                    }
+                    o[i] = ow;
+                }
+                p[0] = o[0];
+                p[1] = o[1];
+                p[2] = o[2];
+                p[3] = o[3];
             }
         }
     }

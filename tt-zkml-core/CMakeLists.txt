@@ -176,6 +176,18 @@ target_include_directories(zkml_nn_placement_bench PRIVATE ${CMAKE_CURRENT_SOURC
 target_link_libraries(zkml_nn_placement_bench PRIVATE zkml_ops)
 target_compile_definitions(zkml_nn_placement_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
+# The integer softmax on a baby RISC-V, three ways; see benchmarks/softmax_riscv/bench.cpp
+add_executable(zkml_softmax_riscv_bench benchmarks/softmax_riscv/bench.cpp)
+target_include_directories(zkml_softmax_riscv_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_softmax_riscv_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_softmax_riscv_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# The softmax on a grid: every core the complete rows (as built) against every core its slice ("option B"); see benchmarks/softmax_split/
+add_executable(zkml_softmax_split_bench benchmarks/softmax_split/bench.cpp)
+target_include_directories(zkml_softmax_split_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_softmax_split_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_softmax_split_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
 # API documentation from the Doxygen comments in src/: `cmake --build .build/default --target docs`,
 # output in <build dir>/docs/html/index.html. Optional: the target exists only if Doxygen is installed.
 # Graphviz (dot) adds include and call graphs when it is installed.

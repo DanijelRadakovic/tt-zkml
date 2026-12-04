@@ -146,14 +146,20 @@ inline double estimate_us(const NetworkPlan& p, uint32_t R, uint32_t C) {
     constexpr double matmul_tile = 0.0501;  // one tile multiply
     constexpr double requant_tile = 0.346;  // absmax sweep, requantize and pack one accumulator tile, write it to DRAM
     constexpr double table_tile = 8.0;      // a table activation on the pack RISC-V
-    constexpr double softmax_tile = 25.0;   // the softmax on the pack RISC-V
+    // The softmax on the pack RISC-V, per band (32 rows of the batch, all Nt tile columns). Below 128 features three passes over the bytes; from
+    // 128 on two passes and, per row, the scans of the 256 counts of byte values (act_lut.hpp), which is the fixed part. Fitted on one core,
+    // M = 128, 2026-12-04: 170 / 330 / 476 us for 32 / 64 / 96 features, 687 / 889 / 1262 us for 128 / 256 / 512.
+    constexpr double softmax_narrow_tile = 41.5;
+    constexpr double softmax_wide_tile = 11.7;
+    constexpr double softmax_wide_band = 128.5;
     const double mt = static_cast<double>(p.Mt) / R;
     double us = quant_tile * mt * p.Kt[0];
     for (uint32_t l = 0; l < p.layers; l++) {
         const double nt = static_cast<double>(p.Nt[l]) / C;
         us += quant_tile * p.Kt[l] * nt + matmul_tile * mt * p.Kt[l] * nt + requant_tile * mt * nt;
         if (p.lut.softmax[l] != 0) {
-            us += softmax_tile * mt * p.Nt[l];  // every core of a grid row computes the softmax of the whole rows
+            // every core of a grid row computes the softmax of the whole rows
+            us += mt * (p.Nt[l] < 4 ? softmax_narrow_tile * p.Nt[l] : softmax_wide_tile * p.Nt[l] + softmax_wide_band);
         } else if (p.lut.base[l] != zkml::network::no_lut) {
             us += table_tile * mt * nt;
         }
