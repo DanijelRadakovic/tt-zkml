@@ -14,12 +14,23 @@
 
 namespace zkml::prim {
 
+/// The cores a network runs on: `rows` slices of the batch times `cols` slices of the output columns of every layer (docs/multicore.pdf).
+/// 1 x 1 is one core.
+struct NetworkGrid {
+    uint32_t rows = 1;
+    uint32_t cols = 1;
+    uint32_t cores() const { return rows * cols; }
+};
+
+/// The grid `execute_network` would choose for these tensors (the fastest by its estimate; 1 x 1 if one core is).
+NetworkGrid network_grid(const ttnn::Tensor& x, const std::vector<ttnn::Tensor>& weights, const std::vector<Activation>& activations);
+
 /// The outputs of `execute_network` for a network of L layers. Three device tensors however many layers there are (the host pays about
 /// 3.6 us per allocated output tensor), and host helpers that read one value out of them.
 struct NetworkResult {
     /// `[M, N_last]`, UINT8: the sign-magnitude int8 bytes of the last layer (bit 7 = sign, bits 0..6 = magnitude).
     ttnn::Tensor out;
-    /// FLOAT32 `[32 * S, 32]`, S = 1 + 2L tiles, tile i holding the scaler `2^k` in every element. Tile order: `scaler_x`, then
+    /// FLOAT32 `[32 * S, 32]`, S = 1 + 2L tiles, tile i holding the scaler `2^k` in its first element (on one core: in every element). Tile order: `scaler_x`, then
     /// `scaler_w` of layer 0 .. L-1, then `scaler_out` of layer 0 .. L-1.
     ttnn::Tensor scalers;
     /// UINT32 `[M, N_0 + ... + N_{L-1}]`: the raw *sign-magnitude* bits of the int32 accumulator of every layer, `q_x_l @ q_w_l`, before the
@@ -43,7 +54,7 @@ struct NetworkResult {
 };
 
 /**
- * @brief A network of quantized layers on one core, in one program: `y = layer_{L-1}(... layer_1(layer_0(x)))`.
+ * @brief A network of quantized layers in one program, on one core or on a grid of cores: `y = layer_{L-1}(... layer_1(layer_0(x)))`.
  *
  * Layer `l` is what `execute_layer` computes: `out_l = requantize(activation(q_x_l @ q_w_l))`; for the table activations (sigmoid, tanh, swish,
  * gelu, leaky ReLU: common/activation.hpp) it is `out_l = T(requantize(q_x_l @ q_w_l))`, a lookup on the requantized int8 value. Only the input `x` of
@@ -63,9 +74,14 @@ struct NetworkResult {
  * layer is one.
  * @param lut_bank The lookup tables of the table activations, from `make_activation_bank` with the same activations and slopes. If not given and
  * a layer needs them, they are built and copied to the device in this call (a model should build them once).
+ * @param grid The cores to run on. Not given: the operation chooses between one core and a grid of cores by an estimate of the run time
+ * (`network_grid` returns the choice). `{1, 1}` forces one core; any other grid must be possible: `rows` divides the tile rows of the batch,
+ * `cols` the tile columns of every layer, at most 16 each, every `K_l <= 1024`, and the grid fits on the chip (the operation throws otherwise).
  *
- * Limits of this version: one core; `x`, one layer of weights, one accumulator, the int8 activations of all layers and
- * the output must fit in L1 (the operation throws otherwise).
+ * The result does not depend on the grid: the output, the accumulators and the scalers are the same bit for bit.
+ *
+ * Limits of this version: the tensors of one core (`x`, one layer of weights, one accumulator, the int8 activations and the output; on a
+ * grid the core's slice of each) must fit in its L1 (the operation throws otherwise).
  */
 NetworkResult execute_network(
     const ttnn::Tensor& x,
@@ -73,7 +89,8 @@ NetworkResult execute_network(
     const std::vector<Activation>& activations,
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt,
     const std::vector<float>& leaky_slopes = {},
-    const std::optional<ActivationBank>& lut_bank = std::nullopt);
+    const std::optional<ActivationBank>& lut_bank = std::nullopt,
+    const std::optional<NetworkGrid>& grid = std::nullopt);
 
 /// The lookup tables of the table activations of a network as a device tensor (UINT8, a few tiles), or nothing if no layer has one. The
 /// requantized bytes of a layer are replaced by `table[byte]` on the device; which table depends on the exponents of the forward pass.

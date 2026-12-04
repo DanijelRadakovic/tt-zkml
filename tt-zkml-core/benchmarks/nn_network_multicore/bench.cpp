@@ -15,6 +15,12 @@
 //                                                                                         1 x C column split, R x 1 batch split, R x C both
 //   zkml_nn_network_multicore_bench mccheck  <fp32|bf16> <M> <width> <L> <R> <C>   R x C cores against the SIMD network (fp32) or against
 //                                                                                   execute_network on one core (bf16)
+//   zkml_nn_network_multicore_bench op       <fp32|bf16> <M> <width> <L> <act> <auto|RxC> <reps>   the execute_network operation on the
+//                                                                                   grid it chooses (auto) or on R x C cores (1x1: one core)
+//   zkml_nn_network_multicore_bench opcheck  <fp32|bf16> <M> <width> <L> <act> <auto|RxC>   the operation on that grid against the operation
+//                                                                                   on one core: bytes, accumulators, scalers
+// <act>: relu, none, sigmoid, tanh, swish, gelu, leaky (on every layer but the last), softmax (ReLU, the last layer a softmax), softmaxmid
+// (the first layer a softmax), mix (all of them in turn).
 // All layers are `width` x `width` (x is M x width); M a multiple of 32, width a multiple of 32.
 // The Pool and the scalar network are the ones of benchmarks/nn_network/bench.cpp.
 
@@ -829,6 +835,137 @@ int run_mc_check(const std::string& dt, size_t M, size_t W, int L, uint32_t R, u
     return bad ? 1 : 0;
 }
 
+// ---- the execute_network operation on one core or on a grid of cores ----
+
+// The activations of a network of L layers by name: `relu`, `sigmoid`, `tanh`, `swish`, `gelu`, `leaky` on every layer but the last (which has
+// none), `softmax` = ReLU with a softmax as the last layer, `softmaxmid` = a softmax as the first layer, `mix` = all of them in turn.
+std::vector<zkml::prim::Activation> acts_of(const std::string& name, int L) {
+    using A = zkml::prim::Activation;
+    std::vector<A> acts(L, A::ReLU);
+    acts.back() = A::None;
+    const std::vector<std::pair<std::string, A>> one = {
+        {"sigmoid", A::Sigmoid}, {"tanh", A::Tanh}, {"swish", A::Swish}, {"gelu", A::Gelu}, {"leaky", A::LeakyReLU}};
+    for (const auto& [n, a] : one) {
+        if (n == name) {
+            std::fill(acts.begin(), acts.end() - 1, a);
+        }
+    }
+    if (name == "softmax") {
+        acts.back() = A::Softmax;
+    } else if (name == "softmaxmid") {
+        acts.front() = A::Softmax;
+    } else if (name == "mix") {
+        const std::vector<A> cycle = {A::ReLU, A::Sigmoid, A::Softmax, A::Swish, A::LeakyReLU, A::Tanh, A::None, A::Gelu};
+        for (int l = 0; l < L; l++) {
+            acts[l] = cycle[l % cycle.size()];
+        }
+        acts.back() = A::Softmax;
+    } else if (name == "none") {
+        std::fill(acts.begin(), acts.end(), A::None);
+    }
+    return acts;
+}
+
+// The line of an exception of execute_network that says why (the message of its TT_FATAL).
+std::string reason_of(const std::exception& e) {
+    const std::string why = e.what();
+    for (const char* key : {"execute_network on ", "execute_network: ", "The circular buffers"}) {
+        const auto at = why.find(key);
+        if (at != std::string::npos) {
+            return why.substr(at, why.find('\n', at) - at);
+        }
+    }
+    return why.substr(0, 120);
+}
+
+// "auto" -> nothing (the operation chooses), "RxC" -> that grid.
+std::optional<zkml::prim::NetworkGrid> grid_of(const std::string& s) {
+    uint32_t r = 0, c = 0;
+    if (std::sscanf(s.c_str(), "%ux%u", &r, &c) == 2) {
+        return zkml::prim::NetworkGrid{r, c};
+    }
+    return std::nullopt;
+}
+
+// Wall time of execute_network (median and minimum of `reps` runs) on the grid asked for, or on the one the operation chooses.
+int run_op(const std::string& dt, size_t M, size_t W, int L, const std::string& act, const std::string& grid_arg, int reps) {
+    DeviceCtx c = make_device(dt, M, W, L);
+    const auto acts = acts_of(act, L);
+    const std::vector<float> slopes(L, 0.1f);
+    const auto bank = zkml::prim::make_activation_bank(c.dev.get(), acts, slopes);
+    auto grid = grid_of(grid_arg);
+    const auto chosen = zkml::prim::network_grid(c.tx, c.tw, acts);
+    const auto used = grid.value_or(chosen);
+    char cfg[160];
+    std::snprintf(cfg, sizeof cfg, "%s act=%s grid=%s R=%u C=%u cores=%u ", dt.c_str(), act.c_str(), grid_arg.c_str(), used.rows, used.cols, used.cores());
+    auto network = [&] {
+        (void)zkml::prim::execute_network(c.tx, c.tw, acts, std::nullopt, slopes, bank, grid);
+        tt::tt_metal::distributed::Finish(c.dev->mesh_command_queue());
+    };
+    try {
+        network();  // compile
+    } catch (const std::exception& e) {
+        std::printf("net op %sM=%zu W=%zu L=%d: n/a (%s)\n", cfg, M, W, L, reason_of(e).c_str());
+        c.dev->close();
+        return 0;
+    }
+    network();
+    std::vector<double> runs;
+    for (int i = 0; i < reps; i++) {
+        const auto t0 = Clock::now();
+        network();
+        runs.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
+    }
+    const double med = median(runs), mn = *std::min_element(runs.begin(), runs.end());
+    std::printf("net op %sM=%zu W=%zu L=%d: net_us=%.1f layer_us=%.2f min_us=%.1f reps=%d\n", cfg, M, W, L, med, med / L, mn, reps);
+    tt::tt_metal::ReadMeshDeviceProfilerResults(*c.dev);
+    c.dev->close();
+    return 0;
+}
+
+// execute_network on a grid against execute_network on one core: every output byte, every accumulator, every scaler.
+int run_op_check(const std::string& dt, size_t M, size_t W, int L, const std::string& act, const std::string& grid_arg) {
+    DeviceCtx c = make_device(dt, M, W, L);
+    const auto acts = acts_of(act, L);
+    const std::vector<float> slopes(L, 0.1f);
+    const auto bank = zkml::prim::make_activation_bank(c.dev.get(), acts, slopes);
+    const auto grid = grid_of(grid_arg);
+    const auto used = grid.value_or(zkml::prim::network_grid(c.tx, c.tw, acts));
+    size_t bad = 0;
+    std::string note;
+    try {
+        const auto want = zkml::prim::execute_network(c.tx, c.tw, acts, std::nullopt, slopes, bank, zkml::prim::NetworkGrid{1, 1});
+        const auto wo = want.out.to_vector<uint8_t>();
+        const auto wa = want.acc.to_vector<uint32_t>();
+        const auto got = zkml::prim::execute_network(c.tx, c.tw, acts, std::nullopt, slopes, bank, grid);
+        const auto go = got.out.to_vector<uint8_t>();
+        const auto ga = got.acc.to_vector<uint32_t>();
+        size_t bo = 0, ba = 0, bs = 0;
+        for (size_t i = 0; i < wo.size(); i++) {
+            bo += wo[i] != go[i];
+        }
+        for (size_t i = 0; i < wa.size(); i++) {
+            ba += wa[i] != ga[i];
+        }
+        bs += want.scaler_x() != got.scaler_x();
+        for (int l = 0; l < L; l++) {
+            bs += want.scaler_w(l) != got.scaler_w(l);
+            bs += want.scaler_out(l) != got.scaler_out(l);
+        }
+        bad = bo + ba + bs;
+        char buf[120];
+        std::snprintf(buf, sizeof buf, "%zu differences (%zu output bytes, %zu accumulators, %zu scalers)", bad, bo, ba, bs);
+        note = buf;
+    } catch (const std::exception& e) {
+        note = "n/a (" + reason_of(e) + ")";
+    }
+    std::printf(
+        "opcheck %s act=%s grid=%s R=%u C=%u M=%zu W=%zu L=%d: %s\n", dt.c_str(), act.c_str(), grid_arg.c_str(), used.rows, used.cols, M, W, L,
+        note.c_str());
+    c.dev->close();
+    return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -854,6 +991,12 @@ int main(int argc, char** argv) {
     }
     if (cmd == "mccheck" && argc >= 8) {
         return run_mc_check(argv[2], std::stoul(argv[3]), std::stoul(argv[4]), std::atoi(argv[5]), std::stoul(argv[6]), std::stoul(argv[7]));
+    }
+    if (cmd == "op" && argc >= 9) {
+        return run_op(argv[2], std::stoul(argv[3]), std::stoul(argv[4]), std::atoi(argv[5]), argv[6], argv[7], std::atoi(argv[8]));
+    }
+    if (cmd == "opcheck" && argc >= 8) {
+        return run_op_check(argv[2], std::stoul(argv[3]), std::stoul(argv[4]), std::atoi(argv[5]), argv[6], argv[7]);
     }
     std::fprintf(stderr, "usage: see the top of bench.cpp\n");
     return 2;

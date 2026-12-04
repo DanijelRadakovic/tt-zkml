@@ -32,6 +32,7 @@ add_library(
     src/device/operations/network_execution/execute_network.cpp
     src/device/operations/network_execution/device/execute_network_device_operation.cpp
     src/device/operations/network_execution/device/execute_network_single_core_program.cpp
+    src/device/operations/network_execution/device/execute_network_multi_core_program.cpp
 )
 target_include_directories(zkml_ops PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_ops PUBLIC TTNN::TTNN)

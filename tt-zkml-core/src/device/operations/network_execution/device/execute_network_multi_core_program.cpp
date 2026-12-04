@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: © 2026 Danijel Radakovic
+//
+// SPDX-License-Identifier: MIT
+
+// The MultiCore program of execute_network: the network on a grid of R x C cores (multi_core_plan.hpp), the same three kernels on every
+// core. A core's place in the grid is in the run-time arguments of its reader and writer.
+
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <tt-metalium/constants.hpp>
+#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/tensor_accessor_args.hpp>
+
+#include "common/kernel_path.hpp"
+#include "execute_network_device_operation.hpp"
+#include "multi_core_plan.hpp"
+#include "network_plan.hpp"
+
+using namespace tt;
+using namespace tt::tt_metal;
+using namespace tt::constants;
+using zkml::common::kernel_include_dir;
+using zkml::common::kernel_path;
+namespace n = zkml::network;
+namespace mc = zkml::network::mc;
+
+namespace zkml::operations::network_execution {
+
+namespace {
+constexpr uint32_t reader_args_fixed = 4;  // x address, first tile row, grid column, address of the lookup tables
+}
+
+ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::MultiCore::create(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args, tensor_return_value_t& outputs) {
+    const auto& x = tensor_args.x;
+    const auto& weights = tensor_args.weights;
+    auto* device = x.device();
+    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations, tensor_args.lut);
+    const auto [R, C] = ExecuteNetworkOperation::grid_of(attributes, tensor_args);
+    std::string why;
+    const auto made = MultiCorePlan::make(plan, R, C, device, &why);
+    TT_FATAL(made.has_value(), "execute_network on {} x {} cores: {}", R, C, why);
+    const MultiCorePlan& grid = *made;
+    const uint32_t L = plan.layers;
+    const uint32_t lut_tiles = plan.lut_tiles();
+    const uint32_t mt = grid.mt;
+
+    std::vector<CoreCoord> cores;
+    std::set<CoreRange> ranges;
+    for (uint32_t r = 0; r < R; r++) {
+        for (uint32_t c = 0; c < C; c++) {
+            cores.push_back(grid.core(r, c));
+            ranges.insert(CoreRange(cores.back()));
+        }
+    }
+    const CoreRangeSet all(ranges);
+
+    Program program{};
+    const DataFormat in_format = plan.fp32_in ? DataFormat::Float32 : DataFormat::Float16_b;
+    auto format_of = [&](uint32_t index) {
+        switch (index) {
+            case mc::c_x:
+            case mc::c_w: return in_format;
+            case mc::c_acc: return DataFormat::Int32;
+            case mc::c_gscale:
+            case mc::c_scale_x:
+            case mc::c_scale_w:
+            case mc::c_scale_out:
+            case mc::c_mail: return DataFormat::Float32;
+            default: return DataFormat::UInt8;
+        }
+    };
+    for (const auto& cb : grid.cbs) {
+        CreateCircularBuffer(
+            program,
+            all,
+            CircularBufferConfig(cb.num_pages * cb.page_bytes, {{cb.index, format_of(cb.index)}}).set_page_size(cb.index, cb.page_bytes));
+    }
+
+    // ---- reader ----
+    std::vector<uint32_t> reader_ct = {16, L, grid.cap_w, C, mt, lut_tiles};
+    TensorAccessorArgs(*x.buffer()).append_to(reader_ct);
+    TensorAccessorArgs(*weights.front().buffer()).append_to(reader_ct);
+    TensorAccessorArgs(lut_tiles != 0 ? *tensor_args.lut->buffer() : *x.buffer()).append_to(reader_ct);
+    auto reader_config = ReaderDataMovementConfig(reader_ct);
+    reader_config.compiler_include_paths = {kernel_include_dir()};
+    const KernelHandle reader_id =
+        CreateKernel(program, kernel_path(__FILE__, "kernels/dataflow/multi_core_reader.cpp"), all, reader_config);
+
+    // ---- writer ----
+    const uint32_t has_softmax = std::any_of(plan.lut.softmax.begin(), plan.lut.softmax.end(), [](uint32_t s) { return s != 0; }) ? 1u : 0u;
+    std::vector<uint32_t> writer_ct = {L, grid.cap_acc, grid.cap_act, R, C, mt, has_softmax};
+    TensorAccessorArgs(*outputs[ExecuteNetworkOperation::out_index()].buffer()).append_to(writer_ct);
+    TensorAccessorArgs(*outputs[ExecuteNetworkOperation::scalers_index()].buffer()).append_to(writer_ct);
+    TensorAccessorArgs(*outputs[ExecuteNetworkOperation::acc_index()].buffer()).append_to(writer_ct);
+    auto writer_config = WriterDataMovementConfig(writer_ct);
+    writer_config.compiler_include_paths = {kernel_include_dir()};
+    const KernelHandle writer_id =
+        CreateKernel(program, kernel_path(__FILE__, "kernels/dataflow/multi_core_writer.cpp"), all, writer_config);
+
+    // ---- compute ----
+    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    unpack_to_dest_mode[mc::c_acc] = UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[mc::c_gscale] = UnpackToDestMode::UnpackToDestFp32;
+    if (plan.fp32_in) {
+        unpack_to_dest_mode[mc::c_x] = UnpackToDestMode::UnpackToDestFp32;
+        unpack_to_dest_mode[mc::c_w] = UnpackToDestMode::UnpackToDestFp32;
+    }
+    const KernelHandle compute_id = CreateKernel(
+        program,
+        kernel_path(__FILE__, "kernels/compute/execute_network_multi_core.cpp"),
+        all,
+        ComputeConfig{
+            .math_fidelity = MathFidelity::HiFi4,
+            .fp32_dest_acc_en = true,
+            .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
+            .math_approx_mode = false,
+            .compile_args =
+                {mt,
+                 plan.fp32_in ? 1u : 0u,
+                 grid.cap_w,
+                 grid.cap_acc,
+                 grid.cap_act,
+                 R,
+                 C,
+                 lut_tiles,
+                 static_cast<uint32_t>(zkml::activation_tables::E_MIN),
+                 static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN),
+                 has_softmax},
+            .compiler_include_paths = {kernel_include_dir()},
+        });
+
+    // ---- runtime args ----
+    std::vector<uint32_t> compute_args = {L};
+    for (uint32_t l = 0; l < L; l++) {
+        compute_args.insert(
+            compute_args.end(),
+            {plan.Kt[l], plan.Nt[l], plan.relu[l], plan.lut.base[l], plan.lut.count[l], plan.lut.fixed[l], plan.lut.softmax[l]});
+    }
+    auto noc_of = [&](uint32_t r, uint32_t c) { return device->worker_core_from_logical_core(grid.core(r, c)); };
+    for (uint32_t r = 0; r < R; r++) {
+        for (uint32_t c = 0; c < C; c++) {
+            const CoreCoord core = grid.core(r, c);
+            SetRuntimeArgs(program, compute_id, core, compute_args);
+
+            std::vector<uint32_t> ra = {x.buffer()->address(), r * mt, c, lut_tiles != 0 ? tensor_args.lut->buffer()->address() : 0u};
+            for (uint32_t l = 0; l < L; l++) {
+                ra.insert(ra.end(), {weights[l].buffer()->address(), plan.Kt[l], plan.Nt[l]});
+            }
+            SetRuntimeArgs(program, reader_id, core, ra);
+
+            std::vector<uint32_t> wa = {
+                outputs[ExecuteNetworkOperation::out_index()].buffer()->address(),
+                outputs[ExecuteNetworkOperation::scalers_index()].buffer()->address(),
+                outputs[ExecuteNetworkOperation::acc_index()].buffer()->address(),
+                r,
+                c,
+                plan.total_nt};
+            for (uint32_t l = 0; l < L; l++) {
+                wa.insert(wa.end(), {plan.Nt[l], plan.nt_off[l], plan.lut.softmax[l]});
+            }
+            for (uint32_t p = 0; p < R; p++) {  // the cores of this grid column
+                const auto v = noc_of(p, c);
+                wa.insert(wa.end(), {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y)});
+            }
+            for (uint32_t p = 0; p < C; p++) {  // the cores of this grid row
+                const auto v = noc_of(r, p);
+                wa.insert(wa.end(), {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y)});
+            }
+            SetRuntimeArgs(program, writer_id, core, wa);
+        }
+    }
+    return {std::move(program), {reader_id, writer_id, L, std::move(cores)}};
+}
+
+void ExecuteNetworkOperation::MultiCore::override_runtime_arguments(
+    cached_program_t& cached_program,
+    const operation_attributes_t&,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& outputs) {
+    auto& program = cached_program.program;
+    const auto& shared = cached_program.shared_variables;
+    // Shapes, dtypes and the grid are part of the cache key; only the addresses move.
+    for (const auto& core : shared.cores) {
+        auto& reader_args = GetRuntimeArgs(program, shared.reader_id, core);
+        reader_args[0] = tensor_args.x.buffer()->address();
+        if (tensor_args.lut.has_value()) {
+            reader_args[3] = tensor_args.lut->buffer()->address();
+        }
+        for (uint32_t l = 0; l < shared.layers; l++) {
+            reader_args[reader_args_fixed + 3 * l] = tensor_args.weights[l].buffer()->address();
+        }
+        auto& writer_args = GetRuntimeArgs(program, shared.writer_id, core);
+        writer_args[0] = outputs[ExecuteNetworkOperation::out_index()].buffer()->address();
+        writer_args[1] = outputs[ExecuteNetworkOperation::scalers_index()].buffer()->address();
+        writer_args[2] = outputs[ExecuteNetworkOperation::acc_index()].buffer()->address();
+    }
+}
+
+}  // namespace zkml::operations::network_execution

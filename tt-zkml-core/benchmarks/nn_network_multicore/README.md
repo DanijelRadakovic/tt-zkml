@@ -147,6 +147,49 @@ Results (`results/mc.md` has every grid; bf16, wall time of one run, median of 1
   a layer ahead) is kept: it gains with both splits.
 - The CPU caveat above applies: the host was shared, so the CPU numbers are pessimistic for the CPU.
 
+## The `execute_network` operation on a grid of cores (`op`, `opcheck`, `run_op.sh`)
+
+The program of the section above is now the `MultiCore` program of the operation (`src/device/operations/network_execution/device/`):
+`execute_network_multi_core_program.cpp`, `multi_core_plan.hpp`, and the kernels `execute_network_multi_core.cpp`, `multi_core_reader.cpp`,
+`multi_core_writer.cpp`. What the operation adds to the benchmark program:
+
+- **It chooses the grid.** `select_program_factory` estimates the run time of one core and of every grid the tensors allow (`estimate_us`,
+  fitted to `results/op_fit.txt` and `results/op_fit2.txt`) and takes the fastest. A small network stays on one core. The caller can pass a
+  grid (`NetworkGrid{rows, cols}`; `{1, 1}` is one core), and `ZKML_NETWORK_GRID=RxC` sets it for every call that does not name one.
+- **Every activation.** The table activations follow the agreed scalers; the softmax is computed after the exchange, on whole rows.
+- **Limits.** Layers with K above 1024 run on one core (only the float requantizer on a grid). At most 32 layers, as before.
+
+Results (`results/op.md`, from `./run_op.sh` and `summarize_op.py`; wall time of one call, bf16, ReLU, the CPU is `cpusimd` on its best
+thread count):
+
+| M x width | layers | best CPU | one core | chosen grid | on the grid | vs one core | vs CPU |
+|---|---|---|---|---|---|---|---|
+| 64 x 64 | 4 | 36 us | 85 us | 1 x 1 | 91 us | - | 0.4x |
+| 128 x 128 | 8 | 239 us | 163 us | 2 x 4 | 114 us | 1.4x | 2.1x |
+| 128 x 256 | 16 | 849 us | 676 us | 2 x 8 | 214 us | 3.2x | 4.0x |
+| 128 x 512 | 32 | 4798 us | 3871 us | 4 x 16 | 455 us | 8.5x | 10.6x |
+| 256 x 512 | 32 | 6845 us | does not fit | 4 x 16 | 598 us | - | 11.4x |
+| 512 x 512 | 32 | 10.91 ms | does not fit | 8 x 8 | 764 us | - | 14.3x |
+| 128 x 1024 | 32 | 15.09 ms | does not fit | 4 x 16 | 1114 us | - | 13.5x |
+| 512 x 1024 | 32 | 29.41 ms | does not fit | 4 x 16 | 1567 us | - | 18.8x |
+
+All 110 worker cores (M = 352 is 11 tile rows, the widths are 10 or 20 tile columns; 32 layers):
+
+| M x width | best CPU | one core | 11 x 5 (55 cores) | 11 x 10 (110 cores) | 110 cores vs CPU |
+|---|---|---|---|---|---|
+| 352 x 320 | 3583 us | 3427 us | 482 us | 501 us | 7.1x |
+| 352 x 640 | 12.97 ms | does not fit | 1092 us | 1125 us | 11.5x |
+
+110 cores are not faster than 55 for these two: with one tile row and one or two tile columns per core the agreements and the exchange are
+what is left. The operation chose 11 x 10 for both, about 3 % slower than 11 x 5.
+
+Table activations (128 x 512, 16 layers, on 4 x 16 cores): sigmoid 8180 us on one core, 382 us on the grid (21x), the same for gelu and
+leaky ReLU; a softmax as the last layer 6079 us against 1326 us (4.6x), because every core of a grid row computes the softmax of whole rows.
+
+Bit-exactness (`results/op_check.txt`): 48 comparisons of a grid against one core, 0 differences (every output byte, accumulator and scaler):
+every activation on 2 x 1, 1 x 2, 2 x 2 and 4 x 4 cores, fp32 and bf16, up to 110 cores. One more case has no one-core reference (it does
+not fit on one core).
+
 ## The plan this was built from
 
 Every scaler is per tensor: `2^k` from the absmax of the whole weight tensor, and of the whole accumulator of a layer. Cores that share a
@@ -164,5 +207,5 @@ number of cores (so layers wider than 512 fit), and its extra cost is the exchan
 the NoC numbers above put at a few microseconds. Estimate, not a measurement: a 128 x 512 layer takes about 123 us on one core today; on
 16 cores the compute part is about 8 us, plus the exchange and the two scaler agreements per layer.
 
-Still open: moving the program into the `execute_network` operation, the table activations and the softmax (they keep state on the pack
-RISC-V that has to follow the global scalers), K above 1024 (the integer requantizer), and the NoC congestion of the exchange.
+Since then the program has moved into the `execute_network` operation, with the table activations and the softmax (next section).
+Still open: K above 1024 (the integer requantizer) and the NoC congestion of the exchange.

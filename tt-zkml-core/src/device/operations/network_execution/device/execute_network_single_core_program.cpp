@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 // The SingleCore program of execute_network: the whole network on one core (one reader, one compute kernel that loops over the layers, one
-// writer). The program of several cores is to live in execute_network_multi_core_program.cpp.
+// writer). The program of several cores is execute_network_multi_core_program.cpp; `select_program_factory` chooses between the two.
 
 #include <algorithm>
 #include <cstdlib>

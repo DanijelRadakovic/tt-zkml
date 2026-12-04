@@ -326,18 +326,23 @@ Between the limits every grid computes the same result, bit for bit. Which grid 
 
 Four times the cores never gives a quarter of the time. For a small network the exchange and the agreements can cost more than the split saves, and one core is the better choice.
 
-== How it is decided today
+== How it is decided
 
-- In the benchmark program (`benchmarks/nn_network_multicore`) the caller passes R and C. The program checks the limits above and refuses a grid that does not fit, with the reason.
-- The `execute_network` operation always uses one core. The multi-core program is not part of it yet.
+The `execute_network` operation decides by itself, in `select_program_factory`:
 
-#note[Choosing the grid from the sizes of the tensors is still open. It needs a rule for when a network should stay on one core. See the last section.]
++ It lists every grid the limits allow: R divides the tile rows of the batch, C divides the tile columns of every layer.
++ It estimates the run time of each grid and of one core (`estimate_us` in `multi_core_plan.hpp`): what the stages cost per tile on one core, what the agreements and the exchange add per layer, and what the host pays per core to start the program. The numbers are fitted to measurements on the card.
++ It takes the fastest. If that is one core, or no grid fits, the `SingleCore` program runs; otherwise the `MultiCore` program on that grid.
+
+So a small network stays on one core, because the agreements, the exchange and the start of many cores cost more than the split saves. A caller that knows better passes the grid (`NetworkGrid{rows, cols}`, 1 x 1 forces one core); a grid that is not possible is refused with the reason. `network_grid(x, weights, activations)` returns what the operation would choose. @operation has the measurements.
+
+#note[The estimate ranks the grids; it is within about 20 % of the measured times. Where two grids are that close the choice can be the slower of the two.]
 
 #pagebreak()
 
 = The current implementation: one core
 
-#note[Both splits, and the two together, are *built and measured* as a benchmark program (`benchmarks/nn_network_multicore`, modes `mc` and `mccheck`). They are bit-exact against the CPU reference and against `execute_network` on one core. They are *not* part of the `execute_network` operation yet. The tables of sections 6 and 7 show the model (single-core stage times divided by the number of cores) next to the measurement; where they differ, the measurement is right.]
+#note[Both splits, and the two together, are *built and measured* as a benchmark program (`benchmarks/nn_network_multicore`, modes `mc` and `mccheck`). They are bit-exact against the CPU reference and against `execute_network` on one core. The `execute_network` operation has the same program since (@operation); this section and the next four describe the one-core program and the measurements of the benchmark program. The tables of sections 6 and 7 show the model (single-core stage times divided by the number of cores) next to the measurement; where they differ, the measurement is right.]
 
 After @quant all examples use one network unless stated otherwise: batch M = 128, every layer 512 x 512, bf16 input, so in tiles Mt = 4, Kt = 16, Nt = 16. Card: Blackhole, 11 x 10 worker cores, 1350 MHz (1 cycle = 0.74 ns).
 
@@ -358,7 +363,7 @@ The two words *per tensor* are what makes several cores harder than it looks, se
 #tbl((auto, 1fr),
   [*Validate and plan*], [`NetworkPlan::make` (`network_plan.hpp`) checks the tensors and the chain of shapes, and computes the tile counts of every layer and the capacity of each buffer (the largest layer decides).],
   [*Allocate outputs*], [Three DRAM tensors however deep the network is: `out` (bytes of the last layer), `scalers` (1 + 2L tiles) and `acc` (the accumulators of all layers side by side).],
-  [*Pick the program*], [`select_program_factory` returns `SingleCore`, always. There is no other program yet.],
+  [*Pick the program*], [`select_program_factory` returns `SingleCore` when one core is the fastest by its estimate or the only possibility, otherwise `MultiCore` (@cores). The steps below are the ones of `SingleCore`.],
   [*Create (cache miss)*], [`SingleCore::create` (`execute_network_single_core_program.cpp`): checks that the buffers fit in L1, creates the circular buffers and three kernels on core (0, 0), and sets their runtime arguments.],
   [*Override (cache hit)*], [Only the DRAM addresses of x, the weights and the three outputs are rewritten.],
   [*Enqueue*], [The program goes to the device command queue. From here the core runs on its own.],
@@ -763,11 +768,69 @@ Placement, as built and what the measurements say:
 
 #warn[The CPU times were measured on a shared host under load (load average about 50), so they are pessimistic for the CPU. Measure the CPU again on a quiet machine before quoting the last column.]
 
+= The operation on a grid of cores <operation>
+
+The `MultiCore` program of `execute_network` is the benchmark program of @measured moved into the operation (`execute_network_multi_core_program.cpp`, `multi_core_plan.hpp`, the kernels `execute_network_multi_core.cpp`, `multi_core_reader.cpp`, `multi_core_writer.cpp`), with the grid chosen by the operation (@cores) and with every activation of the one-core program.
+
+== What had to be added for the activations
+
+- *Table activations* (sigmoid, tanh, swish, gelu, leaky ReLU). The table of a layer depends on the exponents of the scalers, which the pack RISC-V of the compute kernel tracks. On a grid it has to track the *agreed* scalers: it reads the exponent from the tile the writer hands to compute. The table is then applied to the core's own slice, before the slice is exchanged, so this work is divided by both splits.
+- *Softmax.* It needs whole rows, and with a column split a core has whole rows only after the exchange. So a softmax layer requantizes its slice without a table, the slices are exchanged as usual, and each core computes the softmax in place on the complete activation buffer: before the matmul of the next layer, or, for a last softmax layer, before the writer copies the core's slice to DRAM. Every core of a grid row computes the same softmax, so the column split does not divide this work; the batch split does.
+
+== Bit-exactness
+
+The result does not depend on the grid. 48 comparisons of the operation on a grid against the operation on one core have 0 differences in every output byte, every accumulator and every scaler: every activation on 2 x 1, 1 x 2, 2 x 2 and 4 x 4 cores, a softmax between the layers and at the end, fp32 and bf16, up to 11 x 10 = 110 cores (`results/op_check.txt`). The tests of the operation pass on one core and with a grid forced, and a new test (`GridMatchesOneCore`) compares five grids with one core on a network of changing widths.
+
+== The operation against the CPU
+
+Wall time of one call, bf16, ReLU on every layer but the last, 32 layers at most (the limit of the operation). The CPU is the AVX2 network on the best thread count of the host. *One core* is the operation forced to 1 x 1.
+
+#tbl((auto, auto, auto, auto, auto, auto, auto, auto),
+  [*M x width*], [*Layers*], [*Best CPU*], [*One core*], [*Chosen grid*], [*On the grid*], [*vs one core*], [*vs CPU*],
+  [64 x 64], [4], [36 us], [85 us], [1 x 1], [91 us], [-], [0.4x],
+  [128 x 128], [8], [239 us], [163 us], [2 x 4], [114 us], [1.4x], [2.1x],
+  [128 x 256], [16], [849 us], [676 us], [2 x 8], [214 us], [3.2x], [4.0x],
+  [128 x 512], [32], [4798 us], [3871 us], [4 x 16], [455 us], [8.5x], [10.6x],
+  [256 x 512], [32], [6845 us], [does not fit], [4 x 16], [598 us], [-], [11.4x],
+  [512 x 512], [32], [10.91 ms], [does not fit], [8 x 8], [764 us], [-], [14.3x],
+  [128 x 1024], [32], [15.09 ms], [does not fit], [4 x 16], [1114 us], [-], [13.5x],
+  [512 x 1024], [32], [29.41 ms], [does not fit], [4 x 16], [1567 us], [-], [18.8x],
+)
+
+- The smallest network stays on one core, and there the CPU wins: a call costs the host about 80 to 100 us whatever runs on the chip.
+- From 128 x 256 on the grid is 3 to 8 times faster than one core, and four of the eight networks do not fit on one core at all.
+- Against the CPU the gain grows with the size of the network, to 18.8 times for 512 x 1024.
+
+== All 110 worker cores
+
+A batch of M = 352 is 11 tile rows, and a width of 320 or 640 is 10 or 20 tile columns. So a grid of 11 x 10 uses every worker core of the card, each with one tile row and one or two tile columns. 32 layers, bf16, ReLU.
+
+#tbl((auto, auto, auto, auto, auto, auto, auto),
+  [*M x width*], [*Best CPU*], [*One core*], [*11 x 5, 55 cores*], [*11 x 10, 110 cores*], [*110 cores vs one core*], [*110 cores vs CPU*],
+  [352 x 320], [3583 us], [3427 us], [482 us], [501 us], [6.8x], [7.1x],
+  [352 x 640], [12.97 ms], [does not fit], [1092 us], [1125 us], [-], [11.5x],
+)
+
+#warn[110 cores are not faster than 55 here. With one tile row and one or two tile columns per core there is almost no work left to divide, and what remains per layer is the agreements along 11 and 10 cores and the exchange. The operation chose 11 x 10 for both networks, about 3 % slower than 11 x 5: the two are closer than the estimate can tell apart.]
+
+== Table activations and the softmax
+
+128 x 512, 16 layers, the activation on every layer but the last; *softmax* is ReLU with a softmax as the last layer. All on the chosen grid of 4 x 16.
+
+#tbl((auto, auto, auto, auto),
+  [*Activation*], [*One core*], [*4 x 16 cores*], [*Gain*],
+  [sigmoid], [8180 us], [382 us], [21.4x],
+  [gelu], [8070 us], [383 us], [21.1x],
+  [leaky ReLU], [8177 us], [382 us], [21.4x],
+  [softmax as the last layer], [6079 us], [1326 us], [4.6x],
+)
+
+A table activation is a loop on the pack RISC-V over every output byte, by far the slowest stage on one core. On a grid each core runs it on its own slice only, so the gain is larger than for ReLU. The softmax gains less because it is only divided by the four grid rows.
+
 = What is still open
 
 + *The exchange.* It is the largest loss at 16 cores per row. Multicast and using both NoCs did not solve it. Not tried yet: a 2-D block of cores per row so the traffic spreads over more links, and staggering the senders.
-+ *Moving the program into the operation.* It is a benchmark program today. `execute_network_multi_core_program.cpp` does not exist yet.
-+ *Table activations and softmax.* They keep the exponents of the scalers on the pack RISC-V, which must follow the global scaler. The benchmark program supports ReLU and no activation.
-+ *K above 1024.* The benchmark program uses only the float requantizer.
-+ *When to stay on one core.* Small layers lose to the communication; the program selection has to decide from the shapes.
++ *K above 1024.* The grid program uses only the float requantizer, so a network with a wider layer runs on one core.
++ *The softmax on a grid.* Every core of a grid row computes the softmax of the whole rows, because the next layer needs all of it on every core. The work is not divided by the column split, and in a network with a softmax every layer goes through the writer.
++ *The estimate.* It is a fit to a few shapes on one card. A grid with one tile per core is where it is weakest.
 + *The host cost of a call on many cores.* The wall time is 30 to 100 us above the time on the chip in these runs; it was not studied further.

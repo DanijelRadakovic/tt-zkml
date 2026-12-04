@@ -118,11 +118,10 @@ inline void apply(uint32_t cb, uint32_t tiles) {
 // The softmax of the 32 rows of the band of `nt` tiles just packed to `cb` (not yet pushed): row r of the band is the bytes r of every tile of the
 // band, a tile being four 16x16 faces. Per row: the largest value m, the sum S of E_j = exp_table[m - r_j], and
 // out_j = min(127, (256 * E_j + S) / (2 * S)), see common/activation.hpp. The requantized bytes are sign-magnitude; the results are not negative.
-inline void softmax(uint32_t cb, uint32_t nt) {
-    ckernel::tensix_sync();
-    invalidate_l1_cache();
-    uint8_t* base = reserved_bytes(cb);
-    const uint32_t tile_bytes = static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift;
+//
+// `softmax_band` is the work: the band is the `nt` tiles at `base`, `base + stride`, `base + 2 * stride`, ... (bytes), already settled in L1.
+// `softmax` is the band the packer has just written to `cb`, tile after tile.
+inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
     const uint16_t* t = reinterpret_cast<const uint16_t*>(state.table);  // the bank is 16-byte aligned
     const uint32_t chunks = 2 * nt;  // a row is 2 * nt runs of 16 bytes: the left and the right face of every tile
     for (uint32_t row = 0; row < 32; row++) {
@@ -156,8 +155,46 @@ inline void softmax(uint32_t cb, uint32_t nt) {
     }
     // the stores above are in L1 before the caller issues the push: a fence (the documented ordering point), and the last word read back
     invalidate_l1_cache();
-    const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(base + nt * tile_bytes - 4);
+    const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(base + (nt - 1) * tile_bytes + 1024 - 4);
     [[maybe_unused]] const uint32_t settled = *last;
+}
+inline void softmax(uint32_t cb, uint32_t nt) {
+    ckernel::tensix_sync();
+    invalidate_l1_cache();
+    softmax_band(reserved_bytes(cb), nt, static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift);
+}
+
+// ---- several cores (the MultiCore program of execute_network) ----
+
+// The exponent of the *global* scaler of a tensor: the fp32 tile the writer pushed to the one-page buffer `cb` (its address is the start of the
+// buffer, which is this RISC-V's write pointer: the pack thread never writes it). Called after the pack thread has released the DST
+// half the tile was copied to: the release is an instruction that waits for the math on the tile, the pack thread's own wait for the math stops
+// no RISC-V, and `tensix_sync` returns only when the release has run. So the tile is there.
+inline void note_global_scaler(uint32_t cb) {
+    ckernel::tensix_sync();
+    invalidate_l1_cache();
+    const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(reserved_bytes(cb));
+    state.last = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
+}
+
+// The softmax of an activation buffer another RISC-V fills (the writer, with the slices of all cores of the grid row): waits until the buffer
+// has been pushed `fills` times in all (`pages` each, always the whole buffer, so it starts at this RISC-V's write pointer), then works on
+// the `mt` bands of `nt` tiles. The tiles are in column-major order: tile row m of column tile k is tile k * mt + m.
+inline void softmax_resident(uint32_t cb, uint32_t fills, uint32_t pages, uint32_t mt, uint32_t nt) {
+    volatile tt_l1_ptr uint32_t* received = get_cb_tiles_received_ptr(cb);
+    const uint16_t want = static_cast<uint16_t>(fills * pages);
+    // this RISC-V has pushed the buffer itself in an earlier layer, so the counter may sit in its L1 data cache, which does not see the
+    // writer's push: invalidate before every read
+    do {
+        invalidate_l1_cache();
+    } while (static_cast<uint16_t>(reg_read(reinterpret_cast<uint32_t>(received))) != want);
+    ckernel::tensix_sync();
+    invalidate_l1_cache();
+    uint8_t* base = reserved_bytes(cb);
+    const uint32_t tile_bytes = static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift;
+    for (uint32_t m = 0; m < mt; m++) {
+        softmax_band(base + m * tile_bytes, nt, mt * tile_bytes);
+    }
 }
 
 #endif  // TRISC_PACK

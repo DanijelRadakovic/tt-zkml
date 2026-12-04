@@ -846,3 +846,53 @@ TEST_F(ExecuteNetwork, SoftmaxReviewCases) {
         run("softmax first", uniform(M * K, 74 + round, -2.f, 2.f), make_weights(K, {64, 64}, 7400), M, K, {64, 64}, {Activation::Softmax, Activation::ReLU});
     }
 }
+
+// ---- several cores ----
+
+// The operation on a grid of cores gives what it gives on one core, bit for bit: the output, the accumulators and the scalers. The layers have
+// different widths, every kind of activation, a softmax between the layers and one at the end.
+TEST_F(ExecuteNetwork, GridMatchesOneCore) {
+    using zkml::prim::NetworkGrid;
+    const uint32_t M = 128, K = 128;
+    const std::vector<uint32_t> Ns = {128, 256, 128, 128, 64};
+    const std::vector<Activation> acts = {
+        Activation::ReLU, Activation::Sigmoid, Activation::Softmax, Activation::LeakyReLU, Activation::Softmax};
+    const std::vector<float> slopes = {0, 0, 0, 0.125f, 0};
+    const auto ws = make_weights(K, Ns, 4200);
+    Tensor tx = to_device(uniform(static_cast<size_t>(M) * K, 42, -2.f, 2.f), M, K);
+    std::vector<Tensor> tws;
+    uint32_t k = K;
+    for (size_t l = 0; l < Ns.size(); l++) {
+        tws.push_back(to_device(ws[l], k, Ns[l]));
+        k = Ns[l];
+    }
+    const auto bank = zkml::prim::make_activation_bank(dev(), acts, slopes);
+    const auto one = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, NetworkGrid{1, 1});
+    const auto out = one.out.to_vector<uint8_t>();
+    const auto acc = one.acc.to_vector<uint32_t>();
+    for (const NetworkGrid grid : {NetworkGrid{2, 1}, NetworkGrid{4, 1}, NetworkGrid{1, 2}, NetworkGrid{2, 2}, NetworkGrid{4, 2}}) {
+        SCOPED_TRACE(std::to_string(grid.rows) + " x " + std::to_string(grid.cols) + " cores");
+        const auto got = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, grid);
+        EXPECT_EQ(got.out.to_vector<uint8_t>(), out);
+        EXPECT_EQ(got.acc.to_vector<uint32_t>(), acc);
+        EXPECT_EQ(got.scaler_x(), one.scaler_x());
+        for (uint32_t l = 0; l < Ns.size(); l++) {
+            EXPECT_EQ(got.scaler_w(l), one.scaler_w(l));
+            EXPECT_EQ(got.scaler_out(l), one.scaler_out(l));
+        }
+    }
+    // the same grid again is a cache hit
+    const size_t entries = dev()->num_program_cache_entries();
+    const auto again = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, NetworkGrid{2, 2});
+    EXPECT_EQ(dev()->num_program_cache_entries(), entries);
+    EXPECT_EQ(again.out.to_vector<uint8_t>(), out);
+    // a grid that does not divide the tensors is refused: 4 tile rows over 3 grid rows, 2 tile columns of the last layer over 4 grid columns
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, NetworkGrid{3, 1}));
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, NetworkGrid{1, 4}));
+    // the grid the operation chooses is one it can run on, and the result is the same
+    const NetworkGrid chosen = zkml::prim::network_grid(tx, tws, acts);
+    EXPECT_EQ(128u / 32 % chosen.rows, 0u);
+    EXPECT_EQ(64u / 32 % chosen.cols, 0u);
+    const auto automatic = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank);
+    EXPECT_EQ(automatic.out.to_vector<uint8_t>(), out);
+}

@@ -1,0 +1,63 @@
+net cpu-simd threads=1 M=64 W=64 L=4: net_us=35.9 layer_us=9.0 min_us=35.8 (median and minimum of 10)
+net cpu-simd threads=12 M=64 W=64 L=4: net_us=91.6 layer_us=22.9 min_us=87.3 (median and minimum of 10)
+net cpu-simd threads=24 M=64 W=64 L=4: net_us=198.9 layer_us=49.7 min_us=191.2 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=64 W=64 L=4: net_us=85.2 layer_us=21.30 min_us=82.1 reps=10
+net op bf16 act=relu grid=auto R=1 C=1 cores=1 M=64 W=64 L=4: net_us=91.4 layer_us=22.86 min_us=83.6 reps=10
+net cpu-simd threads=1 M=128 W=128 L=8: net_us=445.1 layer_us=55.6 min_us=437.3 (median and minimum of 10)
+net cpu-simd threads=12 M=128 W=128 L=8: net_us=243.5 layer_us=30.4 min_us=239.1 (median and minimum of 10)
+net cpu-simd threads=24 M=128 W=128 L=8: net_us=528.7 layer_us=66.1 min_us=514.5 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=128 W=128 L=8: net_us=162.8 layer_us=20.35 min_us=159.5 reps=10
+net op bf16 act=relu grid=auto R=2 C=4 cores=8 M=128 W=128 L=8: net_us=114.2 layer_us=14.27 min_us=110.0 reps=10
+net cpu-simd threads=1 M=128 W=256 L=16: net_us=3262.5 layer_us=203.9 min_us=3244.6 (median and minimum of 10)
+net cpu-simd threads=12 M=128 W=256 L=16: net_us=860.6 layer_us=53.8 min_us=848.8 (median and minimum of 10)
+net cpu-simd threads=24 M=128 W=256 L=16: net_us=1390.2 layer_us=86.9 min_us=1385.6 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=128 W=256 L=16: net_us=675.6 layer_us=42.22 min_us=631.2 reps=10
+net op bf16 act=relu grid=auto R=2 C=8 cores=16 M=128 W=256 L=16: net_us=213.9 layer_us=13.37 min_us=204.0 reps=10
+net cpu-simd threads=1 M=128 W=512 L=32: net_us=26963.3 layer_us=842.6 min_us=26867.7 (median and minimum of 10)
+net cpu-simd threads=12 M=128 W=512 L=32: net_us=4991.7 layer_us=156.0 min_us=4797.8 (median and minimum of 10)
+net cpu-simd threads=24 M=128 W=512 L=32: net_us=6124.2 layer_us=191.4 min_us=5210.0 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=128 W=512 L=32: net_us=3870.8 layer_us=120.96 min_us=3869.2 reps=10
+net op bf16 act=relu grid=auto R=4 C=16 cores=64 M=128 W=512 L=32: net_us=454.6 layer_us=14.21 min_us=450.5 reps=10
+net cpu-simd threads=1 M=256 W=512 L=32: net_us=50323.7 layer_us=1572.6 min_us=50020.2 (median and minimum of 10)
+net cpu-simd threads=12 M=256 W=512 L=32: net_us=7055.2 layer_us=220.5 min_us=6845.1 (median and minimum of 10)
+net cpu-simd threads=24 M=256 W=512 L=32: net_us=7471.8 layer_us=233.5 min_us=7427.2 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=256 W=512 L=32: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+net op bf16 act=relu grid=auto R=4 C=16 cores=64 M=256 W=512 L=32: net_us=598.5 layer_us=18.70 min_us=582.6 reps=10
+net cpu-simd threads=1 M=512 W=512 L=32: net_us=96585.7 layer_us=3018.3 min_us=95555.3 (median and minimum of 10)
+net cpu-simd threads=12 M=512 W=512 L=32: net_us=10964.7 layer_us=342.6 min_us=10909.3 (median and minimum of 10)
+net cpu-simd threads=24 M=512 W=512 L=32: net_us=12936.3 layer_us=404.3 min_us=11621.5 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=512 W=512 L=32: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+net op bf16 act=relu grid=auto R=8 C=8 cores=64 M=512 W=512 L=32: net_us=764.1 layer_us=23.88 min_us=735.0 reps=10
+net cpu-simd threads=1 M=128 W=1024 L=32: net_us=108900.8 layer_us=3403.1 min_us=108247.0 (median and minimum of 10)
+net cpu-simd threads=12 M=128 W=1024 L=32: net_us=18191.2 layer_us=568.5 min_us=18100.2 (median and minimum of 10)
+net cpu-simd threads=24 M=128 W=1024 L=32: net_us=17489.9 layer_us=546.6 min_us=15092.7 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=128 W=1024 L=32: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+net op bf16 act=relu grid=auto R=4 C=16 cores=64 M=128 W=1024 L=32: net_us=1114.4 layer_us=34.82 min_us=1095.9 reps=10
+net cpu-simd threads=1 M=512 W=1024 L=32: net_us=382121.9 layer_us=11941.3 min_us=380435.0 (median and minimum of 10)
+net cpu-simd threads=12 M=512 W=1024 L=32: net_us=44683.2 layer_us=1396.3 min_us=44344.5 (median and minimum of 10)
+net cpu-simd threads=24 M=512 W=1024 L=32: net_us=29916.7 layer_us=934.9 min_us=29405.2 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=512 W=1024 L=32: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+net op bf16 act=relu grid=auto R=4 C=16 cores=64 M=512 W=1024 L=32: net_us=1566.7 layer_us=48.96 min_us=1532.9 reps=10
+net cpu-simd threads=1 M=352 W=320 L=32: net_us=26389.7 layer_us=824.7 min_us=26230.8 (median and minimum of 10)
+net cpu-simd threads=12 M=352 W=320 L=32: net_us=3608.2 layer_us=112.8 min_us=3582.6 (median and minimum of 10)
+net cpu-simd threads=24 M=352 W=320 L=32: net_us=4639.4 layer_us=145.0 min_us=4587.1 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=352 W=320 L=32: net_us=3427.4 layer_us=107.11 min_us=3414.1 reps=10
+net op bf16 act=relu grid=auto R=11 C=10 cores=110 M=352 W=320 L=32: net_us=549.0 layer_us=17.16 min_us=523.9 reps=10
+net op bf16 act=relu grid=11x5 R=11 C=5 cores=55 M=352 W=320 L=32: net_us=481.7 layer_us=15.05 min_us=437.9 reps=10
+net op bf16 act=relu grid=11x10 R=11 C=10 cores=110 M=352 W=320 L=32: net_us=501.3 layer_us=15.67 min_us=493.7 reps=10
+net cpu-simd threads=1 M=352 W=640 L=32: net_us=105076.7 layer_us=3283.6 min_us=104884.2 (median and minimum of 10)
+net cpu-simd threads=12 M=352 W=640 L=32: net_us=13044.8 layer_us=407.7 min_us=12969.5 (median and minimum of 10)
+net cpu-simd threads=24 M=352 W=640 L=32: net_us=16129.8 layer_us=504.1 min_us=15859.5 (median and minimum of 10)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=352 W=640 L=32: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+net op bf16 act=relu grid=auto R=11 C=10 cores=110 M=352 W=640 L=32: net_us=1139.8 layer_us=35.62 min_us=1119.2 reps=10
+net op bf16 act=relu grid=11x5 R=11 C=5 cores=55 M=352 W=640 L=32: net_us=1092.1 layer_us=34.13 min_us=1050.1 reps=10
+net op bf16 act=relu grid=11x10 R=11 C=10 cores=110 M=352 W=640 L=32: net_us=1125.4 layer_us=35.17 min_us=1106.3 reps=10
+net op bf16 act=sigmoid grid=1x1 R=1 C=1 cores=1 M=128 W=512 L=16: net_us=8179.9 layer_us=511.25 min_us=8108.0 reps=10
+net op bf16 act=sigmoid grid=auto R=4 C=16 cores=64 M=128 W=512 L=16: net_us=381.7 layer_us=23.86 min_us=377.6 reps=10
+net op bf16 act=gelu grid=1x1 R=1 C=1 cores=1 M=128 W=512 L=16: net_us=8069.9 layer_us=504.37 min_us=8065.5 reps=10
+net op bf16 act=gelu grid=auto R=4 C=16 cores=64 M=128 W=512 L=16: net_us=383.2 layer_us=23.95 min_us=378.4 reps=10
+net op bf16 act=leaky grid=1x1 R=1 C=1 cores=1 M=128 W=512 L=16: net_us=8177.4 layer_us=511.09 min_us=8174.9 reps=10
+net op bf16 act=leaky grid=auto R=4 C=16 cores=64 M=128 W=512 L=16: net_us=382.2 layer_us=23.89 min_us=377.9 reps=10
+net op bf16 act=softmax grid=1x1 R=1 C=1 cores=1 M=128 W=512 L=16: net_us=6079.0 layer_us=379.94 min_us=6020.5 reps=10
+net op bf16 act=softmax grid=auto R=4 C=16 cores=64 M=128 W=512 L=16: net_us=1326.1 layer_us=82.88 min_us=1305.7 reps=10
+SWEEP DONE

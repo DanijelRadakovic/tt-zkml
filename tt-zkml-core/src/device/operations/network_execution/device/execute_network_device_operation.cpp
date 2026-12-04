@@ -4,24 +4,65 @@
 
 #include "execute_network_device_operation.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include <tt-metalium/constants.hpp>
 
+#include "multi_core_plan.hpp"
 #include "network_plan.hpp"
 
 using tt::tt_metal::DataType;
 
 namespace zkml::operations::network_execution {
 
+std::pair<uint32_t, uint32_t> ExecuteNetworkOperation::grid_of(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    if (attributes.grid_rows != 0 || attributes.grid_cols != 0) {
+        return {attributes.grid_rows, attributes.grid_cols};
+    }
+    const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
+    // For tests and benchmarks: ZKML_NETWORK_GRID=RxC is the grid of every call that does not name one, where that grid is possible.
+    if (const char* env = std::getenv("ZKML_NETWORK_GRID")) {
+        uint32_t rows = 0, cols = 0;
+        if (std::sscanf(env, "%ux%u", &rows, &cols) == 2 && rows * cols >= 1) {
+            if (rows * cols == 1 || MultiCorePlan::make(plan, rows, cols, tensor_args.x.device()).has_value()) {
+                return {rows, cols};
+            }
+        }
+    }
+    return choose_grid(plan, tensor_args.x.device());
+}
+
 ExecuteNetworkOperation::program_factory_t ExecuteNetworkOperation::select_program_factory(
-    const operation_attributes_t&, const tensor_args_t&) {
-    return SingleCore{};
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    const auto [rows, cols] = grid_of(attributes, tensor_args);
+    if (rows == 1 && cols == 1) {
+        return SingleCore{};
+    }
+    return MultiCore{};
 }
 
 void ExecuteNetworkOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     TT_FATAL(!attributes.output_memory_config.is_sharded(), "execute_network: sharded output is not supported");
     // Checks the tensors, the dimensions of the chain, the activations and the number of layers.
-    (void)NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
+    const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
+    if (attributes.grid_rows * attributes.grid_cols > 1) {  // a grid the caller asked for has to be possible
+        std::string why;
+        TT_FATAL(
+            MultiCorePlan::make(plan, attributes.grid_rows, attributes.grid_cols, tensor_args.x.device(), &why).has_value(),
+            "execute_network on {} x {} cores: {}",
+            attributes.grid_rows,
+            attributes.grid_cols,
+            why);
+    } else {
+        TT_FATAL(
+            attributes.grid_rows == attributes.grid_cols,
+            "execute_network: a grid of {} x {} cores",
+            attributes.grid_rows,
+            attributes.grid_cols);
+    }
 }
 
 ExecuteNetworkOperation::spec_return_value_t ExecuteNetworkOperation::compute_output_specs(

@@ -1,0 +1,40 @@
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=352 W=320 L=16: net_us=1800.6 layer_us=112.54 min_us=1794.3 reps=10
+net op bf16 act=relu grid=11x1 R=11 C=1 cores=11 M=352 W=320 L=16: net_us=589.6 layer_us=36.85 min_us=554.4 reps=10
+net op bf16 act=relu grid=11x2 R=11 C=2 cores=22 M=352 W=320 L=16: net_us=396.1 layer_us=24.76 min_us=366.4 reps=10
+net op bf16 act=relu grid=1x2 R=1 C=2 cores=2 M=352 W=320 L=16: net_us=1004.7 layer_us=62.79 min_us=982.1 reps=10
+net op bf16 act=relu grid=1x5 R=1 C=5 cores=5 M=352 W=320 L=16: net_us=569.9 layer_us=35.62 min_us=559.3 reps=10
+net op bf16 act=relu grid=1x10 R=1 C=10 cores=10 M=352 W=320 L=16: net_us=536.9 layer_us=33.56 min_us=526.5 reps=10
+net op bf16 act=relu grid=11x5 R=11 C=5 cores=55 M=352 W=320 L=16: net_us=304.5 layer_us=19.03 min_us=259.6 reps=10
+net op bf16 act=relu grid=11x10 R=11 C=10 cores=110 M=352 W=320 L=16: net_us=344.0 layer_us=21.50 min_us=304.0 reps=10
+net op bf16 act=relu grid=11x2 R=11 C=2 cores=22 M=352 W=640 L=16: net_us=1010.7 layer_us=63.17 min_us=1006.9 reps=10
+net op bf16 act=relu grid=11x4 R=11 C=4 cores=44 M=352 W=640 L=16: net_us=637.2 layer_us=39.82 min_us=604.4 reps=10
+net op bf16 act=relu grid=11x5 R=11 C=5 cores=55 M=352 W=640 L=16: net_us=623.5 layer_us=38.97 min_us=620.1 reps=10
+net op bf16 act=relu grid=11x10 R=11 C=10 cores=110 M=352 W=640 L=16: net_us=617.6 layer_us=38.60 min_us=611.7 reps=10
+net op bf16 act=relu grid=1x10 R=1 C=10 cores=10 M=352 W=640 L=16: net_us=1157.4 layer_us=72.34 min_us=1127.3 reps=10
+net op bf16 act=relu grid=1x5 R=1 C=5 cores=5 M=352 W=640 L=16: net_us=1378.3 layer_us=86.14 min_us=1374.6 reps=10
+net op bf16 act=relu grid=1x4 R=1 C=4 cores=4 M=352 W=640 L=16: n/a (execute_network on 1 x 4 cores: the buffers of one of 1 x 4 cores do not fit in L1)
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=128 W=512 L=16: net_us=2055.9 layer_us=128.50 min_us=2017.7 reps=10
+net op bf16 act=relu grid=1x2 R=1 C=2 cores=2 M=128 W=512 L=16: net_us=1109.8 layer_us=69.36 min_us=1107.6 reps=10
+net op bf16 act=relu grid=1x4 R=1 C=4 cores=4 M=128 W=512 L=16: net_us=643.1 layer_us=40.20 min_us=601.6 reps=10
+net op bf16 act=relu grid=1x8 R=1 C=8 cores=8 M=128 W=512 L=16: net_us=470.9 layer_us=29.43 min_us=451.5 reps=10
+net op bf16 act=relu grid=1x16 R=1 C=16 cores=16 M=128 W=512 L=16: net_us=391.3 layer_us=24.46 min_us=352.2 reps=10
+net op bf16 act=relu grid=2x1 R=2 C=1 cores=2 M=128 W=512 L=16: net_us=1444.6 layer_us=90.28 min_us=1440.8 reps=10
+net op bf16 act=relu grid=4x1 R=4 C=1 cores=4 M=128 W=512 L=16: net_us=1175.6 layer_us=73.48 min_us=1171.8 reps=10
+net op bf16 act=relu grid=2x2 R=2 C=2 cores=4 M=128 W=512 L=16: net_us=797.5 layer_us=49.84 min_us=795.1 reps=10
+net op bf16 act=relu grid=2x4 R=2 C=4 cores=8 M=128 W=512 L=16: net_us=457.9 layer_us=28.62 min_us=456.0 reps=10
+net op bf16 act=relu grid=4x4 R=4 C=4 cores=16 M=128 W=512 L=16: net_us=401.9 layer_us=25.12 min_us=398.0 reps=10
+net op bf16 act=relu grid=2x8 R=2 C=8 cores=16 M=128 W=512 L=16: net_us=317.0 layer_us=19.81 min_us=311.0 reps=10
+net op bf16 act=relu grid=4x8 R=4 C=8 cores=32 M=128 W=512 L=16: net_us=327.1 layer_us=20.44 min_us=287.9 reps=10
+net op bf16 act=relu grid=2x16 R=2 C=16 cores=32 M=128 W=512 L=16: net_us=323.8 layer_us=20.24 min_us=283.6 reps=10
+net op bf16 act=relu grid=4x16 R=4 C=16 cores=64 M=128 W=512 L=16: net_us=311.6 layer_us=19.48 min_us=275.4 reps=10
+net op bf16 act=relu grid=1x1 R=1 C=1 cores=1 M=320 W=256 L=16: net_us=1191.1 layer_us=74.45 min_us=1170.6 reps=10
+net op bf16 act=relu grid=2x1 R=2 C=1 cores=2 M=320 W=256 L=16: net_us=773.0 layer_us=48.31 min_us=738.5 reps=10
+net op bf16 act=relu grid=5x1 R=5 C=1 cores=5 M=320 W=256 L=16: net_us=502.0 layer_us=31.38 min_us=474.3 reps=10
+net op bf16 act=relu grid=10x1 R=10 C=1 cores=10 M=320 W=256 L=16: net_us=440.3 layer_us=27.52 min_us=422.3 reps=10
+net op bf16 act=relu grid=10x2 R=10 C=2 cores=20 M=320 W=256 L=16: net_us=276.2 layer_us=17.26 min_us=273.6 reps=10
+net op bf16 act=relu grid=10x4 R=10 C=4 cores=40 M=320 W=256 L=16: net_us=225.5 layer_us=14.10 min_us=219.7 reps=10
+net op bf16 act=relu grid=10x8 R=10 C=8 cores=80 M=320 W=256 L=16: net_us=259.7 layer_us=16.23 min_us=232.4 reps=10
+net op bf16 act=relu grid=5x8 R=5 C=8 cores=40 M=320 W=256 L=16: net_us=250.4 layer_us=15.65 min_us=225.5 reps=10
+net op bf16 act=relu grid=5x16 R=5 C=16 cores=80 M=320 W=256 L=16: n/a (execute_network on 5 x 16 cores: the 8 tile columns of layer 0 do not divide over 16 grid columns)
+net op bf16 act=relu grid=2x16 R=2 C=16 cores=32 M=320 W=256 L=16: n/a (execute_network on 2 x 16 cores: the 8 tile columns of layer 0 do not divide over 16 grid columns)
+net op bf16 act=relu grid=1x16 R=1 C=16 cores=16 M=320 W=256 L=16: n/a (execute_network on 1 x 16 cores: the 8 tile columns of layer 0 do not divide over 16 grid columns)

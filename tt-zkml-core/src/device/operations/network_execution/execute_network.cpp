@@ -63,13 +63,27 @@ std::optional<ActivationBank> make_activation_bank(
         ActivationBank::bits_of(activations, leaky_slopes)};
 }
 
+NetworkGrid network_grid(const ttnn::Tensor& x, const std::vector<ttnn::Tensor>& weights, const std::vector<Activation>& activations) {
+    using Op = zkml::operations::network_execution::ExecuteNetworkOperation;
+    // the lookup tables do not change the choice of the grid, only that they exist: a placeholder stands in for them
+    const LutLayout layout = LutLayout::make(activations);
+    std::optional<ttnn::Tensor> lut;
+    if (layout.tables != 0) {
+        lut = make_activation_bank(x.device(), activations, std::vector<float>(activations.size(), 0.01f))->tensor;
+    }
+    const auto [rows, cols] =
+        Op::grid_of(Op::operation_attributes_t{.activations = activations, .output_memory_config = x.memory_config()}, Op::tensor_args_t{x, weights, lut});
+    return {rows, cols};
+}
+
 NetworkResult execute_network(
     const ttnn::Tensor& x,
     const std::vector<ttnn::Tensor>& weights,
     const std::vector<Activation>& activations,
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config,
     const std::vector<float>& leaky_slopes,
-    const std::optional<ActivationBank>& lut_bank) {
+    const std::optional<ActivationBank>& lut_bank,
+    const std::optional<NetworkGrid>& grid) {
     using Op = zkml::operations::network_execution::ExecuteNetworkOperation;
     // Checked here: the output specs are computed before the device operation validates its arguments.
     TT_FATAL(!weights.empty(), "execute_network: at least one layer is needed");
@@ -81,6 +95,8 @@ NetworkResult execute_network(
     const auto attributes = Op::operation_attributes_t{
         .activations = activations,
         .output_memory_config = output_memory_config.value_or(x.memory_config()),
+        .grid_rows = grid.has_value() ? grid->rows : 0u,
+        .grid_cols = grid.has_value() ? grid->cols : 0u,
     };
     TT_FATAL(x.storage_type() == ttnn::StorageType::DEVICE, "execute_network: x must be on device");
     // A bank made by the caller must be the one of these activations and slopes: its contents are not visible to the program.

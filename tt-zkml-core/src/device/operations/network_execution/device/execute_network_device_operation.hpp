@@ -2,13 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-// A network of quantized layers on one core (see execute_network.hpp): one program, one compute kernel that loops over
-// the layers, one reader, one writer.
+// A network of quantized layers (see execute_network.hpp) in one program: on one core (SingleCore: one compute kernel that loops over the
+// layers, one reader, one writer) or on a grid of cores (MultiCore: the same three kernels on every core). The operation chooses.
 
 #pragma once
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -25,6 +26,9 @@ struct ExecuteNetworkOperation {
     struct operation_attributes_t {
         std::vector<zkml::prim::Activation> activations;
         tt::tt_metal::MemoryConfig output_memory_config;
+        /// The grid of cores: 0 x 0 lets the operation choose, 1 x 1 is one core.
+        uint32_t grid_rows = 0;
+        uint32_t grid_cols = 0;
     };
 
     struct tensor_args_t {
@@ -70,7 +74,30 @@ struct ExecuteNetworkOperation {
             tensor_return_value_t& outputs);
     };
 
-    using program_factory_t = std::variant<SingleCore>;
+    /// The network on a grid of R x C cores (multi_core_plan.hpp).
+    struct MultiCore {
+        struct shared_variables_t {
+            tt::tt_metal::KernelHandle reader_id;
+            tt::tt_metal::KernelHandle writer_id;
+            uint32_t layers;
+            std::vector<tt::tt_metal::CoreCoord> cores;
+        };
+        using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
+
+        static cached_program_t create(
+            const operation_attributes_t& attributes, const tensor_args_t& tensor_args, tensor_return_value_t& outputs);
+
+        static void override_runtime_arguments(
+            cached_program_t& cached_program,
+            const operation_attributes_t& attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& outputs);
+    };
+
+    using program_factory_t = std::variant<SingleCore, MultiCore>;
+
+    /// The grid `(rows, columns)` the network runs on: the one of the attributes, or the fastest by estimate (`choose_grid`); 1 x 1 is one core.
+    static std::pair<uint32_t, uint32_t> grid_of(const operation_attributes_t&, const tensor_args_t&);
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
