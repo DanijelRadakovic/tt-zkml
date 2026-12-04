@@ -46,12 +46,18 @@ constexpr uint32_t lut_bytes = 256;
 constexpr uint32_t luts_per_tile = 4;
 
 /// The layers of one network. The layer sizes are run-time arguments of one compute kernel that loops over the layers, so the
-/// kernel text does not depend on the number of layers, and neither do the buffers in L1. What grows with the depth: the run-time arguments
-/// (1 + 7 per layer for the compute kernel; tt-metal allows about 4090 words per kernel on a Tensix core, and the arguments of the three kernels share the
-/// kernel-config space of the core with the kernel text: about 14 KB of 69 KB at 256 layers), the scalers tensor (1 + 2 per layer
-/// tiles), the packed accumulators, and on a grid the stored scalers of the mailbox (64 bytes per scaler). 256 layers is a bound that has
-/// been run (200 layers, one core and a grid, bit-exact against each other and against the CPU: benchmarks/nn_network_deep), not a hard limit.
-constexpr uint32_t max_layers = 256;
+/// kernel text does not depend on the number of layers, and neither do the buffers in L1. What grows with the depth: the run-time
+/// arguments, the scalers tensor (1 + 2 per layer tiles), the packed accumulators, and on a grid the stored scalers of the mailbox (64
+/// bytes per scaler).
+///
+/// 584 is the largest depth tt-metal accepts: the compute kernel has 1 + 7 arguments per layer and a kernel may have 4094 (1 + 7 * 584 =
+/// 4089). The second limit is right behind it: the arguments of the three kernels (44 bytes per layer on one core, 52 on a grid) share
+/// the kernel-config buffer of a core (70688 bytes on Blackhole) with the kernel text (about 42.8 KB on one core, 38 KB on a grid, the
+/// same within 300 bytes for every activation). Measured at 584 layers (tt-metal's telemetry, TT_METAL_LOG_JIT_TELEMETRY=1): 1.5 to 2 KB of
+/// the buffer left, so about 620 layers would fit it. Run at 584 layers and checked bit for bit against the CPU: every activation on one
+/// core and on 2 x 2 cores, ReLU on 4 x 16 (benchmarks/nn_network_deep). Beyond the limit tt-metal throws when it builds the program; a
+/// deeper network needs fewer argument words per layer (docs/multicore.pdf, the audit section).
+constexpr uint32_t max_layers = 584;
 
 /// A fp32 DST (fp32_dest_acc_en) with half sync holds 4 tiles.
 constexpr uint32_t dst_tiles = 4;

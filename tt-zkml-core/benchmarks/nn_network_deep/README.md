@@ -97,7 +97,7 @@ What the numbers say:
 ## Two things this benchmark found in the operation
 
 - **The limit of 32 layers was not a limit.** It came from an assumed 256 run-time argument words; tt-metal allows 4096 per kernel on a Tensix
-  core. `max_layers` is now 256 (`network_layout.hpp`); 200 layers run on one core and on a grid.
+  core. `max_layers` is now 584 (`network_layout.hpp`), the measured limit of tt-metal's run-time arguments; 584 layers run on one core and on grids, bit-exact against the CPU for every activation.
 - **A wrong result on a grid with layers of different widths (fixed).** With a column split every layer's slice goes through the 8-page ring
   `c_out`, and both the compute kernel and the writer assumed that every layer starts at the beginning of the ring. That holds when all slices
   have 1, 2, 4 or 8 tiles, which is every square network that was tested, and not when the layers have different widths (slices of 1, 2, 1,

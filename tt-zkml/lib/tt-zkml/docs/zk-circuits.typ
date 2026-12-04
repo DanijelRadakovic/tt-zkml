@@ -562,7 +562,7 @@ The verifier's work is proportional to the input and the output, not to the mode
 = Supported ranges and the integer bounds that prevent wrap-around
 
 Statements outside these ranges are refused by prover and verifier (never unsound):
-$k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 20$; at most 64 layers; every tensor at most $2^(24)$ elements;
+$k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 20$; at most 584 layers (the depth the device runs); every tensor at most $2^(24)$ elements;
 a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the slope of a leaky ReLU is in $[0, 1]$; a softmax layer has at most 1024 features; the total number of range and
 activation lookups of all components (rows times lookups per row, padding included) must be below $p$.
 

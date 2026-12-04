@@ -95,6 +95,32 @@ fn main() {
         forged_activations(&net, &proof);
         println!("softmax {acts:?} {dims:?} batch {batch} {dtype:?}: ok");
     }
+    // The deepest network the device runs (584 layers, `MAX_LAYERS`): ReLU, and every activation in turn with a softmax at the end.
+    {
+        use Activation::*;
+        let depth = tt_zkml::air::spec::MAX_LAYERS;
+        let dims: Vec<u32> = (0..=depth).map(|l| if l % 2 == 0 { 32 } else { 64 }).collect();
+        let t0 = std::time::Instant::now();
+        let net = Network::new(Dtype::Bf16, &dims, 32, 41);
+        let (_, proof) = honest_proof_of(&device, &net, false);
+        println!("{depth} layers, ReLU: ok ({} proof bytes, {:.1} s)", proof.bytes.len(), t0.elapsed().as_secs_f32());
+        let cycle = [Relu, Sigmoid, Swish, LeakyRelu(0.1), Tanh, None, Gelu, Softmax];
+        let acts: Vec<Activation> = (0..depth).map(|l| if l + 1 == depth { Softmax } else { cycle[l % cycle.len()] }).collect();
+        let t0 = std::time::Instant::now();
+        let net = Network::with_activations(Dtype::Bf16, &dims, &acts, 32, 43);
+        let (_, proof) = honest_proof_of(&device, &net, false);
+        println!("{depth} layers, every activation: ok ({} proof bytes, {:.1} s)", proof.bytes.len(), t0.elapsed().as_secs_f32());
+        // one layer more: the device refuses it (an error, not a panic), and so does the statement
+        let mut deeper = dims.clone();
+        deeper.push(if depth % 2 == 0 { 64 } else { 32 });
+        let net = Network::new(Dtype::Bf16, &deeper, 32, 41);
+        let ran = Model::new(&device, &net.model.layers, Dtype::Bf16).and_then(|mut m| {
+            m.load_parameters(&net.model.weights)?;
+            m.forward(&net.input, net.batch)
+        });
+        assert!(ran.is_err(), "{} layers ran on the device", depth + 1);
+        println!("{} layers: refused", depth + 1);
+    }
     drop(device);
     println!("all tests passed");
 }
@@ -185,6 +211,12 @@ fn float_forward(net: &Network) -> Vec<f32> {
 
 /// Runs the network on the device, builds the proof from the trace and verifies it.
 fn honest_proof(device: &Device, net: &Network) -> (Trace, Proof) {
+    honest_proof_of(device, net, true)
+}
+
+/// `accurate`: also compare the dequantized output with the float network on the CPU. Not for very deep networks: every layer rounds to 8 bits
+/// and the errors of hundreds of layers add up, which says nothing about the proof (the proof is about the integers).
+fn honest_proof_of(device: &Device, net: &Network, accurate: bool) -> (Trace, Proof) {
     let trace = net.run(device);
     let proof = proof::prove(&net.model, &net.input, &trace).unwrap();
     // the statement is the device's: its output and its scalers
@@ -205,6 +237,11 @@ fn honest_proof(device: &Device, net: &Network) -> (Trace, Proof) {
     // the dequantized output: the same from the trace and from the proof, and close to the float network on the CPU
     assert_eq!(proof.dequantized_output(), trace.dequantized_output());
     assert_eq!(tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1, trace.output_exponent as i64, "the exponent of the output");
+    if !accurate {
+        let again = Proof::from_bytes(&proof.to_bytes()).unwrap();
+        proof::verify(&again, &net.public()).unwrap();
+        return (trace, proof);
+    }
     let (got, want) = (trace.dequantized_output(), float_forward(net));
     let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
     let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));

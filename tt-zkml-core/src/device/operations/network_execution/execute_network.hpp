@@ -70,7 +70,7 @@ struct NetworkResult {
  *
  * @param x `[M, K_0]`, FLOAT32 or BFLOAT16, TILE layout, interleaved, on device; `M`, `K_0` multiples of 32.
  * @param weights L tensors, `weights[l]` is `[K_l, N_l]` with `K_{l+1} == N_l`, same dtype as `x`, TILE layout,
- * interleaved, on device; `N_l` a multiple of 32; `K_l <= 66560`. L is at most 256 (one kernel loops over the layers; the limit
+ * interleaved, on device; `N_l` a multiple of 32; `K_l <= 66560`. L is at most 584 (one kernel loops over the layers; the limit
  * is the run-time arguments of the kernels).
  * @param activations one per layer. ReLU is applied to the integer accumulator before the requantization; a table activation to the requantized
  * value. The scaler of the requantization of a layer is the largest `2^k` with `max |acc| * 2^k <= 127` over the RAW accumulators, for every

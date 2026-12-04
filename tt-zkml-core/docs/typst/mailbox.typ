@@ -63,7 +63,7 @@ Everything in it is 16 words (64 bytes) apart, because a NoC transfer needs the 
   [Stored scalers], [`mail_store_word + page*16`, with `mail_store_word` = 2176], [Only used by the first core of the grid: the agreed scalers on their way to the scalers tensor in DRAM, one word each.],
 )
 
-The size is `mail_bytes(L)` = 8704 + 64 (1 + 2 L) bytes: 12.9 KB for 32 layers, 41.5 KB for 256 layers.
+The size is `mail_bytes(L)` = 8704 + 64 (1 + 2 L) bytes: 12.9 KB for 32 layers, 41.5 KB for 256 layers, 83.5 KB for 584 layers (the deepest network that runs).
 
 == A message
 
@@ -76,7 +76,7 @@ word 1   tag     nonce << 14 | kind << 12 | (round + 1)
 
 #tbl((auto, auto, 1fr),
   [*Field of the tag*], [*Bits*], [*Meaning*],
-  [round + 1], [0 to 11], [Which message of this kind it is. The round is the layer (see the table below); + 1 so that the field is never 0. At most 257 for 256 layers.],
+  [round + 1], [0 to 11], [Which message of this kind it is. The round is the layer (see the table below); + 1 so that the field is never 0. At most 585 for 584 layers.],
   [kind], [12, 13], [`w_row`, `q_row`, `q_col` or `done`.],
   [nonce], [14 to 31], [A number of this _launch_ (18 bits, never 0), the same on every core. See @nonce.],
 )
@@ -309,7 +309,7 @@ Practical consequences:
   [*Limit*], [*Where it comes from*],
   [R, C ≤ 16], [16 sender places per kind and bank (`max_group`).],
   [At most 4 kinds], [Two bits of the tag.],
-  [Rounds ≤ 4095], [Twelve bits of the tag; 256 layers use 257.],
+  [Rounds ≤ 4095], [Twelve bits of the tag; 584 layers use 585.],
   [8 bytes per message], [One 16-byte cache line holds value and tag; nothing larger is sent this way. The slices of the activations do not go through the mailbox: they are written directly into the activation buffers.],
   [The same program on every core], [The slot address is computed by the sender from its own mailbox address.],
 )

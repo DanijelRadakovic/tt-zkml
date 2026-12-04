@@ -251,7 +251,7 @@ finite before and after the dtype's rounding (G6). Constraint degrees are at mos
   DEEP error about 2^-97. More queries or a larger blowup are needed for a proven level above 64 bits.
 * The Fiat-Shamir transcript is Blake2s with the statement mixed in first.
 * Supported ranges: `kx, kw in [-122, 127]` (every finite f32), a quantization shift of at least 1 for every non-zero float, `K <= 8192`, right shift of the requantization at most 20,
-  at most 64 layers, every tensor at most `2^24` elements, fewer than p range lookups in total (G4), finite public floats before and after the dtype's
+  at most 584 layers (64 until 2026-12, section 14.4), every tensor at most `2^24` elements, fewer than p range lookups in total (G4), finite public floats before and after the dtype's
   rounding. Statements outside these are refused (by the prover and by the verifier), not unsound.
 * The proof is an integrity proof, not zero knowledge: the weights and the input are public inputs of the verifier. The output is public.
 * `verify` must be given `PublicInputs` from a trusted source (the model the verifier cares about). Everything about the network's structure is taken from it.
@@ -458,7 +458,7 @@ never reaches its tie and the rounding at `e = 15` holds for every larger expone
 * Theoretical only: the two orderings of R5-4 rest on the ISA text, not on a reproduction; they are now made explicit either way.
 * Not reviewed: stwo itself; watcher / profiler builds of the kernel; more than one device or another core; NaN / infinite inputs with table
   activations on the device (the prover refuses non-finite floats); requantization components with more rows than a table (over 8192 rows) and
-  networks near 64 layers were not exercised by the circuit reviewer.
+  networks near 64 layers were not exercised by the circuit reviewer (the limit is 584 since 2026-12 and 584 layers are proven in the device test, section 14.4).
 * A C client compiled against the version 1 header gets no error unless it calls `ttzk_abi_version()` (Python and Rust check it).
 * The host model of the C++ device tests takes its tables from the same header as the device; the independent check of the tables is the
   long-double / mpmath recomputation, not those tests.
@@ -645,10 +645,31 @@ activation. The device reviewer ran about 3,000 grid runs against one core in is
   or 6 x 16 are refused although the card has 110 cores and the code allows 16 rows. Measured after the round with another placement
   (`tt-zkml-core/benchmarks/nn_network_placement`): the refused grids were faster in one network of seven, by 7 %, and the rectangle is the
   fastest placement for the grids it holds (others 0 to 9 % slower), so the placement was left as it is.
-* The size of the kernel configuration (runtime arguments of a deep network on a large grid) is not checked against tt-metal's budget by this
+* Measured after the round: the depth limit is 584 layers for every activation and grid (4094 run-time arguments per kernel, 7 per layer
+  for the compute kernel), with 1.5 to 2 KB of the 70,688-byte kernel-config buffer left at that depth; `max_layers` is 584 and 584 layers
+  were checked bit for bit against the CPU (`tt-zkml-core/docs/multicore.pdf`, "How deep a network can be"). What was written here before:
+  the size of the kernel configuration (runtime arguments of a deep network on a large grid) is not checked against tt-metal's budget by this
   code; tt-metal fails at program creation.
 * The mailbox nonce has 18 bits and protects against leftovers, not against an adversary: the device is trusted by the host, and the proof does
   not depend on the grid.
 * The softmax checks of the deep benchmark compare outputs that are mostly zero for wide layers (a flat row of many classes); the accumulators
   and scalers are compared as well.
 * Not reviewed: grids on other cards, harvested rows other than this card's, two programs on the device at once, watcher and profiler builds.
+
+### 14.4 After the round: the depth limit of the prover
+
+`MAX_LAYERS` was 64 (finding F10: a bound on what a verifier accepts) and is 584, the depth the device runs. It was not reviewed by an
+independent reviewer; what was checked:
+
+* Nothing in the constraints depends on the number of layers. The LogUp counts are bounded by `check_lookup_budget`, which counts rows and
+  refuses a statement at the field size whatever its depth (G4). The other relations are bounded per index (section 4), not per layer.
+* The tags stay distinct: `4 * l + 3 <= 2339 < 2^20`, the float counters `2^20 + tensor` with at most 585 tensors, the pre-activations
+  `2^21 + l`; a leaky ReLU's table id is `16 + l`. `a8_tags_are_distinct` runs up to `MAX_LAYERS`.
+* The sums of exponents are in `i64` (at most 584 terms of a few hundred each).
+* Device test (`tests/proof.rs`): 584 layers of 32 x 64 / 64 x 32, batch 32, bf16, run on the device, proven and verified, with ReLU and with
+  every activation in turn and a last softmax; 585 layers are refused by the device with an error. All other tests pass unchanged.
+
+What changes for a verifier: the bound on a hostile statement is 9 times larger in the number of layers (the number of rows is still bounded
+by the lookup budget and each tensor by `2^24` elements). And a deep proof is large: 83 MB for the 584-layer ReLU network above, 107 MB with
+the activations (about 140 to 180 KB per layer for these small layers: every layer adds its own components and their openings), 10 to 11 s
+to run, prove and verify.

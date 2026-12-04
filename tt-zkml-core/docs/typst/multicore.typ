@@ -941,7 +941,7 @@ The grid program was reviewed on 2026-12-04 (audit round 7; the full record is i
   [*Problem*], [*What happened*], [*Fix*],
   [Layer 256],
   [`wait_front(n)` on the accumulator buffer compares n with a 16-bit count of all pages _ever_ pushed, not of the pages that are there. From the second layer on the sweep therefore did not wait at all (no wrong result was seen from that in any check), and when the count wrapped at 65,536 pages it waited for ever: layer 256 with a 256-page buffer. This is in the one-core kernel too.],
-  [`rebase_front` before the sweeps of each layer sets the reference of the count to the pages pushed before the layer. 256 layers run on one core and on a grid.],
+  [`rebase_front` before the sweeps of each layer sets the reference of the count to the pages pushed before the layer. 256 layers and more run on one core and on a grid (@depth).],
   [The poll and the L1 cache],
   [The writer waited for a message with a bare loop on the tag word. Another core writes that word over the NoC, which the RISC-V's data cache does not see. Not observed to fail; it rested on the cached line being evicted.],
   [`invalidate_l1_cache()` before every read of a slot, and before reading the scaler tile the packer wrote.],
@@ -968,6 +968,42 @@ It is still an observation, so the two pops now wait for `noc_async_write_barrie
 
 The messages of the mailbox keep "flushed". Their source words are written again only two rounds later, and the protocol itself guarantees that every peer has read the message by then (a core sends round r + 1 only after it has read round r of every peer). The barrier there costs 2.5 to 4.5 % and adds nothing.
 
+== How deep a network can be <depth>
+
+The depth was capped at 256 layers, a number that had been run, not a limit that had been measured. Two limits of tt-metal decide, and both are about the *run-time arguments*, because the sizes of every layer are arguments of the kernels:
+
+#tbl((auto, 1fr, auto),
+  [*Limit*], [*What uses it*], [*Reached at*],
+  [4094 arguments per kernel], [The compute kernel: 1 + 7 words per layer (Kt, Nt, ReLU, and four words for the tables of the activation).], [584 layers (4089 words)],
+  [70,688 bytes of kernel-config buffer per core], [The arguments of the three kernels, 44 bytes per layer on one core and 52 on a grid, and the kernel text.], [about 620 layers],
+)
+
+_Measured_ at 584 layers with tt-metal's own telemetry (`TT_METAL_LOG_JIT_TELEMETRY=1`):
+
+#tbl((1fr, auto, auto, auto),
+  [*Network, grid*], [*Arguments*], [*Kernel text*], [*Left of 70,688 B*],
+  [ReLU, one core], [25,744 B], [42,592 B], [2,032 B],
+  [All activations mixed, one core], [25,744 B], [42,848 B], [1,776 B],
+  [All activations mixed, 2 x 2], [30,448 B], [37,856 B], [2,048 B],
+  [ReLU, 4 x 16], [30,576 B], [38,240 B], [1,536 B],
+  [for comparison: mixed, one core, 256 layers], [11,312 B], [42,832 B], [16,224 B],
+)
+
+- *The activation does not matter.* The kernel text differs by less than 300 bytes between a network without activations and one with every table activation and a softmax: the code for all of them is always in the kernel, and which one a layer uses is a run-time argument. A "lighter" activation does not buy depth.
+- *The grid does not matter much either.* A grid has a smaller compute kernel and more arguments per layer; the two nearly cancel.
+- *So the limit is 584 layers for every network*, set by the arguments of the compute kernel, with the buffer about 35 layers behind it. `max_layers` is now 584. Checked bit for bit against the CPU at 584 layers: every activation on one core and on 2 x 2, ReLU and a last softmax on 4 x 16, the mixed network on 4 x 8, gelu on all 110 cores. 585 layers are refused with a plain message.
+
+#note[The proof side has the same limit since then: `MAX_LAYERS` of the Rust crate was 64 and is 584. A 584-layer network (layers of 32 x 64, batch 32) is run on the device, proven and verified in the device test, in 10 to 11 s; its proof has 83 MB with ReLU and 107 MB with every activation, because every layer adds its own components to the proof.]
+
+To go deeper the arguments have to shrink, since the kernel text is fixed:
+
+#tbl((auto, 1fr, auto),
+  [*Change*], [*What it means*], [*Depth*],
+  [Pack the words of a layer], [The 7 words of the compute kernel fit in 2 (Kt and Nt are 12 bits each, the rest are flags and small indices); reader and writer 3 to 2 each. About 24 bytes per layer instead of 44 to 52.], [about 1,100 on one core, 1,300 on a grid (the buffer)],
+  [Layer table as data], [The sizes of the layers in a small tensor that the reader brings into L1, like the lookup tables, instead of arguments.], [no limit from tt-metal; next are the 4,095 rounds of the mailbox tag and 128 bytes of L1 per layer for the stored scalers],
+  [A smaller kernel], [Every 5 KB of text removed is about 100 layers.], [a little],
+)
+
 == What the fixes cost
 
 _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.5 % on 4 x 16 cores (128 x 512, 32 layers: 366.7 us against 354.4 us), +0.3 % to +1.0 % on 1 x 16, 8 x 1 and 2 x 2. The cost is in the writer's wait loops, so it grows with the number of peers. The nonce and `rebase_front` cost nothing that can be measured.
@@ -975,7 +1011,6 @@ _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.
 == Not fixed
 
 + *Grids that do not fit as a rectangle* are refused: a grid needs R x ceil(C / 10) of the 11 chip columns, so 16 x 4 or 6 x 16 cannot be placed although the card has 110 cores and the mailbox allows 16 rows. Measured with another placement, these grids were faster in one network of seven, by 7 %, so this was left as it is (@distribution).
-+ *The size of the kernel configuration* (run-time arguments of a deep network on a large grid) is not checked here; tt-metal fails when it builds the program.
 + *A peer that never answers* still hangs the whole operation: the poll has no timeout.
 + *The nonce is not a protection against an adversary*, only against leftovers. The proof does not depend on the grid, so this is a question of correct results from a trusted device, not of soundness.
 
