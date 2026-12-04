@@ -170,6 +170,12 @@ if(ZKML_HOST_HAS_AVX512_VNNI)
     target_compile_definitions(zkml_nn_deep_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 endif()
 
+# Placement of a grid of cores on the chip, with the kernels of execute_network; see benchmarks/nn_network_placement/bench.cpp
+add_executable(zkml_nn_placement_bench benchmarks/nn_network_placement/bench.cpp)
+target_include_directories(zkml_nn_placement_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_nn_placement_bench PRIVATE zkml_ops)
+target_compile_definitions(zkml_nn_placement_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
 # API documentation from the Doxygen comments in src/: `cmake --build .build/default --target docs`,
 # output in <build dir>/docs/html/index.html. Optional: the target exists only if Doxygen is installed.
 # Graphviz (dot) adds include and call graphs when it is installed.

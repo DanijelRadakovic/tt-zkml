@@ -641,7 +641,10 @@ activation. The device reviewer ran about 3,000 grid runs against one core in is
   in every configuration of 4 KB and more; the two pops now wait for `noc_async_write_barrier()` (acknowledged) all the same, at a measured
   cost of at most 1 %. `mail_send` keeps "flushed": its source words are rewritten two rounds later, when the protocol guarantees that every
   peer has read the message (the barrier there costs 2.5 to 4.5 %).
-* A grid of more than 11 rows cannot be placed on this card and is refused; the bound in the code is 16.
+* A grid is placed as a rectangle (a grid row in whole columns of cores) and needs `R * ceil(C / 10)` of the 11 columns of this card: 16 x 4
+  or 6 x 16 are refused although the card has 110 cores and the code allows 16 rows. Measured after the round with another placement
+  (`tt-zkml-core/benchmarks/nn_network_placement`): the refused grids were faster in one network of seven, by 7 %, and the rectangle is the
+  fastest placement for the grids it holds (others 0 to 9 % slower), so the placement was left as it is.
 * The size of the kernel configuration (runtime arguments of a deep network on a large grid) is not checked against tt-metal's budget by this
   code; tt-metal fails at program creation.
 * The mailbox nonce has 18 bits and protects against leftovers, not against an adversary: the device is trusted by the host, and the proof does

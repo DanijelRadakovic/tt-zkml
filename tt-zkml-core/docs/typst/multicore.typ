@@ -293,6 +293,92 @@ For the layer of 128 x 512 of @example nothing changes but the sizes: a core qua
 
 The table also shows why the batch split gains less than its tile multiplies suggest: every core still quantizes all 256 tiles of the weights. The measurements are in @measured.
 
+== Core distribution strategies <distribution>
+
+So far "core (r, c)" was a position in the grid. On the chip it has to be a real core, and which one is a choice. The kernels do not care: every core gets the NoC coordinates of the cores of its grid row and of its grid column as run-time arguments, and every transfer is addressed to one core. So any assignment gives the same result, bit for bit. What changes is which grids can be placed at all, and how far the bytes travel.
+
+The card has 11 columns of 10 worker cores. Three strategies were looked at. The operation uses the first; the other two exist only in a benchmark (`benchmarks/nn_network_placement`, the kernels of the operation with the placement as a parameter).
+
+#let chip_colors = (rgb("#cfe2f3"), rgb("#d9ead3"), rgb("#fce5cd"), rgb("#e6e0f0"), rgb("#f4cccc"), rgb("#fff2cc"), rgb("#d0e0e3"), rgb("#ead1dc"))
+#let chip(R, C, how) = {
+  let w = calc.ceil(C / 10)
+  let per = calc.ceil(C / w)
+  let cells = ()
+  for y in range(10) {
+    for x in range(11) {
+      let r = -1
+      if how == "rect" {
+        let rr = calc.quo(x, w)
+        let c = calc.rem(x, w) * per + y
+        if rr < R and y < per and c < C { r = rr }
+      } else {
+        let i = x * 10 + y
+        if i < R * C { r = calc.quo(i, C) }
+      }
+      cells.push(rect(width: 9pt, height: 9pt, inset: 0pt, stroke: 0.3pt + luma(140),
+        fill: if r < 0 { white } else { chip_colors.at(calc.rem(r, 8)) },
+        align(center + horizon, text(size: 5pt, if r < 0 { "" } else { str(r) }))))
+    }
+  }
+  grid(columns: 11, ..cells)
+}
+
+#figure(
+  grid(columns: 4, column-gutter: 14pt, row-gutter: 5pt, align: center,
+    chip(4, 16, "rect"), chip(4, 16, "linear"), chip(6, 16, "linear"), chip(16, 4, "linear"),
+    text(size: 8pt)[4 x 16, rectangle], text(size: 8pt)[4 x 16, linear], text(size: 8pt)[6 x 16, linear only], text(size: 8pt)[16 x 4, linear only],
+  ),
+  caption: [The 11 x 10 worker cores; the number and the colour are the grid row of a core. In the rectangle a grid row of 16 is two chip columns of 8 and two cores of every column stay free. Packed linearly a grid row continues in the next chip column.],
+)
+
+*Option 1: the rectangle only (as built).* A grid row takes whole chip columns: one column for up to 10 cores, two columns side by side for 11 to 16. A grid fits when R x ceil(C / 10) is at most 11.
+
+*Option 2: pack linearly.* Core (r, c) is number r x C + c, counted down the chip columns. A grid row is still a contiguous run of cores, but it may start in the middle of a column. A grid fits when R x C is at most 110.
+
+*Option 3: the rectangle where it fits, linear otherwise.* Every grid that runs today keeps its place; only the grids that are refused today get the linear packing.
+
+#tbl((auto, 1fr, 1fr, 1fr),
+  [], [*Option 1: rectangle*], [*Option 2: linear*], [*Option 3: rectangle, else linear*],
+  [Which grids fit], [R x ceil(C / 10) ≤ 11. Refused although the cores are there: 16 x 1, 16 x 2, 16 x 4, 12 x 8, 6 x 16, 8 x 12.], [R x C ≤ 110: all of them.], [R x C ≤ 110: all of them.],
+  [Speed of the grids that fit today], [The reference. The fastest placement measured for every one of them.], [0 to 9 % slower (table below).], [As option 1.],
+  [Speed of the other grids], [They do not run.], [As measured below.], [As option 2.],
+  [Cores left unused], [Up to 2 of every 10 with C = 16 (two columns of 8).], [None inside the packing.], [As option 1 for the old grids.],
+  [The automatic choice], [Unchanged.], [More candidates, and the estimate of the run time knows nothing about the placement.], [More candidates; the new ones need their own term in the estimate.],
+  [Code], [None.], [About ten lines in the plan (`core()` and the test that the grid fits). All measured times change.], [The same lines and a case distinction.],
+)
+
+_Measured_ (bf16, ReLU, 32 layers, median of 30 runs; every run compared bit for bit with the operation). First the price of the linear packing for grids that also fit as a rectangle:
+
+#tbl((1fr, auto, auto, auto),
+  [*Network (M x width), grid*], [*Rectangle*], [*Linear*], [*Difference*],
+  [128 x 512, 4 x 16], [331 us], [350 us], [\+ 6 %],
+  [128 x 512, 2 x 16], [389 us], [420 us], [\+ 8 %],
+  [512 x 512, 8 x 8], [619 us], [644 us], [\+ 4 %],
+  [512 x 512, 4 x 16], [718 us], [718 us], [0 %],
+  [512 x 768, 4 x 12], [1075 us], [1176 us], [\+ 9 %],
+  [512 x 256, 8 x 4], [332 us], [363 us], [\+ 9 %],
+)
+
+Then what the grids that only fit linearly are worth, against the best grid that fits as a rectangle:
+
+#tbl((1fr, auto, auto, auto),
+  [*Network (M x width)*], [*Best rectangle*], [*Best grid that needs the linear packing*], [],
+  [512 x 512], [8 x 8: 619 us], [16 x 4: 1015 us], [64 % slower],
+  [512 x 256], [8 x 8: 321 us], [16 x 4: 337 us], [5 % slower],
+  [512 x 1024], [4 x 16: 1517 us], [16 x 4: 3572 us], [2.4 times slower],
+  [512 x 768], [4 x 12: 1075 us], [8 x 12: 1104 us], [3 % slower],
+  [384 x 512], [6 x 8: 567 us], [6 x 16: 530 us], [*7 % faster*],
+  [1024 x 512], [8 x 8: 933 us], [16 x 4: 1159 us], [24 % slower],
+  [512 x 512, 200 layers], [8 x 8: 3432 us], [16 x 4: 5994 us], [75 % slower],
+)
+
+Two things follow.
+
+- *More grid rows instead of grid columns does not pay.* In every network 16 rows with few columns lost to 8 x 8 or 4 x 16. This fits the table above ("every core still quantizes all the tiles of the weights" in a batch split): only the column split divides the work on the weights. A grid that is refused today wins only when it has more cores at the same number of columns, 6 x 16 against 4 x 16.
+- *Where the cores are is worth up to 9 %*, more than the cost of a single message suggests (@agree). The rectangle keeps the cores of a grid row, which exchange the activations, in one or two chip columns.
+
+#good[*Decision:* option 1 stays. Option 2 makes what runs today slower. Option 3 adds placement code and candidates the estimate cannot rank, for one network of seven and 7 %. The numbers are in `benchmarks/nn_network_placement/results/place.txt`.]
+
 #pagebreak()
 
 = How many cores a network uses <cores>
@@ -309,7 +395,7 @@ A grid of R x C cores has R grid rows, each with a slice of the batch, and C gri
   [C is at most Nt], [The column split cuts tile columns of the weights. The same C is used for every layer, so the tile columns of every layer have to divide evenly over the C grid columns.], [C = 1, 2, 4, 8 or 16],
   [a smallest number of cores], [Each core has to hold its part of `x`, of the weights and of the accumulator in its L1, about 1.4 MB. Large tensors do not fit on few cores.], [fits on one core],
   [R and C are at most 16], [The mailbox of the benchmark program has 16 places per grid row and per grid column.], [not reached by R],
-  [the grid fits on the chip], [The cores of a grid row are placed in one column of the 11 x 10 worker cores, or in two columns of 8.], [up to 4 x 16],
+  [the grid fits on the chip], [The cores of a grid row are placed in whole columns of the 11 x 10 worker cores: one column for C up to 10, two columns of 8 for C = 16. So R x ceil(C / 10) is at most 11 (@distribution).], [up to 4 x 16 (8 columns)],
 )
 
 The memory limit is the one that forces several cores. A layer of 128 x 1024 does not fit on one core at all, and of the grids tried for 512 x 1024 only 4 x 16 fits (@measured).
@@ -504,7 +590,7 @@ Measured with `benchmarks/noc_bench` (`results/noc.txt`):
   [4 KB DRAM read, nearest bank against the other banks], [about 455 against 558 cycles],
 )
 
-A layer takes tens of microseconds; a message takes a quarter of a microsecond at worst. So placement is a second-order effect: same row is cheapest, same column next, as expected, but the difference is about 0.1 us per message. *Which stages a split parallelizes matters far more than which cores it uses.* Placement is still free to get right, see @place.
+A layer takes tens of microseconds; a message takes a quarter of a microsecond at worst. Per message the difference between a near and a far core is small: same row is cheapest, same column next, about 0.1 us apart. *Which stages a split parallelizes matters far more than which cores it uses.* But a layer has many transfers on links that the cores share, and the whole network does feel where the cores are: the same grid placed differently was measured 0 to 9 % slower (@distribution).
 
 = Column split
 
@@ -743,7 +829,7 @@ With the same 16 cores, 2 x 8 beats 1 x 16: a smaller exchange is worth more tha
 
 Placement, as built and what the measurements say:
 
-- The cores of one grid row are one column of cores on the chip (16 are two columns of 8 side by side), so they form a rectangle.
+- The cores of one grid row are one column of cores on the chip (16 are two columns of 8 side by side), so they form a rectangle. Of the placements that were measured this is the fastest for every grid it can hold (@distribution).
 - The writer kernel runs on NoC 1 by default, not NoC 0. A multicast rectangle on NoC 1 must be given from its far corner; given the other way the cores hang and the board needs a reset.
 - For most core rows one DRAM bank answers about 100 cycles sooner than the others. With interleaved tensors and 16 reads in flight this does not change the throughput, so it is not worth designing around.
 
@@ -888,7 +974,7 @@ _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.
 
 == Not fixed
 
-+ *More than 11 grid rows* cannot be placed on this card (11 x 10 worker cores) and are refused, although the mailbox allows 16.
++ *Grids that do not fit as a rectangle* are refused: a grid needs R x ceil(C / 10) of the 11 chip columns, so 16 x 4 or 6 x 16 cannot be placed although the card has 110 cores and the mailbox allows 16 rows. Measured with another placement, these grids were faster in one network of seven, by 7 %, so this was left as it is (@distribution).
 + *The size of the kernel configuration* (run-time arguments of a deep network on a large grid) is not checked here; tt-metal fails when it builds the program.
 + *A peer that never answers* still hangs the whole operation: the poll has no timeout.
 + *The nonce is not a protection against an adversary*, only against leftovers. The proof does not depend on the grid, so this is a question of correct results from a trusted device, not of soundness.
