@@ -127,6 +127,12 @@ target_include_directories(zkml_noc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sr
 target_link_libraries(zkml_noc_bench PRIVATE TT::Metalium)
 target_compile_definitions(zkml_noc_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
+# Stress test: may the source of a NoC write be overwritten after noc_async_writes_flushed()? See benchmarks/noc_flush_stress/
+add_executable(zkml_noc_flush_stress benchmarks/noc_flush_stress/stress.cpp)
+target_include_directories(zkml_noc_flush_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_noc_flush_stress PRIVATE TT::Metalium)
+target_compile_definitions(zkml_noc_flush_stress PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
 # A network of identical quantized layers: CPU (1 and N threads) against the device; see benchmarks/nn_layers/README.md
 find_package(Threads REQUIRED)
 add_executable(zkml_nn_bench benchmarks/nn_layers/bench.cpp)

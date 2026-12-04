@@ -485,7 +485,7 @@ Only the two dataflow processors (NCRISC, BRISC) can use the NoC. So an agreemen
 + When all P values are there, it takes the minimum and pushes the result into a second CB.
 + Compute waits on that CB and loads the value into LREG7. As built: the tile is unpacked into DST and one `SFPLOAD` puts it into LREG7 (the helper `scaler_to_lreg7` that the requantization already had).
 
-Every core runs the same program, so every core's CBs are at the same L1 addresses. A core can therefore write straight into a peer's buffer without asking for the address. As built, the messages go into a *mailbox* in L1: one 64-byte slot per kind of message and sender, holding a value and a tag that names the round. (A NoC transfer needs the same 64-byte alignment at both ends, which is why a slot is 64 bytes.)
+Every core runs the same program, so every core's CBs are at the same L1 addresses. A core can therefore write straight into a peer's buffer without asking for the address. As built, the messages go into a *mailbox* in L1: one 64-byte slot per kind of message and sender, holding a value and a tag that names the round. (A NoC transfer needs the same 64-byte alignment at both ends, which is why a slot is 64 bytes.) The mailbox has its own document, `mailbox.pdf`: the layout, the tag, and the cases that went wrong.
 
 == What communication costs
 
@@ -826,6 +826,63 @@ A batch of M = 352 is 11 tile rows, and a width of 320 or 640 is 10 or 20 tile c
 )
 
 A table activation is a loop on the pack RISC-V over every output byte, by far the slowest stage on one core. On a grid each core runs it on its own slice only, so the gain is larger than for ReLU. The softmax gains less because it is only divided by the four grid rows.
+
+= Problems that occurred and what the audit fixed <audit>
+
+The grid program was reviewed on 2026-12-04 (audit round 7; the full record is in `tt-zkml/docs/audit.md`, section 14). Three reviewers worked independently: one read the kernels, one the host code, one ran experiments on the device. In isolation the program was right: about 3,000 grid runs against one core, no difference and no hang. The problems were at the edges: what an *earlier* program leaves behind, very deep networks, and the host's cache. Every fix has a test that fails without it.
+
+== Wrong results
+
+#tbl((auto, 1fr, 1fr),
+  [*Problem*], [*What happened*], [*Fix*],
+  [Stale mailbox words],
+  [A message was recognised by a tag that was the same in every run. L1 is not cleared between programs, so a word left by an earlier program (its last message, the slots of an aborted run, or tensor data with the same bits) was taken for the message of a peer. A core then requantized with the scaler of another network: a complete, wrong output, no error. Reproduced: 15 of 20, 13 of 20 and 10 of 10 runs wrong in three constructions.],
+  [Every tag carries an 18-bit *nonce* of the launch, new for every call (also on a program-cache hit). The kernel clears the tags of its slots and of its transmit words when it ends. After the fix 0 wrong, also across processes.],
+  [The output ring after it wraps],
+  [With a column split the slice of every layer goes through the 8-page ring `c_out`. Compute and writer both assumed that every layer starts at page 0 of the ring. That only holds when every slice has a tile count that divides 8: with layers of different widths the layer after the wrap was garbage. Found by the benchmark of deep networks, before the review; the earlier checks used square networks.],
+  [The position in the ring is carried from layer to layer in both kernels.],
+  [The grid was not in the cache key],
+  [The grid the operation chooses (or `ZKML_NETWORK_GRID`) was decided inside the device operation, after the program cache had been asked. The first program built for a shape was reused whatever grid a later call wanted.],
+  [The grid is resolved before the launch and is part of the attributes, so of the key.],
+  [Weights in different memory],
+  [Weights partly in L1 and partly in DRAM were accepted and all read as one type.],
+  [Refused with an error.],
+)
+
+== Hangs
+
+#tbl((auto, 1fr, 1fr),
+  [*Problem*], [*What happened*], [*Fix*],
+  [Layer 256],
+  [`wait_front(n)` on the accumulator buffer compares n with a 16-bit count of all pages _ever_ pushed, not of the pages that are there. From the second layer on the sweep therefore did not wait at all (no wrong result was seen from that in any check), and when the count wrapped at 65,536 pages it waited for ever: layer 256 with a 256-page buffer. This is in the one-core kernel too.],
+  [`rebase_front` before the sweeps of each layer sets the reference of the count to the pages pushed before the layer. 256 layers run on one core and on a grid.],
+  [The poll and the L1 cache],
+  [The writer waited for a message with a bare loop on the tag word. Another core writes that word over the NoC, which the RISC-V's data cache does not see. Not observed to fail; it rested on the cached line being evicted.],
+  [`invalidate_l1_cache()` before every read of a slot, and before reading the scaler tile the packer wrote.],
+)
+
+== Hazards closed without a reproduction
+
+- *Store, then send.* The NoC reads a message out of L1; the store that put it there may not have reached L1 yet. The kernel now reads the words back before it asks the NoC.
+- *One transmit word for all messages.* A next message could be written while the NoC was still reading the previous one. Now there is a transmit word per kind and bank.
+
+== Host
+
+- *Reading the results back* read the device once per layer and per element. Now once per tensor (`scaler_values()`, `acc_raw_all()`).
+- *A grid from the environment or the attributes* was not bounded. Now each side must be 1 to 16, or 0 x 0 for "choose".
+- *`network_grid()`*, which only reports the choice, built the table bank on the device as a side effect. It does not any more.
+
+== What the fixes cost
+
+_Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.5 % on 4 x 16 cores (128 x 512, 32 layers: 366.7 us against 354.4 us), +0.3 % to +1.0 % on 1 x 16, 8 x 1 and 2 x 2. The cost is in the writer's wait loops, so it grows with the number of peers. The nonce and `rebase_front` cost nothing that can be measured.
+
+== Not fixed
+
++ *Popping after "flushed".* The kernels free a page of a buffer after `noc_async_writes_flushed()`, as tt-metal's own kernels do. That the NoC has read the source by then is a convention, not something this code proves.
++ *More than 11 grid rows* cannot be placed on this card (11 x 10 worker cores) and are refused, although the mailbox allows 16.
++ *The size of the kernel configuration* (run-time arguments of a deep network on a large grid) is not checked here; tt-metal fails when it builds the program.
++ *A peer that never answers* still hangs the whole operation: the poll has no timeout.
++ *The nonce is not a protection against an adversary*, only against leftovers. The proof does not depend on the grid, so this is a question of correct results from a trusted device, not of soundness.
 
 = What is still open
 
