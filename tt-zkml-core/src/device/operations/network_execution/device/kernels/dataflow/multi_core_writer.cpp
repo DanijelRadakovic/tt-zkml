@@ -152,6 +152,7 @@ void kernel_main() {
     }
 
     bool exchanged = false;  // the output of the previous layer went through the exchange: this core pushes the activation buffer
+    uint32_t ring_pos = 0;  // where the ring c_out is: see step 3
     for (uint32_t l = 0; l < LAYERS; l++) {
         const uint32_t Nt = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * l);
         const uint32_t nt_off = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * l + 1);
@@ -210,7 +211,9 @@ void kernel_main() {
         if (to_dram || exchange) {
             DeviceZoneScopedN("SLICE");
             const uint32_t next = act_addr[(l + 1) & 1] + c0 * mt * u8_tile;  // layer l reads act[l & 1] and writes the other
-            uint32_t i = 0, j = 0, pos = 0;
+            // `pos` is the page of the ring its read pointer is at. It carries over from layer to layer (`ring_pos`): the slices of layers of
+            // different widths have different numbers of tiles, so a layer may start in the middle of the ring.
+            uint32_t i = 0, j = 0, pos = ring_pos;
             for (uint32_t done = 0; done < tiles;) {
                 uint32_t n = tiles - done < 4 ? tiles - done : 4;
                 n = n < mc::out_ring_pages - pos ? n : mc::out_ring_pages - pos;
@@ -241,6 +244,7 @@ void kernel_main() {
                     pos = 0;
                 }
             }
+            ring_pos = pos;
         }
         // 4. the accumulator: tile j * mt + i of the slice is page (row * mt + i) * total_nt + nt_off + c0 + j of the packed tensor
         {

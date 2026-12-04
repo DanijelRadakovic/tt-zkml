@@ -68,7 +68,8 @@ struct NetworkResult {
  * interleaved, on device; `N_l` a multiple of 32; `K_l <= 66560`. L is at most 32 (one kernel loops over the layers; the limit
  * is the run-time arguments of the kernels).
  * @param activations one per layer. ReLU is applied to the integer accumulator before the requantization; a table activation to the requantized
- * value (the exponent of the scaler is still chosen from the raw accumulator).
+ * value. The scaler of the requantization of a layer is the largest `2^k` with `max |acc| * 2^k <= 127` over the RAW accumulators, for every
+ * activation (also ReLU: not over `max(0, acc)`), which is how the proof of an execution defines it.
  * @param output_memory_config Memory config of all outputs. Defaults to the one of `x`.
  * @param leaky_slopes `leaky_slopes[l]` is the slope of layer l if it is a leaky ReLU (in [0, 1]); ignored for the other layers. May be empty if no
  * layer is one.

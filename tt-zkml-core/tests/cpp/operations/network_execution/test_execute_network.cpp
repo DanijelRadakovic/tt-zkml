@@ -85,9 +85,10 @@ NetModel host_model(
                 acc[i * N + j] = static_cast<int32_t>(acts[l] == Activation::ReLU ? std::max<int64_t>(sum, 0) : sum);
             }
         }
-        // The requantization in integers: k = the largest with A * 2^k <= 127, round half to even.
+        // The requantization in integers: k = the largest with A * 2^k <= 127, round half to even. A is the largest magnitude of the RAW
+        // accumulators, also for a ReLU layer (the proof of an execution defines the scaler that way for every activation).
         int64_t A = 0;
-        for (int32_t v : acc) {
+        for (int32_t v : lm.acc_raw) {
             A = std::max<int64_t>(A, std::llabs(v));
         }
         int32_t ko = 127;
@@ -895,4 +896,60 @@ TEST_F(ExecuteNetwork, GridMatchesOneCore) {
     EXPECT_EQ(64u / 32 % chosen.cols, 0u);
     const auto automatic = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank);
     EXPECT_EQ(automatic.out.to_vector<uint8_t>(), out);
+}
+
+// The output ring of a core keeps its position from layer to layer. With a column split every layer goes through it, and when the slices of
+// the layers have different numbers of tiles (layers of different widths: 1, 2, 1, 2, ... tiles here), or a number that does not divide the
+// ring (3 tiles), a layer starts in the middle of the ring and a later one reaches its end with a block that must be cut there. Square
+// networks with 1, 2, 4 or 8 tiles per slice never do, which is why this was wrong at first: the output of the layer after the wrap was
+// garbage (found by benchmarks/nn_network_deep, whose CPU network is compared with the device bit for bit). Also more than 32 layers.
+TEST_F(ExecuteNetwork, GridWithChangingWidthsMatchesOneCore) {
+    using zkml::prim::NetworkGrid;
+    struct Case {
+        uint32_t M, K;
+        std::vector<uint32_t> cycle;
+        uint32_t layers;
+        std::vector<NetworkGrid> grids;
+    };
+    const std::vector<Case> cases = {
+        {128, 256, {128, 256}, 9, {NetworkGrid{4, 4}, NetworkGrid{2, 4}, NetworkGrid{4, 2}, NetworkGrid{1, 4}}},  // 1, 2, 1, 2 tiles on 4 x 4
+        {96, 96, {96}, 9, {NetworkGrid{1, 3}, NetworkGrid{3, 1}}},                                                 // 3 tiles per slice on 1 x 3
+        {96, 192, {96, 288, 192}, 10, {NetworkGrid{3, 3}}},
+        {64, 64, {128, 64}, 40, {NetworkGrid{2, 2}, NetworkGrid{1, 2}}},                                           // 40 layers
+    };
+    const std::vector<Activation> cycle_acts = {
+        Activation::ReLU, Activation::Sigmoid, Activation::None, Activation::Swish, Activation::LeakyReLU, Activation::Tanh, Activation::Gelu};
+    for (const auto& c : cases) {
+        std::vector<uint32_t> Ns;
+        std::vector<Activation> acts;
+        for (uint32_t l = 0; l < c.layers; l++) {
+            Ns.push_back(c.cycle[l % c.cycle.size()]);
+            acts.push_back(cycle_acts[l % cycle_acts.size()]);
+        }
+        const std::vector<float> slopes(c.layers, 0.125f);
+        const auto ws = make_weights(c.K, Ns, 8800);
+        Tensor tx = to_device(uniform(static_cast<size_t>(c.M) * c.K, 88, -2.f, 2.f), c.M, c.K);
+        std::vector<Tensor> tws;
+        uint32_t k = c.K;
+        for (size_t l = 0; l < Ns.size(); l++) {
+            tws.push_back(to_device(ws[l], k, Ns[l]));
+            k = Ns[l];
+        }
+        const auto bank = zkml::prim::make_activation_bank(dev(), acts, slopes);
+        const auto one = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, NetworkGrid{1, 1});
+        const auto out = one.out.to_vector<uint8_t>();
+        const auto acc = one.acc.to_vector<uint32_t>();
+        for (const NetworkGrid grid : c.grids) {
+            SCOPED_TRACE(
+                std::to_string(c.M) + " x " + std::to_string(c.K) + ", " + std::to_string(c.layers) + " layers on " + std::to_string(grid.rows) +
+                " x " + std::to_string(grid.cols) + " cores");
+            const auto got = zkml::prim::execute_network(tx, tws, acts, std::nullopt, slopes, bank, grid);
+            EXPECT_EQ(got.out.to_vector<uint8_t>(), out);
+            EXPECT_EQ(got.acc.to_vector<uint32_t>(), acc);
+            for (uint32_t l = 0; l < c.layers; l++) {
+                EXPECT_EQ(got.scaler_w(l), one.scaler_w(l));
+                EXPECT_EQ(got.scaler_out(l), one.scaler_out(l));
+            }
+        }
+    }
 }

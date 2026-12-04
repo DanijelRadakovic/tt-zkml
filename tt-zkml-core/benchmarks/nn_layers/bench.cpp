@@ -228,7 +228,7 @@ void run_layer(
                 row[j] = a;
             }
             for (size_t j2 = 0; j2 < N; j2++) {
-                const int32_t v = relu ? std::max(row[j2], 0) : std::abs(row[j2]);
+                const int32_t v = std::abs(row[j2]);  // the raw accumulator, also under a ReLU
                 m = std::max(m, v);
             }
         }

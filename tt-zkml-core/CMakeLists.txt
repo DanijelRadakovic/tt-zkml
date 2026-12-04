@@ -146,6 +146,24 @@ target_link_libraries(zkml_nn_network_multicore_bench PRIVATE zkml_ops Threads::
 target_compile_options(zkml_nn_network_multicore_bench PRIVATE -O3 -march=native -fno-math-errno)
 target_compile_definitions(zkml_nn_network_multicore_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
+# Deep networks of any shape and activation: the best CPU setup of an AVX-512 VNNI machine against the device on the grid the operation
+# chooses; see benchmarks/nn_network_deep/README.md. Only built where the compiler targets such a CPU (-march=native).
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-march=native")
+check_cxx_source_compiles("
+#if !defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512VNNI__) || !defined(__AVX512VBMI__)
+#error no
+#endif
+int main() { return 0; }" ZKML_HOST_HAS_AVX512_VNNI)
+unset(CMAKE_REQUIRED_FLAGS)
+if(ZKML_HOST_HAS_AVX512_VNNI)
+    add_executable(zkml_nn_deep_bench benchmarks/nn_network_deep/bench.cpp)
+    target_include_directories(zkml_nn_deep_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(zkml_nn_deep_bench PRIVATE zkml_ops Threads::Threads)
+    target_compile_options(zkml_nn_deep_bench PRIVATE -O3 -march=native -fno-math-errno)
+    target_compile_definitions(zkml_nn_deep_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+endif()
+
 # API documentation from the Doxygen comments in src/: `cmake --build .build/default --target docs`,
 # output in <build dir>/docs/html/index.html. Optional: the target exists only if Doxygen is installed.
 # Graphviz (dot) adds include and call graphs when it is installed.

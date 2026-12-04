@@ -66,6 +66,9 @@ constexpr bool AGREE_Q = R * C > 1;  // the core sees only its part of the accum
 constexpr bool EXCHANGE = C > 1 || get_compile_time_arg_val(10) == 1;
 constexpr uint32_t ARGS_PER_LAYER = 7;
 
+// The page of the ring `c_out` its write pointer is at: the tiles pushed to it so far, modulo its size (the same on the three RISC-Vs).
+static uint32_t ring_pos = 0;
+
 ALWI void push_padding(uint32_t cb, uint32_t pad) {
     if (pad != 0) {
         CircularBuffer c(cb);
@@ -193,10 +196,17 @@ ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y
         const bool ring = EXCHANGE || last;
         const uint32_t cb_out = ring ? mc::c_out : cb_next;
         const uint32_t pages = ring ? mc::out_ring_pages : CAP_ACT;
+        // The ring is used by every layer that goes through it and keeps its position from one to the next: when the slices of the layers
+        // have different numbers of tiles (layers of different widths), or a number that does not divide the ring, a layer starts in the
+        // middle of the ring. The sweep is told where, so that no block runs across the end.
+        const uint32_t start = ring ? ring_pos : 0;
         if (y.relu) {
-            quant_pass_rt<true, true, true, true>(mc::c_acc, cb_out, mt * nt, pages);
+            quant_pass_rt<true, true, true, true>(mc::c_acc, cb_out, mt * nt, pages, start);
         } else {
-            quant_pass_rt<true, false, true, true, true>(mc::c_acc, cb_out, mt * nt, pages);  // with the table of the layer, if any
+            quant_pass_rt<true, false, true, true, true>(mc::c_acc, cb_out, mt * nt, pages, start);  // with the table of the layer, if any
+        }
+        if (ring) {
+            ring_pos = (ring_pos + mt * nt) % mc::out_ring_pages;
         }
         if (!ring) {
             push_padding(cb_next, CAP_ACT - mt * nt);

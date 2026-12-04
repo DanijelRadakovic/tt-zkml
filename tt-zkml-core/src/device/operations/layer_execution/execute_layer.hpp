@@ -48,7 +48,8 @@ enum class Activation : uint32_t {
  *
  * @param x `[M, K]`, FLOAT32 or BFLOAT16, TILE layout, interleaved, on device; finite values; `M`, `K` multiples of 32.
  * @param w `[K, N]`, same dtype as `x`, TILE layout, interleaved, on device; finite values; `N` a multiple of 32.
- * @param activation Applied to the accumulator before the requantization.
+ * @param activation Applied to the accumulator before the requantization. The scaler of the requantization is chosen from the raw
+ * accumulator (`max |acc|`), also with a ReLU.
  * @param output_memory_config Memory config of all outputs. Defaults to the one of `x`.
  * @return `(out, acc, scaler_x, scaler_w, scaler_out)`:
  *         - `out`: `[M, N]`, UINT8 tensor of TILE layout holding the sign-magnitude int8 bytes (bit 7 = sign, bits 0..6

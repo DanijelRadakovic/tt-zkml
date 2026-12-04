@@ -44,6 +44,30 @@ fn main() {
     forged_traces(&net, &trace);
     forged_activations(&net, &proof);
     println!("mixed activations: ok");
+    // ReLU layers whose most negative accumulator is larger in magnitude than the largest positive one: the scaler of the requantization is
+    // the one of the raw accumulators (the constraints bound every raw accumulator by it), not of max(0, acc). Until 2026-12 the device used
+    // max(0, acc) for a ReLU layer, and such a run could not be proven. With weights that are mostly negative the layers after the first
+    // ReLU (whose inputs are not negative) have mostly negative accumulators.
+    let mut dominated = 0;
+    for (dims, batch, dtype, seed) in [(vec![64, 128, 64, 32], 32, Dtype::F32, 41), (vec![32, 96, 96, 64, 32], 64, Dtype::Bf16, 42), (vec![64, 64, 64], 32, Dtype::F32, 43)] {
+        let mut net = Network::with_activations(dtype, &dims, &vec![Relu; dims.len() - 1], batch, seed);
+        net.model.weights.iter_mut().for_each(|w| w.iter_mut().for_each(|v| *v = *v * 0.625 - 0.375)); // in [-1, 0.25)
+        // (prove and verify only: the accuracy against the float network is poor here by construction, the few positive accumulators get
+        // few of the 7 bits)
+        let trace = net.run(&device);
+        let proof = proof::prove(&net.model, &net.input, &trace).unwrap();
+        assert_eq!(proof.output, trace.output_values());
+        proof::verify(&proof, &net.public()).unwrap();
+        for layer in &trace.layers {
+            let acc = layer.acc_values();
+            let (top, bottom) = (*acc.iter().max().unwrap() as i64, -(*acc.iter().min().unwrap() as i64));
+            // the exponent of 2^k for a magnitude: the two rules give different scalers when these differ
+            let k = |a: i64| tt_zkml::air::spec::choose_ko(&[a.max(0) as i32]);
+            dominated += (bottom > top && k(bottom) != k(top)) as usize;
+        }
+    }
+    assert!(dominated >= 2, "the networks do not have ReLU layers where the two rules differ ({dominated})");
+    println!("ReLU layers with a dominant negative accumulator ({dominated} layers where max(0, acc) would give another scaler): ok");
     // The softmax: as the output of the network for several numbers of classes and batch sizes (one and several tiles of a row, several bands of
     // the batch), after other activations, and inside the network; in both float formats.
     for (dims, acts, batch, dtype) in [

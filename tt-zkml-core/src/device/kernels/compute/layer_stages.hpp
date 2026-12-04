@@ -123,8 +123,10 @@ ALWI void pack_reconfig_int8_view(uint32_t cb_out) {
 // its bytes go through the UInt8 packer. `int8_pack_view`: cb_out is a UInt8 buffer written with the Int8 packer (see
 // pack_reconfig_int8_view); false: cb_out is an Int8 buffer. `lut`: the table activation selected on the pack RISC-V (act_lut.hpp), if any, is
 // applied to every packed block before it is pushed.
+// `out_start`: the page of the ring `cb_out` the pass starts at (its write pointer), when earlier passes have pushed to the ring and it is not
+// back at its start: a block must not run across the end of the ring, and only the caller knows where the ring is.
 template <bool acc_in = false, bool relu = false, bool int8_pack_view = false, bool acc_float = false, bool lut = false>
-ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_t out_pages) {
+ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_t out_pages, uint32_t out_start = 0) {
     CircularBuffer in(cb_in), out(cb_out);
     reconfig_data_format_srca(cb_in);
     if constexpr (acc_in && acc_float) {
@@ -143,6 +145,9 @@ ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_
         pack_relu_config(ReluConfig::zero());  // the packer zeroes negative (sign-magnitude sign bit) values: the ReLU is free
     }
     zkml::common::RingCursor in_ring(tiles), out_ring(out_pages);
+    if (out_start != 0) {
+        out_ring.advance(out_start);
+    }
     zkml::common::DstBlockMediator blocks(DST_TILES, tiles, in_ring, out_ring);
     while (const uint32_t n = blocks.next()) {
         in.wait_front(blocks.done() + n);
@@ -259,7 +264,7 @@ ALWI void reconfig_int8_view(uint32_t cb_srca, uint32_t cb_srcb) {
 
 // The int8 matmul: x [Mt, Kt] times w [Kt, Nt] tiles, both resident quantized buffers, into the int32 accumulator
 // `cb_acc` (blocks of up to DST_TILES output tiles; pushed to cb_acc as they are packed). The SFPU sweep after each
-// block folds the integer absmax of the activated accumulator into LReg7 (the tile itself is untouched: the raw
+// block folds the integer absmax of the raw accumulator (also under a ReLU) into LReg7 (the tile itself is untouched: the raw
 // sign-magnitude bits are packed). `int8_view`: the buffers are UInt8 buffers, so the source registers are configured
 // for Int8 by hand; false: Int8 buffers.
 template <bool relu, bool int8_view>

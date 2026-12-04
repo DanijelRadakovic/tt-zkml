@@ -240,7 +240,7 @@ void run_network(
                     row[j] = a;
                 }
                 for (size_t j2 = 0; j2 < W; j2++) {
-                    m = std::max(m, relu ? std::max(row[j2], 0) : std::abs(row[j2]));
+                    m = std::max(m, std::abs(row[j2]));  // the raw accumulator, also under a ReLU
                 }
             }
             s.part_i[t] = m;
@@ -459,7 +459,7 @@ void vnni_network(
                 for (size_t i = 0; i < kRows; i++) {
                     const __m512i v = _mm512_sub_epi32(acc[i], corr);
                     _mm512_storeu_si512(&s.acc[(m0 + i) * W + cb * 16], v);
-                    vmax = _mm512_max_epi32(vmax, relu ? _mm512_max_epi32(v, _mm512_setzero_si512()) : _mm512_abs_epi32(v));
+                    vmax = _mm512_max_epi32(vmax, _mm512_abs_epi32(v));  // the raw accumulator, also under a ReLU
                 }
             }
             s.part_i[t] = _mm512_reduce_max_epi32(vmax);

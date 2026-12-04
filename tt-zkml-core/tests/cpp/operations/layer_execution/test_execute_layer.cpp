@@ -62,9 +62,10 @@ Model host_model(
             m.acc[i * N + j] = static_cast<int32_t>(sum);
         }
     }
-    // The requantization in integers: k = the largest with A * 2^k <= 127, round half to even.
+    // The requantization in integers: k = the largest with A * 2^k <= 127, round half to even. A is the largest magnitude of the RAW
+    // accumulators, also with a ReLU.
     int64_t A = 0;
-    for (int32_t v : m.acc) {
+    for (int32_t v : m.acc_raw) {
         A = std::max<int64_t>(A, std::llabs(v));
     }
     int32_t ko = 127;

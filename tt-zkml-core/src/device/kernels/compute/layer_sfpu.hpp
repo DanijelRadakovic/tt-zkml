@@ -6,8 +6,8 @@
 // element, and the accumulator stays in the FPU's own format, sign-magnitude (bit 31 = sign, bits 0..30 = magnitude),
 // from the matmul to the `acc` output.
 //
-//   acc_absmax_tile<RELU>(idst)    after the matmul, per output block: folds the magnitude of the activated accumulator
-//                                  (|acc|, or max(0, acc) with ReLU) into LReg7, as an integer max. The tile is not
+//   acc_absmax_tile<RELU>(idst)    after the matmul, per output block: folds the magnitude |acc| of the RAW accumulator into
+//                                  LReg7, as an integer max, whatever the activation (see acc_absmax_face). The tile is not
 //                                  modified, so the packer writes the raw sign-magnitude bits to L1 (the `acc` output).
 //   acc_absmax_to_scaler(idst)     reduces LReg7 to the tensor absmax A, computes the requantization exponent
 //                                  k = the largest integer with A * 2^k <= 127 and writes the fp32 scaler 2^k into
@@ -47,11 +47,17 @@ constexpr uint32_t MAG_MASK = 0x7FFFFFFF;
 
 // The running max is kept in LReg7 and updated by SFPSWAP (mod1 = 9: VD = max, VC = min; the lane config
 // EXCHANGE_SRCB_SRCC and ENABLE_DEST_INDEX must stay clear, see tt-isa-documentation SFPSWAP.md), which compares
-// sign-magnitude, so with ReLU a negative accumulator never wins against the running max (>= 0): no masking at all, 2
-// instructions per 4 rows x 8 lanes. Without ReLU the sign bit is cleared first (3).
+// sign-magnitude; the sign bit is cleared first, so the max is over |acc|: 3 instructions per 4 rows x 8 lanes.
+//
+// The scaler of the requantization is the one of the RAW accumulators also for a ReLU layer (`RELU` no longer changes anything here).
+// Until 2026-12 a ReLU layer skipped the masking, which folds max(0, acc): a negative accumulator never wins against a running max
+// >= 0. That gives one more bit of resolution when the most negative accumulator is larger in magnitude than the largest positive one,
+// but the proof of an execution (the Rust witness check and the constraints of tt-zkml) defines the scaler by the raw accumulators, for
+// every activation, and bounds every raw accumulator by it: a device run with the other scaler could not be proven.
 template <bool RELU, int ITERATIONS = 8>
 inline void acc_absmax_face() {
-    if constexpr (!RELU) {
+    constexpr bool mask_sign = true;  // RELU or not
+    if constexpr (mask_sign) {
         ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG3, MAG_MASK);
     }
 #pragma GCC unroll 8
@@ -61,7 +67,7 @@ inline void acc_absmax_face() {
             InstrModLoadStore::INT32_2S_COMP,
             ADDR_MOD_7,
             2 * d);  // raw sign-magnitude, the tile unchanged
-        if constexpr (!RELU) {
+        if constexpr (mask_sign) {
             TTI_SFPAND(0, p_sfpu::LREG3, p_sfpu::LREG0, 0);
         }
         TTI_SFPSWAP(0, p_sfpu::LREG0, SCALE_LREG_ID, sfpi::SFPSWAP_MOD1_VEC_MAX_MIN);
