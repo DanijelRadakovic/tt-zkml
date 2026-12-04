@@ -161,12 +161,14 @@ Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
     t.in_features = in;
     t.widths = r.widths;
     t.output = r.out.to_vector<uint8_t>();
-    t.scaler_x = r.scaler_x();
+    // one read of the scalers and one of the accumulators, whatever the number of layers
+    const auto scalers = r.scaler_values();
+    t.acc = r.acc_raw_all();
+    t.scaler_x = scalers.at(0);
     int64_t e = std::ilogb(t.scaler_x);
     for (uint32_t l = 0; l < r.layers(); l++) {
-        t.scaler_w.push_back(r.scaler_w(l));
-        t.scaler_out.push_back(r.scaler_out(l));
-        t.acc.push_back(r.acc_raw(l));
+        t.scaler_w.push_back(scalers.at(1 + l));
+        t.scaler_out.push_back(scalers.at(1 + r.layers() + l));
         const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
         e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_output_exponent
                                                               : e + std::ilogb(t.scaler_w.back()) + std::ilogb(t.scaler_out.back());

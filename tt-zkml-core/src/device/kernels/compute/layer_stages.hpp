@@ -246,6 +246,15 @@ ALWI void requant_softmax_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t Mt, 
     }
 }
 
+// A buffer whose pages the unpack RISC-V reads but another RISC-V pops (the accumulator: the writer pops it) never advances this RISC-V's
+// count of popped pages, so `wait_front(n)` compares `n` with every page ever pushed: from the second layer on it does not wait at all, and
+// once the 16-bit count of pushed pages wraps it waits for ever (a hang at layer 256 with a 256-page buffer; audit round 7). Before the
+// sweeps of a layer the kernel says how many pages had been pushed before the layer (`pushed`, the layers so far times the capacity of the
+// buffer): the waits of the layer then count from there, modulo 2^16.
+ALWI void rebase_front(uint32_t cb, uint32_t pushed) {
+    UNPACK((get_local_cb_interface(cb).tiles_acked = static_cast<uint16_t>(pushed)));
+}
+
 // The unpacker treats a UInt8 buffer as unsigned (SrcAUnsigned) and the data as plain bytes, but the quantizer wrote
 // sign-magnitude bytes, which is what the FPU's Int8 format is. So srcA and srcB are configured for Int8 by hand, with
 // the geometry of the buffers: the same registers `reconfig_data_format` writes for an Int8 buffer, which also enables

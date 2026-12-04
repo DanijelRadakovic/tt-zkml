@@ -6,8 +6,10 @@
 // core. A core's place in the grid is in the run-time arguments of its reader and writer.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -30,6 +32,19 @@ namespace n = zkml::network;
 namespace mc = zkml::network::mc;
 
 namespace zkml::operations::network_execution {
+
+namespace {
+
+constexpr uint32_t writer_nonce_arg = 6;
+
+// The nonce of a launch for the tags of the mailbox (multi_core_layout.hpp): never 0, different from launch to launch (a random start per
+// process, then a counter), the same on every core of the launch.
+uint32_t next_mail_nonce() {
+    static std::atomic<uint32_t> counter{std::random_device{}()};
+    return counter.fetch_add(1, std::memory_order_relaxed) % ((1u << zkml::network::mc::mail_nonce_bits) - 1) + 1;
+}
+
+}  // namespace
 
 namespace {
 constexpr uint32_t reader_args_fixed = 4;  // x address, first tile row, grid column, address of the lookup tables
@@ -143,6 +158,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
             {plan.Kt[l], plan.Nt[l], plan.relu[l], plan.lut.base[l], plan.lut.count[l], plan.lut.fixed[l], plan.lut.softmax[l]});
     }
     auto noc_of = [&](uint32_t r, uint32_t c) { return device->worker_core_from_logical_core(grid.core(r, c)); };
+    const uint32_t nonce = next_mail_nonce();  // one for the launch: every core tags its messages with it
     for (uint32_t r = 0; r < R; r++) {
         for (uint32_t c = 0; c < C; c++) {
             const CoreCoord core = grid.core(r, c);
@@ -160,7 +176,8 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
                 outputs[ExecuteNetworkOperation::acc_index()].buffer()->address(),
                 r,
                 c,
-                plan.total_nt};
+                plan.total_nt,
+                nonce};
             for (uint32_t l = 0; l < L; l++) {
                 wa.insert(wa.end(), {plan.Nt[l], plan.nt_off[l], plan.lut.softmax[l]});
             }
@@ -185,7 +202,9 @@ void ExecuteNetworkOperation::MultiCore::override_runtime_arguments(
     tensor_return_value_t& outputs) {
     auto& program = cached_program.program;
     const auto& shared = cached_program.shared_variables;
-    // Shapes, dtypes and the grid are part of the cache key; only the addresses move.
+    // Shapes, dtypes and the grid (execute_network resolves it into the attributes) are part of the cache key; the addresses move, and
+    // every launch has its own mailbox nonce.
+    const uint32_t nonce = next_mail_nonce();
     for (const auto& core : shared.cores) {
         auto& reader_args = GetRuntimeArgs(program, shared.reader_id, core);
         reader_args[0] = tensor_args.x.buffer()->address();
@@ -199,6 +218,7 @@ void ExecuteNetworkOperation::MultiCore::override_runtime_arguments(
         writer_args[0] = outputs[ExecuteNetworkOperation::out_index()].buffer()->address();
         writer_args[1] = outputs[ExecuteNetworkOperation::scalers_index()].buffer()->address();
         writer_args[2] = outputs[ExecuteNetworkOperation::acc_index()].buffer()->address();
+        writer_args[writer_nonce_arg] = nonce;
     }
 }
 

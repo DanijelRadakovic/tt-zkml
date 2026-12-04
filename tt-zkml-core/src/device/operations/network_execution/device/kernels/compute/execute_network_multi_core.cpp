@@ -186,6 +186,7 @@ ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y
     }
     {
         DeviceZoneScopedN("REQUANT");
+        rebase_front(mc::c_acc, l * CAP_ACC);  // the sweep waits for the pages of this layer, not of all layers so far
         pack_requant_scaler_rt<true, true>(mc::c_acc, mc::c_scale_out);
         CircularBuffer(mc::c_scale_out).push_back(1);
         if constexpr (AGREE_Q) {

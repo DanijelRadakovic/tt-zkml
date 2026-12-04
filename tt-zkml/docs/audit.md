@@ -600,3 +600,48 @@ Device:
 * Cost is unchanged: 15 columns per class per row of the batch (a 1024-class softmax alone is a 12 MB proof), and about 70 ns per element on the
   device, one division each (a reciprocal per row would remove most of it).
 
+
+## 14. Round 7: the multi-core execution
+
+The grid of cores of `execute_network` (R x C: rows of the batch times columns of the output, a mailbox in L1 for the agreement on the scalers
+and the exchange of the activations) was reviewed by three independent reviewers (kernels, host, device experiments), each given the code and
+questions, not conclusions. Nothing of the circuit changed: the grid must give the bytes, accumulators and scalers of one core, and the statement
+that is proven is the same.
+
+### 14.1 Result
+
+| id | where | finding | state |
+| --- | --- | --- | --- |
+| R7-1 | writer, mailbox | A slot of the mailbox was recognised by a tag made of the kind and the round only. The words an earlier grid program left in L1 (its own tags, or any data that looks like one) were taken as the answer of a peer: wrong scalers, silently wrong outputs. Reproduced before the fix: 15 of 20, 13 of 20 and 10 of 10 runs wrong in three constructions. | fixed: an 18-bit nonce per run in every tag (runtime argument, new for each run, also on a program-cache hit), and the slots are cleared at the end of the kernel |
+| R7-2 | compute, both kernels | `wait_front` on the accumulator buffer compares with a 16-bit count of all pages ever pushed: no wait from the second layer on, and a hang once the count wraps (layer 256 with a 256-page buffer). | fixed: `rebase_front` before the sweeps of each layer |
+| R7-3 | writer | A word was stored to L1 and sent over the NoC without reading it back; the poll of a slot did not invalidate the L1 cache; one transmit word was shared by all kinds. | fixed: read-back before the send, `invalidate_l1_cache()` in the poll, a transmit word per kind and bank |
+| R7-4 | host | The grid the operation chooses was not part of the key of the program cache: the first choice for a shape was reused whatever a later call (or `ZKML_NETWORK_GRID`) would choose. | fixed: the grid is resolved before `launch` and is an attribute |
+| R7-5 | host | Reading the scalers and accumulators back read the device once per layer and element. | fixed: `scaler_values()`, `acc_raw_all()`, one read |
+| R7-6 | host | Weights in different memory types (L1 and DRAM) were accepted and addressed as one type. | fixed: refused |
+| R7-7 | host | A grid from the environment or the attributes was not bounded (overflow in the products); `network_grid()` built a table bank as a side effect. | fixed: 1..16 each, or (0,0) for the choice of the operation; no side effect |
+| R7-8 | compute, writer | The position in the output ring was reset at each layer: garbage after the ring wraps when the widths change (found by the deep benchmark, before the review). | fixed: the position is carried across layers |
+
+### 14.2 The regression tests, and that they fail without the fix
+
+* `AnEarlierGridRunDoesNotLeakIntoTheNext` (R7-1): with the nonce switched off, 25 of 25 runs wrong; with it, 0. The reviewers' three
+  constructions and a fourth across processes (a new process and a new device after the first program): 0 wrong with the fix.
+* `TwoHundredFiftySixLayersWithAWideLastLayer` (R7-2): without `rebase_front` the test does not return (killed after 240 s, board reset).
+* `TheChosenGridIsPartOfTheCacheKey` (R7-4): fails without the two assignments.
+* `GridWithChangingWidthsMatchesOneCore` (R7-8).
+
+After the fixes: the 7 test binaries of the core, the 8 of the ABI, the Python tests and the Rust tests (with the device proofs) pass; the deep
+benchmark's check is bit-exact (output, accumulators, scalers) for 200 layers on the grids 2x2, 4x2, 8x2 and 2x1 with relu, softmax, gelu and no
+activation. The device reviewer ran about 3,000 grid runs against one core in isolation with no difference and no hang.
+
+### 14.3 Left open
+
+* The kernels pop a page after `noc_async_write_barrier` / "flushed", as tt-metal's own kernels do; that the source has been read by then rests
+  on that convention, not on a proof.
+* A grid of more than 11 rows cannot be placed on this card and is refused; the bound in the code is 16.
+* The size of the kernel configuration (runtime arguments of a deep network on a large grid) is not checked against tt-metal's budget by this
+  code; tt-metal fails at program creation.
+* The mailbox nonce has 18 bits and protects against leftovers, not against an adversary: the device is trusted by the host, and the proof does
+  not depend on the grid.
+* The softmax checks of the deep benchmark compare outputs that are mostly zero for wide layers (a flat row of many classes); the accumulators
+  and scalers are compared as well.
+* Not reviewed: grids on other cards, harvested rows other than this card's, two programs on the device at once, watcher and profiler builds.

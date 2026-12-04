@@ -49,7 +49,8 @@ struct NetworkPlan {
         const ttnn::Tensor& x,
         const std::vector<ttnn::Tensor>& weights,
         const std::vector<zkml::prim::Activation>& activations,
-        const std::optional<ttnn::Tensor>& lut_bank) {
+        const std::optional<ttnn::Tensor>& lut_bank,
+        bool need_bank = true) {
         namespace n = zkml::network;
         using tt::tt_metal::DataType;
         TT_FATAL(!weights.empty(), "execute_network: at least one weight tensor is needed");
@@ -79,6 +80,10 @@ struct NetworkPlan {
         check_tensor(x, "x");
         for (const auto& w : weights) {
             check_tensor(w, "a weight");
+            // the reader has one set of accessor arguments for all the weights
+            TT_FATAL(
+                w.memory_config().buffer_type() == weights.front().memory_config().buffer_type(),
+                "execute_network: all weights must be in the same kind of memory (DRAM or L1)");
         }
 
         NetworkPlan p;
@@ -127,7 +132,7 @@ struct NetworkPlan {
         }
         p.cap_qw = p.cap_w;
         p.lut = zkml::prim::LutLayout::make(activations);
-        if (p.lut.tables != 0) {
+        if (p.lut.tables != 0 && (need_bank || lut_bank.has_value())) {
             TT_FATAL(lut_bank.has_value(), "execute_network: the table activations need their lookup tables (see make_activation_bank)");
             const auto& t = *lut_bank;
             TT_FATAL(

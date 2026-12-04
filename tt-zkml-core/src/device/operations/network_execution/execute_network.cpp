@@ -17,7 +17,7 @@
 namespace zkml::prim {
 
 namespace {
-// Tile i of the scalers tensor holds the scaler in every element: the first element of the tile, row-major [32 * S, 32] -> index i * 32 * 32.
+// Tile i of the scalers tensor holds the scaler in its first element (on a grid only there): row-major [32 * S, 32] -> index i * 32 * 32.
 float scaler_tile(const ttnn::Tensor& scalers, uint32_t tile) {
     return scalers.to_vector<float>().at(static_cast<size_t>(tile) * 32 * 32);
 }
@@ -34,6 +34,29 @@ std::vector<uint32_t> NetworkResult::acc_raw(uint32_t l) const {
     std::vector<uint32_t> v(m * widths.at(l));
     for (size_t i = 0; i < m; i++) {
         std::copy_n(&all[i * total + off], widths[l], &v[i * widths[l]]);
+    }
+    return v;
+}
+std::vector<float> NetworkResult::scaler_values() const {
+    const auto all = scalers.to_vector<float>();
+    std::vector<float> v(1 + 2 * static_cast<size_t>(layers()));
+    for (size_t i = 0; i < v.size(); i++) {
+        v[i] = all.at(i * 32 * 32);
+    }
+    return v;
+}
+std::vector<std::vector<uint32_t>> NetworkResult::acc_raw_all() const {
+    const auto all = acc.to_vector<uint32_t>();
+    const size_t total = std::accumulate(widths.begin(), widths.end(), size_t{0});
+    const size_t m = all.size() / total;
+    std::vector<std::vector<uint32_t>> v;
+    size_t off = 0;
+    for (const uint32_t n : widths) {
+        v.emplace_back(m * n);
+        for (size_t i = 0; i < m; i++) {
+            std::copy_n(&all[i * total + off], n, &v.back()[i * n]);
+        }
+        off += n;
     }
     return v;
 }
@@ -65,14 +88,10 @@ std::optional<ActivationBank> make_activation_bank(
 
 NetworkGrid network_grid(const ttnn::Tensor& x, const std::vector<ttnn::Tensor>& weights, const std::vector<Activation>& activations) {
     using Op = zkml::operations::network_execution::ExecuteNetworkOperation;
-    // the lookup tables do not change the choice of the grid, only that they exist: a placeholder stands in for them
-    const LutLayout layout = LutLayout::make(activations);
-    std::optional<ttnn::Tensor> lut;
-    if (layout.tables != 0) {
-        lut = make_activation_bank(x.device(), activations, std::vector<float>(activations.size(), 0.01f))->tensor;
-    }
-    const auto [rows, cols] =
-        Op::grid_of(Op::operation_attributes_t{.activations = activations, .output_memory_config = x.memory_config()}, Op::tensor_args_t{x, weights, lut});
+    // the lookup tables do not change the choice of the grid, only the size of their buffer, which follows from the activations: none is
+    // needed to ask (and nothing is allocated or written on the device)
+    const auto [rows, cols] = Op::grid_of(
+        Op::operation_attributes_t{.activations = activations, .output_memory_config = x.memory_config()}, Op::tensor_args_t{x, weights, std::nullopt});
     return {rows, cols};
 }
 
@@ -92,7 +111,7 @@ NetworkResult execute_network(
         "execute_network: {} activations for {} layers",
         activations.size(),
         weights.size());
-    const auto attributes = Op::operation_attributes_t{
+    auto attributes = Op::operation_attributes_t{
         .activations = activations,
         .output_memory_config = output_memory_config.value_or(x.memory_config()),
         .grid_rows = grid.has_value() ? grid->rows : 0u,
@@ -107,7 +126,16 @@ NetworkResult execute_network(
     // program has read it before its memory can be written again (the same holds for any temporary input tensor).
     const std::optional<ActivationBank> bank = lut_bank.has_value() ? lut_bank : make_activation_bank(x.device(), activations, leaky_slopes);
     const std::optional<ttnn::Tensor> lut = bank.has_value() ? std::optional<ttnn::Tensor>(bank->tensor) : std::nullopt;
-    auto outputs = ttnn::device_operation::launch<Op>(attributes, Op::tensor_args_t{x, weights, lut});
+    const Op::tensor_args_t tensor_args{x, weights, lut};
+    // The grid is resolved here and goes into the attributes, which are the key of the program cache: the grid the operation chooses (from
+    // the shapes, the free L1 and, for tests, ZKML_NETWORK_GRID) is then part of the key like a grid the caller names. Chosen inside the
+    // device operation it was not, and the first choice for a shape was reused whatever a later call would have chosen (audit round 7).
+    if (!grid.has_value()) {
+        const auto [rows, cols] = Op::grid_of(attributes, tensor_args);
+        attributes.grid_rows = rows;
+        attributes.grid_cols = cols;
+    }
+    auto outputs = ttnn::device_operation::launch<Op>(attributes, tensor_args);
 
     NetworkResult result;
     result.out = outputs[Op::out_index()];

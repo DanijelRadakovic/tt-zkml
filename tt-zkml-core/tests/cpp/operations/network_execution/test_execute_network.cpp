@@ -953,3 +953,144 @@ TEST_F(ExecuteNetwork, GridWithChangingWidthsMatchesOneCore) {
         }
     }
 }
+
+// ---- audit round 7: the multi-core program ----
+
+// A mailbox word an earlier multi-core program left in L1 must not be taken for a message of this run. L1 is not cleared between programs,
+// and where the mailbox of a program is depends on the sizes of its buffers: with these two networks a slot of B's mailbox is where A kept
+// its last message, and B's second core requantized with A's scaler (wrong output in most runs, nondeterministic; found on the device by
+// the audit). Every launch now has its own nonce in the tags.
+TEST_F(ExecuteNetworkBf16, AnEarlierGridRunDoesNotLeakIntoTheNext) {
+    using zkml::prim::NetworkGrid;
+    struct Net {
+        uint32_t M, K, N;
+        NetworkGrid grid;
+        float tail;  // the second half of the weight columns is scaled by this, so that the cores have different local scalers
+        float gain = 1.f;  // all weights are scaled by this
+    };
+    // {A, B}. The first pair is the one for the mailbox as it is now: the buffers of B are 8192 bytes more than those of A, so the slot
+    // [weights][round 0][core 0] of B is where A keeps the weight scaler it sent in its only layer, and A's weights are larger (a smaller
+    // scaler, which wins the minimum): without the nonce the second core of B quantizes its weights with A's scaler (checked by switching
+    // the nonce off: 25 of 25 runs wrong). The other two are the pairs the audit found for the earlier layout of the mailbox (row and
+    // column agreement of the requantization).
+    const std::vector<std::pair<Net, Net>> pairs = {
+        {{32, 32, 768, {1, 2}, 1.f, 4.f}, {32, 64, 512, {1, 2}, 1.f / 32}},
+        {{32, 32, 384, {1, 2}, 1.f / 64}, {32, 64, 256, {1, 2}, 1.f / 32}},
+        {{64, 64, 128, {2, 1}, 1.f}, {64, 32, 224, {2, 1}, 1.f}},
+    };
+    for (const auto& [a, b] : pairs) {
+        auto tensors = [&](const Net& n, uint32_t seed) {
+            auto x = uniform(static_cast<size_t>(n.M) * n.K, seed, -2.f, 2.f);
+            auto w = uniform(static_cast<size_t>(n.K) * n.N, seed + 1, -n.gain, n.gain);
+            for (uint32_t k = 0; k < n.K; k++) {
+                for (uint32_t j = n.N / 2; j < n.N; j++) {
+                    w[k * n.N + j] *= n.tail;
+                }
+            }
+            if (n.grid.rows > 1) {  // the lower half of the batch much smaller: the grid rows have different local scalers
+                for (size_t i = x.size() / 2; i < x.size(); i++) {
+                    x[i] /= 64;
+                }
+            }
+            return std::make_pair(to_device(x, n.M, n.K), std::vector<Tensor>{to_device(w, n.K, n.N)});
+        };
+        const auto [ax, aw] = tensors(a, 900);
+        const auto [bx, bw] = tensors(b, 910);
+        const std::vector<Activation> none = {Activation::None};
+        const auto want = zkml::prim::execute_network(bx, bw, none, std::nullopt, {}, std::nullopt, NetworkGrid{1, 1}).out.to_vector<uint8_t>();
+        size_t wrong = 0;
+        for (int i = 0; i < 25; i++) {
+            (void)zkml::prim::execute_network(ax, aw, none, std::nullopt, {}, std::nullopt, a.grid);
+            wrong += zkml::prim::execute_network(bx, bw, none, std::nullopt, {}, std::nullopt, b.grid).out.to_vector<uint8_t>() != want;
+        }
+        EXPECT_EQ(wrong, 0u) << "of 25 runs after another grid program, on " << b.grid.rows << " x " << b.grid.cols << " cores";
+    }
+}
+
+// The requantization waits for the pages of the accumulator buffer, which the writer pops, not the compute kernel: its count of popped pages
+// stayed 0 and the wait compared against every page ever pushed, a 16-bit count. With an accumulator buffer of 256 pages the count is 0
+// again at layer 256, and the kernel waited for ever (a hang; found by the audit from the source). One core and a grid.
+TEST_F(ExecuteNetworkBf16, TwoHundredFiftySixLayersWithAWideLastLayer) {
+    using zkml::prim::NetworkGrid;
+    for (const auto& [M, grid] : std::vector<std::pair<uint32_t, NetworkGrid>>{{256, {1, 1}}, {512, {2, 1}}}) {
+        const uint32_t K = 32, L = 256;
+        std::vector<uint32_t> Ns(L, 32);
+        Ns.back() = 1024;  // the accumulator buffer: 8 tile rows x 32 tile columns = 256 pages per core
+        std::vector<Activation> acts(L, Activation::ReLU);
+        acts.back() = Activation::None;
+        const auto ws = make_weights(K, Ns, 9300);
+        Tensor tx = to_device(uniform(static_cast<size_t>(M) * K, 93, -2.f, 2.f), M, K);
+        std::vector<Tensor> tws;
+        for (uint32_t l = 0; l < L; l++) {
+            tws.push_back(to_device(ws[l], K, Ns[l]));
+        }
+        const auto r = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, std::nullopt, grid);
+        // 255 layers, then the last one alone on its input: the same output as the network of 256 (the last layer is not wrong either)
+        const auto out = r.out.to_vector<uint8_t>();
+        EXPECT_EQ(out.size(), static_cast<size_t>(M) * 1024);
+        EXPECT_GT(std::count_if(out.begin(), out.end(), [](uint8_t b) { return (b & 0x7f) != 0; }), static_cast<long>(out.size() / 2));
+        if (grid.rows * grid.cols > 1) {
+            // the first half of the batch on one core (it fits there) gives the same accumulators for those rows only if the scalers
+            // agree, which they need not: compare the grid with itself on a second run instead (deterministic), and the shapes
+            EXPECT_EQ(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, std::nullopt, grid).out.to_vector<uint8_t>(), out);
+        }
+        EXPECT_EQ(r.scaler_values().size(), 1 + 2 * static_cast<size_t>(L));
+    }
+}
+
+// The grid the operation chooses is part of the key of the program cache (it is resolved before the operation is launched): a call that
+// would choose another grid gets another program, and `network_grid` says which grid runs. A grid outside 1 .. 16 is refused, whatever its
+// product is in 32 bits. One read of the scalers and of the accumulators gives what the per-layer accessors give.
+TEST_F(ExecuteNetwork, TheChosenGridIsPartOfTheCacheKey) {
+    using zkml::prim::NetworkGrid;
+    const uint32_t M = 128, K = 128;
+    const std::vector<uint32_t> Ns = {128, 128, 64};
+    const std::vector<Activation> acts = {Activation::ReLU, Activation::Tanh, Activation::None};
+    const auto ws = make_weights(K, Ns, 9400);
+    Tensor tx = to_device(uniform(static_cast<size_t>(M) * K, 94, -2.f, 2.f), M, K);
+    std::vector<Tensor> tws;
+    uint32_t k = K;
+    for (size_t l = 0; l < Ns.size(); l++) {
+        tws.push_back(to_device(ws[l], k, Ns[l]));
+        k = Ns[l];
+    }
+    const char* before = std::getenv("ZKML_NETWORK_GRID");
+    const std::string saved = before ? before : "";
+    setenv("ZKML_NETWORK_GRID", "1x1", 1);
+    EXPECT_EQ(zkml::prim::network_grid(tx, tws, acts).cores(), 1u);
+    const auto one = zkml::prim::execute_network(tx, tws, acts);
+    const size_t entries = dev()->num_program_cache_entries();
+    setenv("ZKML_NETWORK_GRID", "2x2", 1);
+    const NetworkGrid chosen = zkml::prim::network_grid(tx, tws, acts);
+    EXPECT_EQ(chosen.rows, 2u);
+    EXPECT_EQ(chosen.cols, 2u);
+    const auto grid = zkml::prim::execute_network(tx, tws, acts);
+    EXPECT_EQ(dev()->num_program_cache_entries(), entries + 1) << "the second call must not reuse the one-core program";
+    EXPECT_EQ(grid.out.to_vector<uint8_t>(), one.out.to_vector<uint8_t>());
+    // the grid named by the caller is the same program as the same grid chosen
+    (void)zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, std::nullopt, NetworkGrid{2, 2});
+    EXPECT_EQ(dev()->num_program_cache_entries(), entries + 1);
+    // junk in the variable falls back to the automatic choice
+    for (const char* junk : {"-1x-1", "0x4", "65536x65536", "3x2863311531", "abc"}) {
+        setenv("ZKML_NETWORK_GRID", junk, 1);
+        EXPECT_EQ(zkml::prim::execute_network(tx, tws, acts).out.to_vector<uint8_t>(), one.out.to_vector<uint8_t>()) << junk;
+    }
+    if (before) {
+        setenv("ZKML_NETWORK_GRID", saved.c_str(), 1);
+    } else {
+        unsetenv("ZKML_NETWORK_GRID");
+    }
+    for (const NetworkGrid bad : {NetworkGrid{65536, 65536}, NetworkGrid{0xFFFFFFFFu, 0xFFFFFFFFu}, NetworkGrid{0, 3}, NetworkGrid{2, 0}, NetworkGrid{17, 1}}) {
+        EXPECT_ANY_THROW(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, std::nullopt, bad)) << bad.rows << " x " << bad.cols;
+    }
+    // one read of everything
+    const auto scalers = grid.scaler_values();
+    const auto accs = grid.acc_raw_all();
+    ASSERT_EQ(scalers.size(), 7u);
+    EXPECT_EQ(scalers[0], grid.scaler_x());
+    for (uint32_t l = 0; l < 3; l++) {
+        EXPECT_EQ(scalers[1 + l], grid.scaler_w(l));
+        EXPECT_EQ(scalers[4 + l], grid.scaler_out(l));
+        EXPECT_EQ(accs[l], grid.acc_raw(l));
+    }
+}

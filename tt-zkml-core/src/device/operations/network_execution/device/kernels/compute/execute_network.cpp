@@ -81,6 +81,7 @@ ALWI void push_padding(uint32_t cb, uint32_t pad) {
 // One layer: Kt x Nt tiles of weights, the input activations in `cb_in` (Mt x Kt tiles), the output into `cb_out` (the next layer's
 // activation buffer, or the output ring when `last`).
 ALWI void run_layer(
+    uint32_t l,
     uint32_t cb_in, uint32_t cb_next, uint32_t Kt, uint32_t Nt, bool relu, uint32_t lut_base, uint32_t lut_count, bool lut_fixed, bool softmax, bool last) {
 #ifdef PROFILE_KERNEL
     {  // profiling only: how long compute waits for the first tile of this layer's weights (the reader is behind)
@@ -125,6 +126,7 @@ ALWI void run_layer(
     // 3. requantize: the scaler, then the sweep into the next layer's activation buffer (or the output ring)
     {
         DeviceZoneScopedN("REQUANT");
+        rebase_front(net::c_acc, l * CAP_ACC);  // the sweep waits for the pages of this layer, not of all layers so far
         const uint32_t cb_out = last ? net::c_out : cb_next;
         const uint32_t pages = last ? out_pages : CAP_ACT;
         if (Kt <= net::max_float_requant_kt) {
@@ -180,6 +182,6 @@ void kernel_main() {
         const bool lut_fixed = get_arg_val<uint32_t>(a + 5) != 0;
         const bool softmax = get_arg_val<uint32_t>(a + 6) != 0;
         const bool odd = (l & 1) != 0;
-        run_layer(odd ? net::c_act_b : net::c_act_a, odd ? net::c_act_a : net::c_act_b, Kt, Nt, relu, lut_base, lut_count, lut_fixed, softmax, l + 1 == L);
+        run_layer(l, odd ? net::c_act_b : net::c_act_a, odd ? net::c_act_a : net::c_act_b, Kt, Nt, relu, lut_base, lut_count, lut_fixed, softmax, l + 1 == L);
     }
 }

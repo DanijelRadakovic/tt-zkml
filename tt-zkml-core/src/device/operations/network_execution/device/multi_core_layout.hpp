@@ -47,7 +47,12 @@ constexpr uint32_t max_group = 16;      // cores of one grid row, and of one gri
 // The mailbox. A message is two words {value, tag} that a core writes into the slot [kind][bank][sender] of every core of the group. The
 // tag names the round, so a slot is valid when its tag is the one the receiver waits for; the bank is the parity of the round, so the
 // message of round r + 1 never lands on a slot of round r that has not been read (round r + 2 cannot be sent before every core of the
-// group has finished round r). Every core zeroes its mailbox when its kernel ends.
+// group has finished round r). Every core zeroes the tags of its mailbox when its kernel ends.
+//
+// The tag also carries a nonce of the launch (a run-time argument of the writer, the same on every core, new for every call). L1 is not
+// cleared between programs, device opens or processes, and a mailbox is wherever the buffers of the program put it: without the nonce a word
+// that an earlier program left there (its own "message being sent", or plain tensor data that happens to look like a tag) was taken for a
+// message of this run, and a core requantized with another program's scaler (audit round 7; reproduced on the device).
 enum MailKind : uint32_t {
     mail_w_row = 0,  // the scaler of a layer's weights, among the cores of a grid row
     mail_q_row = 1,  // the scaler of a requantization, among the cores of a grid row ...
@@ -58,10 +63,14 @@ enum MailKind : uint32_t {
 // A NoC transfer needs the same alignment at both ends, so a slot, the message being sent and every stored value are 64 bytes apart.
 constexpr uint32_t mail_slot_words = 16;
 constexpr uint32_t mail_words = mail_kinds * 2 * max_group * mail_slot_words;  // 8 KB
-constexpr uint32_t mail_tx_word = mail_words;                                  // the message being sent
-constexpr uint32_t mail_store_word = mail_words + mail_slot_words;             // the scalers the first core writes to DRAM, 16 words apart
-constexpr uint32_t mail_tag = 0x5CA10000u;
-/// Bytes of the mailbox buffer for a network of `layers` layers: the slots, the message being sent and 1 + 2 * layers stored scalers.
+// The message being sent: one word pair per kind and bank, so that a message is never rewritten while the NoC may still be reading the
+// previous one of another kind out of the same words.
+constexpr uint32_t mail_tx_word(uint32_t kind, uint32_t bank) { return mail_words + (kind * 2 + bank) * mail_slot_words; }
+constexpr uint32_t mail_store_word = mail_words + mail_kinds * 2 * mail_slot_words;  // the scalers the first core writes to DRAM, 16 words apart
+// The tag of a message: the nonce of the launch (18 bits, never 0), the kind and the round + 1 (at most 257 for 256 layers).
+constexpr uint32_t mail_nonce_bits = 18;
+constexpr uint32_t mail_tag(uint32_t nonce, uint32_t kind, uint32_t round) { return (nonce << 14) | (kind << 12) | (round + 1); }
+/// Bytes of the mailbox buffer for a network of `layers` layers: the slots, the messages being sent and 1 + 2 * layers stored scalers.
 constexpr uint32_t mail_bytes(uint32_t layers) { return 4 * (mail_store_word + (1 + 2 * layers) * mail_slot_words); }
 
 constexpr uint32_t mail_slot(uint32_t kind, uint32_t bank, uint32_t sender) {

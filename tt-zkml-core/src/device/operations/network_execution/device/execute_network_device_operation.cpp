@@ -21,12 +21,14 @@ std::pair<uint32_t, uint32_t> ExecuteNetworkOperation::grid_of(
     if (attributes.grid_rows != 0 || attributes.grid_cols != 0) {
         return {attributes.grid_rows, attributes.grid_cols};
     }
-    const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
+    // (the lookup tables themselves are not needed to plan: `network_grid` asks without them)
+    const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut, false);
     // For tests and benchmarks: ZKML_NETWORK_GRID=RxC is the grid of every call that does not name one, where that grid is possible.
     if (const char* env = std::getenv("ZKML_NETWORK_GRID")) {
         uint32_t rows = 0, cols = 0;
-        if (std::sscanf(env, "%ux%u", &rows, &cols) == 2 && rows * cols >= 1) {
-            if (rows * cols == 1 || MultiCorePlan::make(plan, rows, cols, tensor_args.x.device()).has_value()) {
+        const uint32_t most = zkml::network::mc::max_group;
+        if (std::sscanf(env, "%ux%u", &rows, &cols) == 2 && rows >= 1 && rows <= most && cols >= 1 && cols <= most) {
+            if ((rows == 1 && cols == 1) || MultiCorePlan::make(plan, rows, cols, tensor_args.x.device()).has_value()) {
                 return {rows, cols};
             }
         }
@@ -48,7 +50,16 @@ void ExecuteNetworkOperation::validate_on_program_cache_miss(
     TT_FATAL(!attributes.output_memory_config.is_sharded(), "execute_network: sharded output is not supported");
     // Checks the tensors, the dimensions of the chain, the activations and the number of layers.
     const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
-    if (attributes.grid_rows * attributes.grid_cols > 1) {  // a grid the caller asked for has to be possible
+    // 0 x 0 lets the operation choose; anything else is 1 .. 16 rows and columns (checked each on its own: a product of two 32-bit
+    // numbers can be anything)
+    const uint32_t rows = attributes.grid_rows, cols = attributes.grid_cols, most = zkml::network::mc::max_group;
+    TT_FATAL(
+        (rows == 0 && cols == 0) || (rows >= 1 && rows <= most && cols >= 1 && cols <= most),
+        "execute_network: a grid of {} x {} cores (1 to {} rows and columns)",
+        rows,
+        cols,
+        most);
+    if (rows * cols > 1) {  // a grid the caller asked for has to be possible
         std::string why;
         TT_FATAL(
             MultiCorePlan::make(plan, attributes.grid_rows, attributes.grid_cols, tensor_args.x.device(), &why).has_value(),

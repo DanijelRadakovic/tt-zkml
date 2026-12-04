@@ -47,7 +47,8 @@ constexpr uint32_t luts_per_tile = 4;
 
 /// The layers of one network. The layer sizes are run-time arguments of one compute kernel that loops over the layers, so the
 /// kernel text does not depend on the number of layers, and neither do the buffers in L1. What grows with the depth: the run-time arguments
-/// (1 + 7 per layer for the compute kernel; tt-metal allows 4096 words per kernel on a Tensix core), the scalers tensor (1 + 2 per layer
+/// (1 + 7 per layer for the compute kernel; tt-metal allows about 4090 words per kernel on a Tensix core, and the arguments of the three kernels share the
+/// kernel-config space of the core with the kernel text: about 14 KB of 69 KB at 256 layers), the scalers tensor (1 + 2 per layer
 /// tiles), the packed accumulators, and on a grid the stored scalers of the mailbox (64 bytes per scaler). 256 layers is a bound that has
 /// been run (200 layers, one core and a grid, bit-exact against each other and against the CPU: benchmarks/nn_network_deep), not a hard limit.
 constexpr uint32_t max_layers = 256;

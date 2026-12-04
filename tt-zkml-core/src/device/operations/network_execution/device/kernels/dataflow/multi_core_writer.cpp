@@ -7,6 +7,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "device/operations/network_execution/device/multi_core_layout.hpp"
+#include "internal/tt-1xx/cache.h"
 
 // clang-format off
 /**
@@ -35,7 +36,7 @@
  * **Compile-time args**: `[0]` layers, `[1]` CAP_ACC, `[2]` CAP_ACT, `[3]` R, `[4]` C, `[5]` mt, `[6]` 1 if a layer is a softmax, then `TensorAccessorArgs` of out, of the
  * scalers and of the accumulators.
  * **Runtime args**: `[0]` out address, `[1]` scalers address, `[2]` acc address, `[3]` grid row, `[4]` grid column, `[5]` column tiles of
- * the packed accumulators, then per layer `(Nt, first column tile of its accumulator, softmax)`, then the NoC `(x, y)` of the R cores of
+ * the packed accumulators, `[6]` the nonce of the launch (multi_core_layout.hpp), then per layer `(Nt, first column tile of its accumulator, softmax)`, then the NoC `(x, y)` of the R cores of
  * the grid column, then of the C cores of the grid row.
  */
 // clang-format on
@@ -49,7 +50,7 @@ constexpr uint32_t R = get_compile_time_arg_val(3);
 constexpr uint32_t C = get_compile_time_arg_val(4);
 constexpr uint32_t mt = get_compile_time_arg_val(5);
 constexpr bool VIA_WRITER = C > 1 || get_compile_time_arg_val(6) == 1;  // the output of every layer goes through this kernel
-constexpr uint32_t ARGS = 6;
+constexpr uint32_t ARGS = 7;
 constexpr uint32_t ARGS_PER_LAYER = 3;
 constexpr uint32_t COL_PEERS = ARGS + ARGS_PER_LAYER * LAYERS;
 constexpr uint32_t ROW_PEERS = COL_PEERS + 2 * R;
@@ -57,12 +58,17 @@ constexpr uint32_t u8_tile = 1024, i32_tile = 4096;
 
 static volatile tt_l1_ptr uint32_t* mail;
 static uint32_t mail_addr;
+static uint32_t nonce;  // of this launch: part of every tag
 
 // Sends {value, tag} to slot [kind][round & 1][me] of every other core of the group: the grid row or the grid column (`n` cores).
 inline void mail_send(uint32_t kind, uint32_t round, bool to_row, uint32_t n, uint32_t me, uint32_t value) {
-    mail[mc::mail_tx_word] = value;
-    mail[mc::mail_tx_word + 1] = mc::mail_tag | (kind << 12) | (round + 1);
-    const uint32_t src = mail_addr + 4 * mc::mail_tx_word;
+    const uint32_t tx = mc::mail_tx_word(kind, round & 1);
+    mail[tx] = value;
+    mail[tx + 1] = mc::mail_tag(nonce, kind, round);
+    // The NoC reads the message out of L1: read the stores back first, so that they have reached L1 (a store may still wait at the L1 port
+    // when the request to the NoC is issued).
+    [[maybe_unused]] const uint32_t settled = mail[tx] + mail[tx + 1];
+    const uint32_t src = mail_addr + 4 * tx;
     const uint32_t slot = mail_addr + 4 * mc::mail_slot(kind, round & 1, me);
     const uint32_t peers = to_row ? ROW_PEERS : COL_PEERS;
     for (uint32_t p = 0; p < n; p++) {
@@ -75,12 +81,14 @@ inline void mail_send(uint32_t kind, uint32_t round, bool to_row, uint32_t n, ui
 
 // Waits for the message of this round from every other core of the group; returns the minimum of their values and `value`.
 inline uint32_t mail_min(uint32_t kind, uint32_t round, uint32_t n, uint32_t me, uint32_t value) {
-    const uint32_t tag = mc::mail_tag | (kind << 12) | (round + 1);
+    const uint32_t tag = mc::mail_tag(nonce, kind, round);
     for (uint32_t p = 0; p < n; p++) {
         if (p != me) {
             volatile tt_l1_ptr uint32_t* slot = mail + mc::mail_slot(kind, round & 1, p);
-            while (slot[1] != tag) {
-            }
+            // another core writes the slot over the NoC, which this RISC-V's L1 data cache does not see: invalidate it before every read
+            do {
+                invalidate_l1_cache();
+            } while (slot[1] != tag);
             const uint32_t v = slot[0];
             value = v < value ? v : value;
         }
@@ -96,6 +104,7 @@ inline uint32_t agree(uint32_t kind, uint32_t round, bool to_row, uint32_t n, ui
 // The local scaler compute pushed to `cb` (the scaler is in every element of the tile: word 0).
 inline uint32_t take_local_scaler(uint32_t cb) {
     cb_wait_front(cb, 1);
+    invalidate_l1_cache();  // the packer wrote the tile, and the same address was read two layers ago
     const uint32_t v = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb));
     cb_pop_front(cb, 1);
     return v;
@@ -119,6 +128,7 @@ void kernel_main() {
     const uint32_t col = get_arg_val<uint32_t>(4);
     const uint32_t total_nt = get_arg_val<uint32_t>(5);
     const bool first_core = row == 0 && col == 0;
+    nonce = get_arg_val<uint32_t>(6);
 
     constexpr auto out_args = TensorAccessorArgs<7>();
     constexpr auto sc_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -137,6 +147,7 @@ void kernel_main() {
         if (first_core) {
             const uint32_t w = mc::mail_store_word + page * mc::mail_slot_words;
             mail[w] = v;
+            [[maybe_unused]] const uint32_t settled = mail[w];  // in L1 before the NoC reads it
             noc_async_write(mail_addr + 4 * w, scalers.get_noc_addr(page), 4);
         }
     };
@@ -291,7 +302,8 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
-    for (uint32_t i = 0; i < mc::mail_words; i += mc::mail_slot_words) {
-        mail[i + 1] = 0;  // the tags
+    // the tags of the slots and of the messages this core sent (every message sent to this core has been read: nothing arrives any more)
+    for (uint32_t i = 0; i < mc::mail_store_word; i += mc::mail_slot_words) {
+        mail[i + 1] = 0;
     }
 }

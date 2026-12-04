@@ -40,7 +40,7 @@ struct ExecuteNetworkOperation {
 
     // Three outputs, however many layers: allocating an output tensor costs the host about 3.6 us, so the intermediate results are packed.
     //   [0] out      UINT8   [M, N_last]      the quantized output of the last layer
-    //   [1] scalers  FLOAT32 [32 * S, 32]     S tiles, tile i holds the scaler 2^k in every element: scaler_x, then scaler_w of every
+    //   [1] scalers  FLOAT32 [32 * S, 32]     S tiles, tile i holds the scaler 2^k in its first element (one core: in every element): scaler_x, then scaler_w of every
     //                                         layer, then scaler_out of every layer
     //   [2] acc      UINT32  [M, sum N_l]     the raw sign-magnitude accumulators of the layers side by side: layer l is the columns
     //                                         [sum_{j<l} N_j, sum_{j<=l} N_j)
