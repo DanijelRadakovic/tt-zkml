@@ -635,8 +635,12 @@ activation. The device reviewer ran about 3,000 grid runs against one core in is
 
 ### 14.3 Left open
 
-* The kernels pop a page after `noc_async_write_barrier` / "flushed", as tt-metal's own kernels do; that the source has been read by then rests
-  on that convention, not on a proof.
+* Closed after the round: the writer popped the pages of the ring and of the accumulator after `noc_async_writes_flushed()` (requests
+  sent), which rests on a convention of tt-metal. A stress test (`tt-zkml-core/benchmarks/noc_flush_stress`: overwrite the source right after
+  the wait, read the destination back) found 0 wrong words in about 20 million iterations with "flushed", while its control (no wait) fails
+  in every configuration of 4 KB and more; the two pops now wait for `noc_async_write_barrier()` (acknowledged) all the same, at a measured
+  cost of at most 1 %. `mail_send` keeps "flushed": its source words are rewritten two rounds later, when the protocol guarantees that every
+  peer has read the message (the barrier there costs 2.5 to 4.5 %).
 * A grid of more than 11 rows cannot be placed on this card and is refused; the bound in the code is 16.
 * The size of the kernel configuration (runtime arguments of a deep network on a large grid) is not checked against tt-metal's budget by this
   code; tt-metal fails at program creation.

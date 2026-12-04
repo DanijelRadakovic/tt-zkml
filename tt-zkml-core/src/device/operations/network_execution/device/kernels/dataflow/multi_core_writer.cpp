@@ -76,6 +76,11 @@ inline void mail_send(uint32_t kind, uint32_t round, bool to_row, uint32_t n, ui
             noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(peers + 2 * p), get_arg_val<uint32_t>(peers + 2 * p + 1), slot), 8);
         }
     }
+    // "Flushed" (the requests were sent), not the barrier (the destinations acknowledged), is enough here, unlike for the pages of step 3:
+    // these transmit words are written again only for round + 2 of the same kind, and this core cannot get there before every core of
+    // the group has sent its message of round + 1, which a core does only after it has read this message (the argument of the two
+    // banks, multi_core_layout.hpp). So the message has arrived everywhere before its source changes, whatever "flushed" means. The
+    // barrier here was measured: 2.5 to 4.5 % of the run time.
     noc_async_writes_flushed();
 }
 
@@ -247,7 +252,10 @@ void kernel_main() {
                             n * u8_tile);
                     }
                 }
-                noc_async_writes_flushed();
+                // The pages are popped (compute may overwrite them) only when every destination has acknowledged the data. "Flushed"
+                // only says that the requests were sent; that the NoC has read the source by then is a convention of tt-metal's
+                // kernels, not something its documentation states (it held in benchmarks/noc_flush_stress; the barrier costs <= 1 %).
+                noc_async_write_barrier();
                 cb_pop_front(mc::c_out, n);
                 done += n;
                 pos += n;
@@ -270,7 +278,7 @@ void kernel_main() {
                         src + (j * mt + i) * i32_tile, acc.get_noc_addr((row * mt + i) * total_nt + nt_off + c0 + j), i32_tile);
                 }
             }
-            noc_async_writes_flushed();
+            noc_async_write_barrier();  // as in step 3: acknowledged before the pages are popped
             cb_pop_front(mc::c_acc, CAP_ACC);
         }
         if (exchange) {

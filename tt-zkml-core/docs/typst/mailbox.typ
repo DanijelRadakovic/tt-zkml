@@ -288,7 +288,11 @@ The kernel therefore reads the two words back before the request (`settled = mai
   *Example (possible, not reproduced).* The writer sends `q_row` of layer l to 15 peers and returns from "flushed". Immediately it writes the next message, `q_col`, into the same two words and sends it to the column. If the NoC is still reading the words for the last `q_row` transfers, some row peers receive the value or the tag of the `q_col` message. A wrong tag only delays (the poll keeps waiting, for ever). A right tag with the wrong value is a wrong scaler.
 ]
 
-Now each kind and bank has its own transmit words. The same words are written again only two rounds later, a whole layer of work in between.
+Now each kind and bank has its own transmit words, and that makes the question disappear, whatever "flushed" means. The words of kind k and bank b are written again for round r + 2. A core gets to round r + 2 only after it has received round r + 1 from every peer, and a peer sends round r + 1 only after it has *read* round r from this core. So when a transmit word is rewritten, its previous content has arrived everywhere. This is the same argument as for the two banks (@banks).
+
+#note[
+  *"Flushed" and the barrier.* `noc_async_writes_flushed()` waits until the requests were sent, `noc_async_write_barrier()` until every destination has acknowledged. For the *pages* the writer frees (the ring `c_out`, the accumulator) the kernel now uses the barrier before the pop: safe by definition, _measured_ cost at most 1 %. A stress test (`benchmarks/noc_flush_stress`) found "flushed" sufficient in about 20 million attempts on this card, but that is an observation, not a guarantee. For the mailbox the barrier is not needed (the argument above) and would cost 2.5 to 4.5 %, so `mail_send` keeps "flushed".
+]
 
 == A peer that never answers
 
@@ -315,6 +319,6 @@ Practical consequences:
 + The mailbox is L1 memory at the same address on every core; a message is `{value, tag}` written over the NoC into a slot that belongs to one kind, one bank and one sender.
 + A message is accepted because its tag matches. So the tag must be unique to the run (the nonce), and anything read from a slot must really come from L1 (the cache flush).
 + L1 keeps everything. Never assume memory is zero or that an earlier run cleaned up.
-+ The NoC reads its source from L1 later than the instruction that asked for it: do not change a source word while a transfer may be reading it, and make sure it is in L1 first.
++ The NoC reads its source from L1 later than the instruction that asked for it: do not change or free a source while a transfer may be reading it (wait for the barrier, or have the protocol guarantee it), and make sure it is in L1 first.
 + All of this costs between 0.3 % and 3.5 % of the run time, more with more peers.
 + A failure of this kind does not announce itself: before the fix the result was a complete, plausible, wrong output in a fraction of the runs. The tests that guard it are `AnEarlierGridRunDoesNotLeakIntoTheNext` and the comparison of every grid with one core.

@@ -872,13 +872,22 @@ The grid program was reviewed on 2026-12-04 (audit round 7; the full record is i
 - *A grid from the environment or the attributes* was not bounded. Now each side must be 1 to 16, or 0 x 0 for "choose".
 - *`network_grid()`*, which only reports the choice, built the table bank on the device as a side effect. It does not any more.
 
+== Popping a page: the barrier, not "flushed"
+
+The NoC reads the source of a write out of L1 after the instruction that asked for it. The writer freed the pages of the ring `c_out` and of the accumulator after `noc_async_writes_flushed()`, which waits until the *requests were sent*, as tt-metal's own kernels do. That the source has been read completely at that moment is a convention; the documentation does not state it. If it were false, compute would overwrite a page that is still being sent.
+
+A stress test was written for exactly this (`benchmarks/noc_flush_stress`): fill a source, write it, wait, overwrite it at once, read the destination back. _Measured_: with no wait (the control) the last 64 bytes of a 4 KB transfer arrive overwritten in every iteration that overwrites the tail first; with "flushed", *0 wrong words in about 20 million iterations*, up to 64 cores sending to 64 cores at once, to L1 and to DRAM, on both NoCs. So the convention held on this card. (For transfers of 1 KB and less the control finds nothing, so the test says nothing about those.)
+
+It is still an observation, so the two pops now wait for `noc_async_write_barrier()`: every destination has *acknowledged* the data, which is safe by definition. _Measured_ cost: +1.0 % on 4 x 16, +0.6 % on 1 x 16, nothing measurable on 8 x 1, 2 x 2 and 11 x 10.
+
+The messages of the mailbox keep "flushed". Their source words are written again only two rounds later, and the protocol itself guarantees that every peer has read the message by then (a core sends round r + 1 only after it has read round r of every peer). The barrier there costs 2.5 to 4.5 % and adds nothing.
+
 == What the fixes cost
 
 _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.5 % on 4 x 16 cores (128 x 512, 32 layers: 366.7 us against 354.4 us), +0.3 % to +1.0 % on 1 x 16, 8 x 1 and 2 x 2. The cost is in the writer's wait loops, so it grows with the number of peers. The nonce and `rebase_front` cost nothing that can be measured.
 
 == Not fixed
 
-+ *Popping after "flushed".* The kernels free a page of a buffer after `noc_async_writes_flushed()`, as tt-metal's own kernels do. That the NoC has read the source by then is a convention, not something this code proves.
 + *More than 11 grid rows* cannot be placed on this card (11 x 10 worker cores) and are refused, although the mailbox allows 16.
 + *The size of the kernel configuration* (run-time arguments of a deep network on a large grid) is not checked here; tt-metal fails when it builds the program.
 + *A peer that never answers* still hangs the whole operation: the poll has no timeout.
