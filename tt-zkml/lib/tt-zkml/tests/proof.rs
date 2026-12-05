@@ -235,7 +235,9 @@ fn honest_proof_of(device: &Device, net: &Network, accurate: bool) -> (Trace, Pr
     }
     proof::verify(&proof, &net.public()).unwrap();
     // the dequantized output: the same from the trace and from the proof, and close to the float network on the CPU
-    assert_eq!(proof.dequantized_output(), trace.dequantized_output());
+    // (bit for bit: in a very deep random network the values leave the range of an f32, and both sides are then the same inf and NaN)
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    assert_eq!(bits(proof.dequantized_output()), bits(trace.dequantized_output()));
     assert_eq!(tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1, trace.output_exponent as i64, "the exponent of the output");
     if !accurate {
         let again = Proof::from_bytes(&proof.to_bytes()).unwrap();

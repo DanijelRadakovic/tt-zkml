@@ -17,13 +17,17 @@
  *   the slice, hands the vector to the writer, and gets the token when the vectors of all cores of the grid row are in the shared slots
  *   (L1, one slot per sender); the row maximum is the largest of them. Then the same with the partial sums of exp, which add up to the row
  *   sum. Then the results of its slice.
+ * - **splith** (option 3): the split, with the table of results per row that the complete rows use (the histogram). The byte values of a
+ *   row of the slice are counted once, in the first step, and the 256 counts of every row are kept in L1 (`c_8`, 512 bytes per row) for
+ *   the two later steps: the largest value and, after round 1, the partial sum come from the counts, and after round 2 the result of
+ *   every value that occurs; one pass then replaces the bytes. Two passes over the bytes instead of three, and no division per element.
  *
  * **Compile-time args:** `TensorAccessorArgs` of the input (1 KB pages: page 0 the table of exp, then tile (tr, tk) at 1 + tr * Nt + tk),
  * of the output (tile (tr, tk) at tr * Nt + tk) and of the results (256 B pages).
- * **Runtime args:** 0 mode (0 full, 1 split), 1 input address, 2 output address, 3 results address, 4 result page, 5 mt, 6 Nt, 7 C,
+ * **Runtime args:** 0 mode (0 full, 1 split, 2 splith), 1 input address, 2 output address, 3 results address, 4 result page, 5 mt, 6 Nt, 7 C,
  * 8 first tile row, 9 grid column, 10 iterations.
  * **CBs:** c_0 table, c_1 the tiles as read, c_2 the tiles being worked on, c_3 the vector for the writer (1 KB pages: word 0 the tag, the
- * values from byte 16), c_4 tokens from the writer, c_5 / c_6 the shared slots of round 1 / 2, c_7 the result page.
+ * values from byte 16), c_4 tokens from the writer, c_5 / c_6 the shared slots of round 1 / 2, c_7 the result page, c_8 the counts of the rows (splith).
  * **Result words:** 0/1 cycles of all iterations (lo/hi; from the first pass to the last result, waits included), 2/3 of that the cycles
  * spent waiting for the writer's tokens, 4 iterations.
  */
@@ -162,6 +166,86 @@ void band_hist(uint8_t* base, uint32_t nt) {
     }
 }
 
+// splith, step 1 of a row: counts the byte values (in local memory), returns the largest value, and moves the counts to `keep` (L1).
+inline int32_t count_row(uint8_t* base, uint32_t row, uint32_t chunks, uint16_t* keep) {
+    for (uint32_t c = 0; c < chunks; c++) {
+        const Run r = load_run(run(base, row, c));
+        for (uint32_t i = 0; i < 4; i++) {
+            const uint32_t w = r.w[i];
+            hist[w & 0xff]++;
+            hist[(w >> 8) & 0xff]++;
+            hist[(w >> 16) & 0xff]++;
+            hist[w >> 24]++;
+        }
+    }
+    int32_t m = -128;
+    for (int32_t b = 127; b >= 0; b--) {
+        if (hist[b] != 0) {
+            m = b;
+            break;
+        }
+    }
+    for (uint32_t b = 0x80; m == -128 && b < 0x100; b++) {
+        if (hist[b] != 0) {
+            m = -static_cast<int32_t>(b & 0x7f);
+        }
+    }
+    uint32_t* k = reinterpret_cast<uint32_t*>(keep);
+    for (uint32_t b = 0; b < 256; b += 2) {
+        k[b >> 1] = hist[b] | (static_cast<uint32_t>(hist[b + 1]) << 16);
+        hist[b] = 0;
+        hist[b + 1] = 0;
+    }
+    return m;
+}
+// step 2: the partial sum of the row from its counts
+inline uint32_t sum_from_counts(const uint16_t* keep, int32_t m) {
+    const uint32_t* k = reinterpret_cast<const uint32_t*>(keep);
+    uint32_t sum = 0;
+    for (uint32_t b = 0; b < 256; b += 2) {
+        const uint32_t w = k[b >> 1];
+        if (w != 0) {
+            const uint32_t n0 = w & 0xffff, n1 = w >> 16;
+            if (n0 != 0) {
+                sum += n0 * tloc[m - value(b)];
+            }
+            if (n1 != 0) {
+                sum += n1 * tloc[m - value(b + 1)];
+            }
+        }
+    }
+    return sum;
+}
+// step 3: the result of every value that occurs, then the bytes of the row replaced
+inline void out_from_counts(uint8_t* base, uint32_t row, uint32_t chunks, const uint16_t* keep, int32_t m, uint32_t sum) {
+    const uint32_t* k = reinterpret_cast<const uint32_t*>(keep);
+    const uint32_t twice = 2 * sum, inv = 0xffffffffu / twice;
+    for (uint32_t b = 0; b < 256; b += 2) {
+        const uint32_t w = k[b >> 1];
+        if (w != 0) {
+            for (uint32_t j = 0; j < 2; j++) {
+                if (((w >> (16 * j)) & 0xffff) != 0) {
+                    const uint32_t q = div_by(256u * tloc[m - value(b + j)] + sum, twice, inv);
+                    memo[b + j] = static_cast<uint8_t>(q > 127 ? 127 : q);
+                }
+            }
+        }
+    }
+    for (uint32_t c = 0; c < chunks; c++) {
+        uint32_t* q = reinterpret_cast<uint32_t*>(run(base, row, c));
+        const Run r = load_run(reinterpret_cast<const uint8_t*>(q));
+        uint32_t o[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            const uint32_t w = r.w[i];
+            o[i] = memo[w & 0xff] | (memo[(w >> 8) & 0xff] << 8) | (memo[(w >> 16) & 0xff] << 16) | (memo[w >> 24] << 24);
+        }
+        q[0] = o[0];
+        q[1] = o[1];
+        q[2] = o[2];
+        q[3] = o[3];
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -209,6 +293,7 @@ void kernel_main() {
         hist[i] = 0;
     }
 
+    uint16_t* counts = reinterpret_cast<uint16_t*>(get_write_ptr(8));  // splith: 256 counts per row, kept between the steps
     uint64_t cycles = 0, waited = 0;
     // hands `bytes` values (already at byte 16 of the page) to the writer and waits for its token: the vectors of all cores are in the slots
     auto exchange = [&](uint32_t round, uint32_t it) {
@@ -248,7 +333,8 @@ void kernel_main() {
             for (uint32_t m = 0; m < mt; m++) {
                 uint8_t* base = reinterpret_cast<uint8_t*>(work_addr + m * nt * 1024);
                 for (uint32_t row = 0; row < 32; row++) {
-                    v1[m * 32 + row] = static_cast<int8_t>(pass_max(base, row, chunks));
+                    v1[m * 32 + row] = static_cast<int8_t>(
+                        mode == 2 ? count_row(base, row, chunks, counts + (m * 32 + row) * 256) : pass_max(base, row, chunks));
                 }
             }
             exchange(0, it);
@@ -266,7 +352,8 @@ void kernel_main() {
             for (uint32_t m = 0; m < mt; m++) {
                 uint8_t* base = reinterpret_cast<uint8_t*>(work_addr + m * nt * 1024);
                 for (uint32_t row = 0; row < 32; row++) {
-                    v2[m * 32 + row] = pass_sum(base, row, chunks, row_max[m * 32 + row]);
+                    v2[m * 32 + row] = mode == 2 ? sum_from_counts(counts + (m * 32 + row) * 256, row_max[m * 32 + row])
+                                                 : pass_sum(base, row, chunks, row_max[m * 32 + row]);
                 }
             }
             exchange(1, it);
@@ -280,7 +367,11 @@ void kernel_main() {
             for (uint32_t m = 0; m < mt; m++) {
                 uint8_t* base = reinterpret_cast<uint8_t*>(work_addr + m * nt * 1024);
                 for (uint32_t row = 0; row < 32; row++) {
-                    pass_out(base, row, chunks, row_max[m * 32 + row], row_sum[m * 32 + row]);
+                    if (mode == 2) {
+                        out_from_counts(base, row, chunks, counts + (m * 32 + row) * 256, row_max[m * 32 + row], row_sum[m * 32 + row]);
+                    } else {
+                        pass_out(base, row, chunks, row_max[m * 32 + row], row_sum[m * 32 + row]);
+                    }
                 }
             }
         }

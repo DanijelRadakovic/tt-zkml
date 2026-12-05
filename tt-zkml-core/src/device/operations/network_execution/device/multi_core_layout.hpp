@@ -69,7 +69,7 @@ constexpr uint32_t mail_words = mail_kinds * 2 * max_group * mail_slot_words;  /
 // previous one of another kind out of the same words.
 constexpr uint32_t mail_tx_word(uint32_t kind, uint32_t bank) { return mail_words + (kind * 2 + bank) * mail_slot_words; }
 constexpr uint32_t mail_store_word = mail_words + mail_kinds * 2 * mail_slot_words;  // the scalers the first core writes to DRAM, 16 words apart
-// The tag of a message: the nonce of the launch (18 bits, never 0), the kind and the round + 1 (at most 585 for 584 layers; 12 bits).
+// The tag of a message: the nonce of the launch (18 bits, never 0), the kind and the round + 1 (at most 1025 for 1024 layers; 12 bits).
 constexpr uint32_t mail_nonce_bits = 18;
 constexpr uint32_t mail_tag(uint32_t nonce, uint32_t kind, uint32_t round) { return (nonce << 14) | (kind << 12) | (round + 1); }
 /// Bytes of the mailbox buffer for a network of `layers` layers: the slots, the messages being sent and 1 + 2 * layers stored scalers.
@@ -109,8 +109,15 @@ constexpr uint32_t smx_slot(uint32_t round, uint32_t sender, uint32_t mt, uint32
 constexpr uint32_t smx_scratch(uint32_t round, uint32_t mt, uint32_t C) {
     return 64 + C * (smx_slot_bytes(0, mt) + smx_slot_bytes(1, mt)) + (round == 0 ? 0 : smx_slot_bytes(0, mt));
 }
-/// Bytes of `c_smx` for a grid row of C cores with mt tile rows each.
-constexpr uint32_t smx_bytes(uint32_t mt, uint32_t C) { return 64 + (C + 1) * (smx_slot_bytes(0, mt) + smx_slot_bytes(1, mt)); }
+// A slice of `smx_counts_tiles` tiles (256 features) or more is not done with three passes per row but with the table of results per row
+// that complete rows use (act_lut.hpp): the byte values of a row are counted once, in the first step, and the 256 counts of every row
+// (16 bits each) are kept at `smx_counts(mt, C)` in `c_smx` for the two later steps, 512 bytes per row of the core. Measured
+// (benchmarks/softmax_split, "option 3"): faster than the three passes from about 150 features per slice on; the buffer has the counts
+// only when a softmax layer of the network has such slices and the larger buffer fits L1 (`MultiCorePlan::smx_counts`).
+constexpr uint32_t smx_counts_tiles = 8;
+constexpr uint32_t smx_counts(uint32_t mt, uint32_t C) { return 64 + (C + 1) * (smx_slot_bytes(0, mt) + smx_slot_bytes(1, mt)); }
+/// Bytes of `c_smx` for a grid row of C cores with mt tile rows each, with or without the counts of the rows.
+constexpr uint32_t smx_bytes(uint32_t mt, uint32_t C, bool counts) { return smx_counts(mt, C) + (counts ? 32 * mt * 512 : 0); }
 /// Bytes of a page of `c_smx_out`: a slot of round 2, the larger one.
 constexpr uint32_t smx_out_page(uint32_t mt) { return smx_slot_bytes(1, mt); }
 

@@ -146,17 +146,12 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
                  lut_tiles,
                  static_cast<uint32_t>(zkml::activation_tables::E_MIN),
                  static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN),
-                 has_softmax},
+                 has_softmax + (grid.smx_counts ? 1u : 0u)},  // 0: no softmax; 1: a softmax; 2: and `c_smx` has the counts of the rows
             .compiler_include_paths = {kernel_include_dir()},
         });
 
     // ---- runtime args ----
-    std::vector<uint32_t> compute_args = {L};
-    for (uint32_t l = 0; l < L; l++) {
-        compute_args.insert(
-            compute_args.end(),
-            {plan.Kt[l], plan.Nt[l], plan.relu[l], plan.lut.base[l], plan.lut.count[l], plan.lut.fixed[l], plan.lut.softmax[l]});
-    }
+    const std::vector<uint32_t> compute_args = plan.compute_args();
     auto noc_of = [&](uint32_t r, uint32_t c) { return device->worker_core_from_logical_core(grid.core(r, c)); };
     const uint32_t nonce = next_mail_nonce();  // one for the launch: every core tags its messages with it
     for (uint32_t r = 0; r < R; r++) {

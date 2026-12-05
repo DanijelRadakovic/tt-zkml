@@ -54,6 +54,7 @@ struct MultiCorePlan {
     uint32_t cols_per_row = 1; // columns of cores one grid row takes on the chip
     uint32_t per_col = 1;      // cores of a grid row in one column of cores
     bool has_softmax = false;  // a layer is a softmax: `c_smx_out` and `c_smx` exist, and every layer goes through the writer
+    bool smx_counts = false;   // `c_smx` has room for the counts of the rows (multi_core_layout.hpp): wide slices use the table of results
     std::vector<zkml::common::CbSpec> cbs;  // in the order the program creates them
 
     tt::tt_metal::CoreCoord core(uint32_t r, uint32_t c) const { return {r * cols_per_row + c / per_col, c % per_col}; }
@@ -105,6 +106,12 @@ struct MultiCorePlan {
         const uint32_t f32 = tt::tile_size(tt::DataFormat::Float32);
         const bool has_softmax = std::any_of(p.lut.softmax.begin(), p.lut.softmax.end(), [](uint32_t s) { return s != 0; });
         g.has_softmax = has_softmax;
+        // the counts of the rows of a softmax: wanted when a softmax layer has slices of `smx_counts_tiles` tiles or more
+        bool want_counts = false;
+        for (uint32_t l = 0; l < p.layers; l++) {
+            want_counts = want_counts || (C > 1 && p.lut.softmax[l] != 0 && p.Nt[l] / C >= mc::smx_counts_tiles);
+        }
+        g.smx_counts = want_counts;
         auto buffers = [&](uint32_t w_pages) {
             std::vector<zkml::common::CbSpec> cbs = {
                 {mc::c_x, g.mt * p.Kt[0], in_bytes},
@@ -128,7 +135,7 @@ struct MultiCorePlan {
             cbs.push_back({mc::c_scale_out, zkml::network::scaler_pages, f32});
             cbs.push_back({mc::c_mail, 1, mc::mail_bytes(p.layers)});
             if (has_softmax) {
-                cbs.push_back({mc::c_smx, 1, mc::smx_bytes(g.mt, C)});
+                cbs.push_back({mc::c_smx, 1, mc::smx_bytes(g.mt, C, g.smx_counts)});
             }
             return cbs;
         };
@@ -137,6 +144,10 @@ struct MultiCorePlan {
         if (!cbs_fit_in_l1(device, g.cbs)) {
             g.w_pages = g.cap_w;
             g.cbs = buffers(g.w_pages);
+            if (!cbs_fit_in_l1(device, g.cbs) && g.smx_counts) {
+                g.smx_counts = false;  // without the counts: the softmax of a wide slice is then three passes, slower but the same result
+                g.cbs = buffers(g.w_pages);
+            }
             if (!cbs_fit_in_l1(device, g.cbs)) {
                 return no(fmt::format("the buffers of one of {} x {} cores do not fit in L1", R, C));
             }
@@ -168,8 +179,10 @@ inline double estimate_us(const NetworkPlan& p, uint32_t R, uint32_t C) {
         // (A softmax network without a column split still sends every layer through the ring and the writer; that detour is not in the
         // estimate: measured on 4 x 1, 128 x 512, it is within the noise of the softmax itself.)
         if (p.lut.softmax[l] != 0 && C > 1) {
-            // every core the softmax of its slice, three passes, and two rounds among the cores of the grid row
-            us += softmax_narrow_tile * mt * nt + 3.0;
+            // Every core the softmax of its slice, and two rounds among the cores of the grid row: three passes per row, or, for a slice
+            // of `smx_counts_tiles` tiles and more, the table of results per row from counts kept in L1 (assumed to fit). The second
+            // fitted on 2026-12-05, per band: 290 us for 8 tiles (4 x 2 at 512 features, 4 x 4 at 1024), 402 us for 16 (4 x 2 at 1024).
+            us += (nt < zkml::network::mc::smx_counts_tiles ? softmax_narrow_tile * mt * nt : mt * (14.0 * nt + 178.0)) + 3.0;
         } else if (p.lut.softmax[l] != 0) {
             us += mt * (p.Nt[l] < 4 ? softmax_narrow_tile * p.Nt[l] : softmax_wide_tile * p.Nt[l] + softmax_wide_band);
         } else if (p.lut.base[l] != zkml::network::no_lut) {

@@ -44,6 +44,24 @@ struct NetworkPlan {
     uint32_t out_tiles(uint32_t l) const { return Mt * Nt[l]; }
     uint32_t lut_tiles() const { return lut.tiles(); }
 
+    /// The run-time arguments of a compute kernel: `[0]` layers, then the two words of every layer (network_layout.hpp, `layer_arg`).
+    std::vector<uint32_t> compute_args() const {
+        namespace n = zkml::network;
+        std::vector<uint32_t> args = {layers};
+        for (uint32_t l = 0; l < layers; l++) {
+            TT_FATAL(
+                Kt[l] <= n::layer_arg_max_tiles && Nt[l] <= n::layer_arg_max_tiles && lut.count[l] <= n::layer_arg_max_tables,
+                "execute_network: layer {} has {} x {} tiles and {} tables, more than the arguments of the kernel can say",
+                l,
+                Kt[l],
+                Nt[l],
+                lut.count[l]);
+            args.push_back(n::layer_arg(Kt[l], Nt[l], relu[l] != 0, lut.fixed[l] != 0, lut.softmax[l] != 0, lut.count[l]));
+            args.push_back(lut.base[l]);
+        }
+        return args;
+    }
+
     /// Checks the tensors and the activations (TT_FATAL on a violation) and plans the buffers.
     static NetworkPlan make(
         const ttnn::Tensor& x,

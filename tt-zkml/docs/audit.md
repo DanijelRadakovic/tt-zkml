@@ -251,7 +251,7 @@ finite before and after the dtype's rounding (G6). Constraint degrees are at mos
   DEEP error about 2^-97. More queries or a larger blowup are needed for a proven level above 64 bits.
 * The Fiat-Shamir transcript is Blake2s with the statement mixed in first.
 * Supported ranges: `kx, kw in [-122, 127]` (every finite f32), a quantization shift of at least 1 for every non-zero float, `K <= 8192`, right shift of the requantization at most 20,
-  at most 584 layers (64 until 2026-12, section 14.4), every tensor at most `2^24` elements, fewer than p range lookups in total (G4), finite public floats before and after the dtype's
+  at most 1024 layers (64 until 2026-12, sections 14.4 and 16), every tensor at most `2^24` elements, fewer than p range lookups in total (G4), finite public floats before and after the dtype's
   rounding. Statements outside these are refused (by the prover and by the verifier), not unsound.
 * The proof is an integrity proof, not zero knowledge: the weights and the input are public inputs of the verifier. The output is public.
 * `verify` must be given `PublicInputs` from a trusted source (the model the verifier cares about). Everything about the network's structure is taken from it.
@@ -738,13 +738,36 @@ implementation, bit for bit (output, accumulators, scalers): 0 differences. What
 * **The nonce alone.** `AnEarlierSoftmaxGridRunDoesNotLeakIntoTheNext` fails when the nonce is constant AND the pages are not cleared (10 of
   50 runs wrong); with either one it passes. The case only the nonce covers, a run that was cut off, has no test: the reviewer killed runs
   in the middle of a softmax layer 15 times and found no failure even with the nonce off.
-* **Two grid columns and wide layers are slower than before.** The softmax of a slice is three passes over its bytes; complete rows of 128
-  features or more used a table of results per row. Measured against the previous commit, one softmax layer: 1024 features on 1 x 2, 2 x 2,
-  4 x 2: +27 to +31 %; 768 features on 4 x 2: +16 %; 512 features: 0 to +5 %. From three columns on it is faster (768 on 4 x 3: -18 %;
-  1024 on 1 x 16: -78 %). The grid the operation chooses avoids it in the cases looked at; a grid the caller forces does not.
+* **Two grid columns and wide layers were slower than before; changed after the round (2026-12-05), not reviewed.** The softmax of a slice
+  was three passes over its bytes; complete rows of 128 features or more had used a table of results per row. Measured by the reviewer
+  against the previous commit, one softmax layer: 1024 features on two columns +27 to +31 %, 768 features on 4 x 2 +16 %. Since then a slice
+  of 256 features and more uses the table as well, from counts of the byte values of every row that are kept in `c_smx` between the two
+  rounds (`softmax_count_row`, `softmax_sum_of_counts`, `softmax_results_of_counts` in `act_lut.hpp`; `smx_counts` in the layout and the
+  plan). Only the arithmetic of a core changed, not what the cores exchange. 128 x (512, 64, 1024) on 4 x 2: 697 us -> 459 us. Checked:
+  bit-exact against the CPU on 15 networks with slices of 256 to 512 features (softmax last and in the middle, fp32, 584 layers), new cases
+  in `SoftmaxOnAGridEdgeShapes` that fail under a mutation of the sum from the counts, all suites. The kernel-config buffer at 584 layers:
+  1.4 KB left in the tightest case measured (fp32, 11 x 10), down from 3 KB.
 * A host process that is killed during a run leaves the cores busy: the next device open fails until the board is reset. One follow-up run
   after such a kill hung instead (not reproduced, output not captured).
 * The check of the output bytes is weak for a softmax of 512 features and more (the output is all zero or one-hot); wrong sums there show
   through the accumulators of later layers. The arithmetic mutations were caught at 64 to 256 features.
 * Not done: the nonce after 262,143 launches or colliding across processes; a "landed" word faked by tensor data; watcher and profiler
   builds; two programs at once.
+
+## 16. After round 8: packed arguments and 1024 layers (not reviewed)
+
+Changes of 2026-12-05, after the rounds above, checked as described but not by an independent reviewer:
+
+* **The softmax of a wide slice** (section 15.4).
+* **The arguments of a layer of the compute kernels are two words instead of seven** (`layer_arg` in `network_layout.hpp`: the tile columns
+  of the input and of the output in 12 bits each, three flags, the number of tables in 5 bits; and the first table). The host refuses a
+  layer whose values do not fit the fields (`NetworkPlan::compute_args`). Checked: bit-exact against the CPU on one core and on grids.
+* **`max_layers` and the prover's `MAX_LAYERS` are 1024** (584 before). The limit of the device is the kernel-config buffer of a core:
+  found by running, the deepest network is 1126 layers in the tightest case (fp32, 11 x 10, every activation; 1127 is refused by tt-metal)
+  and 1190 on one core; 1024 leaves about 2.4 KB. For the prover nothing depends on the number (section 14.4: the lookup budget counts rows,
+  the tags are distinct up to it, which `a8_tags_are_distinct` runs; `4 * 1024 + 3 < 2^20`). Checked: 1024 layers bit-exact against the CPU
+  on eight networks and grids; 1024 layers of 32 x 64 run on the device, proven and verified (146 MB with ReLU, 188 MB with every
+  activation, 18 to 20 s); 1025 layers refused.
+* A verifier's bound on a hostile statement is 16 times the 64 layers the audits of the circuit assumed (the rows are bounded by the
+  lookup budget, each tensor by `2^24` elements). The dequantized output of the 1024-layer test network is inf (its float values leave the
+  range of an f32); the test compares it bit for bit.

@@ -327,7 +327,82 @@ inline void note_global_scaler(uint32_t cb) {
 // slice is final. `area`: `c_smx`; `me`: the grid column; `tag_of(kind)`: the tag of this layer.
 struct SoftmaxSplit {
     uint32_t cb_act, cb_out, cb_area, mt, nt, first, C, me, nonce, layer;
+    bool counts;  // `c_smx` has room for the counts of the rows: a slice of `smx_counts_tiles` tiles or more uses them
 };
+
+// A wide slice (multi_core_layout.hpp, `smx_counts`): the three steps of a row from the counts of its byte values instead of three passes.
+// Step 1 counts the bytes of the row (in local memory), returns its largest value and moves the 256 counts to `keep` in L1.
+inline int32_t softmax_count_row(const SoftmaxRow& r, uint32_t* keep) {
+    SoftmaxLocal& L = softmax_local;
+    for (uint32_t c = 0; c < r.chunks; c++) {
+        const softmax_word* p = r.run(c);
+        const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+        for (uint32_t i = 0; i < 4; i++) {
+            L.count[w[i] & 0xff]++;
+            L.count[(w[i] >> 8) & 0xff]++;
+            L.count[(w[i] >> 16) & 0xff]++;
+            L.count[w[i] >> 24]++;
+        }
+    }
+    int32_t m = -128;
+    for (int32_t b = 127; b >= 0; b--) {
+        if (L.count[b] != 0) {
+            m = b;
+            break;
+        }
+    }
+    for (uint32_t b = 0x80; m == -128 && b < 0x100; b++) {
+        if (L.count[b] != 0) {
+            m = -static_cast<int32_t>(b & 0x7f);
+        }
+    }
+    for (uint32_t b = 0; b < 256; b += 2) {
+        keep[b >> 1] = L.count[b] | (static_cast<uint32_t>(L.count[b + 1]) << 16);
+        L.count[b] = 0;
+        L.count[b + 1] = 0;
+    }
+    return m;
+}
+// Step 2: the sum of exp of the row's slice against the row's largest value `m`.
+inline uint32_t softmax_sum_of_counts(const uint32_t* keep, int32_t m) {
+    uint32_t sum = 0;
+    for (uint32_t b = 0; b < 256; b += 2) {
+        const uint32_t w = keep[b >> 1];
+        if (w != 0) {
+            sum += (w & 0xffff) * softmax_local.exp[m - softmax_value(b)] + (w >> 16) * softmax_local.exp[m - softmax_value(b + 1)];
+        }
+    }
+    return sum;
+}
+// Step 3: the result of every value that occurs in the row's slice, and the bytes replaced.
+inline void softmax_results_of_counts(const SoftmaxRow& r, const uint32_t* keep, int32_t m, uint32_t sum) {
+    SoftmaxLocal& L = softmax_local;
+    const uint32_t twice = sum == 0 ? 1 : 2 * sum, inv = 0xffffffffu / twice;
+    for (uint32_t b = 0; b < 256; b += 2) {
+        const uint32_t w = keep[b >> 1];
+        if (w != 0) {
+            for (uint32_t j = 0; j < 2; j++) {
+                if (((w >> (16 * j)) & 0xffff) != 0) {
+                    const uint32_t q = softmax_div(256u * L.exp[m - softmax_value(b + j)] + sum, twice, inv);
+                    L.out[b + j] = static_cast<uint8_t>(q > 127 ? 127 : q);
+                }
+            }
+        }
+    }
+    for (uint32_t c = 0; c < r.chunks; c++) {
+        softmax_word* p = r.run(c);
+        const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+        uint32_t o[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            o[i] = L.out[w[i] & 0xff] | (L.out[(w[i] >> 8) & 0xff] << 8) | (L.out[(w[i] >> 16) & 0xff] << 16) |
+                   (static_cast<uint32_t>(L.out[w[i] >> 24]) << 24);
+        }
+        p[0] = o[0];
+        p[1] = o[1];
+        p[2] = o[2];
+        p[3] = o[3];
+    }
+}
 inline void softmax_split(const SoftmaxSplit& a) {
     namespace mc = zkml::network::mc;
     ckernel::tensix_sync();
@@ -363,11 +438,16 @@ inline void softmax_split(const SoftmaxSplit& a) {
             softmax_band(slice + m * tile_bytes, a.nt, stride);
         }
     } else {
+        // a wide slice: the counts of the byte values of every row, kept in `c_smx` between the steps (in the 16 bits of a count: a slice
+        // has at most 1024 features)
+        const bool wide = a.counts && a.nt >= mc::smx_counts_tiles;
+        uint32_t* counts = reinterpret_cast<uint32_t*>(area + mc::smx_counts(a.mt, a.C));
         int8_t* row_max = reinterpret_cast<int8_t*>(area + mc::smx_scratch(0, a.mt, a.C));
         uint32_t* row_sum = reinterpret_cast<uint32_t*>(area + mc::smx_scratch(1, a.mt, a.C));
         hand_over(0, mc::smx_max, [&](uint8_t* page) {
             for (uint32_t r = 0; r < rows; r++) {
-                page[r] = static_cast<uint8_t>(SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).largest());
+                const SoftmaxRow row(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31);
+                page[r] = static_cast<uint8_t>(wide ? softmax_count_row(row, counts + r * 128) : row.largest());
             }
         });
         for (uint32_t p = 0; p < a.C; p++) {
@@ -385,7 +465,8 @@ inline void softmax_split(const SoftmaxSplit& a) {
         hand_over(1, mc::smx_sum, [&](uint8_t* page) {
             uint32_t* sums = reinterpret_cast<uint32_t*>(page);
             for (uint32_t r = 0; r < rows; r++) {
-                sums[r] = SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).sum(row_max[r]);
+                sums[r] = wide ? softmax_sum_of_counts(counts + r * 128, row_max[r])
+                               : SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).sum(row_max[r]);
             }
         });
         for (uint32_t p = 0; p < a.C; p++) {
@@ -400,7 +481,12 @@ inline void softmax_split(const SoftmaxSplit& a) {
             row_sum[r] = sum;
         }
         for (uint32_t r = 0; r < rows; r++) {
-            SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).results(row_max[r], row_sum[r]);
+            const SoftmaxRow row(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31);
+            if (wide) {
+                softmax_results_of_counts(row, counts + r * 128, row_max[r], row_sum[r]);
+            } else {
+                row.results(row_max[r], row_sum[r]);
+            }
         }
         // the results are in L1 before the writer is told to send them
         invalidate_l1_cache();

@@ -34,7 +34,7 @@ using namespace tt::tt_metal;
 
 int main(int argc, char** argv) {
     if (argc < 8) {
-        std::fprintf(stderr, "usage: %s <full|split> <M> <N> <RxC> <gauss|uniform|relu> <e> <iterations>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <full|split|splith> <M> <N> <RxC> <gauss|uniform|relu> <e> <iterations>\n", argv[0]);
         return 2;
     }
     const std::string mode_arg = argv[1], dist = argv[5];
@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "bad arguments (R divides M / 32, C <= 16 divides N / 32, at most 4 tile rows per core, N <= 1024)\n");
         return 2;
     }
-    const uint32_t mode = mode_arg == "split" ? 1 : 0;
+    const uint32_t mode = mode_arg == "split" ? 1 : (mode_arg == "splith" ? 2 : 0);
     const uint32_t Mt = M / 32, Nt = N / 32, mt = Mt / R;
     const uint32_t e_index = zkml::activation::softmax_exponent_index(e);
 
@@ -117,9 +117,9 @@ int main(int argc, char** argv) {
     const CoreRangeSet cores(ranges);
     const uint32_t tiles = mt * (mode == 0 ? Nt : Nt / C), rows = 32 * mt;
     const uint32_t slot1 = (16 + rows + 63) & ~63u, slot2 = (16 + 4 * rows + 63) & ~63u;
-    const uint32_t sizes[8] = {1024, tiles * 1024, tiles * 1024, 2 * 1024, 2 * 64, C * slot1, C * slot2, 256};
-    const uint32_t pages[8] = {1024, tiles * 1024, tiles * 1024, 1024, 64, C * slot1, C * slot2, 256};
-    for (uint32_t cb = 0; cb < 8; cb++) {
+    const uint32_t sizes[9] = {1024, tiles * 1024, tiles * 1024, 2 * 1024, 2 * 64, C * slot1, C * slot2, 256, rows * 512};
+    const uint32_t pages[9] = {1024, tiles * 1024, tiles * 1024, 1024, 64, C * slot1, C * slot2, 256, rows * 512};
+    for (uint32_t cb = 0; cb < 9; cb++) {
         CreateCircularBuffer(program, cores, CircularBufferConfig(sizes[cb], {{cb, tt::DataFormat::UInt8}}).set_page_size(cb, pages[cb]));
     }
     std::vector<uint32_t> ct;
@@ -138,7 +138,7 @@ int main(int argc, char** argv) {
                 program, worker, core_of(rr, c),
                 {mode, static_cast<uint32_t>(in_buf->address()), static_cast<uint32_t>(out_buf->address()), static_cast<uint32_t>(res_buf->address()),
                  rr * C + c, mt, Nt, C, rr * mt, c, iters});
-            std::vector<uint32_t> wa = {mode == 1 ? iters : 0u, mt, C, c};
+            std::vector<uint32_t> wa = {mode != 0 ? iters : 0u, mt, C, c};
             for (uint32_t p = 0; p < C; p++) {
                 const auto v = dev->worker_core_from_logical_core(core_of(rr, p));
                 wa.insert(wa.end(), {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y)});

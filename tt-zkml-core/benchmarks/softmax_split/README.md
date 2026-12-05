@@ -37,3 +37,35 @@ In the operation since 2026-12-04 (`softmax_split` in `act_lut.hpp`, the writer,
 10, the grid as given): 128 x 512 with a last softmax, 16 layers, on 4 x 16: 536 us -> 265 us (best CPU 564 us); 200 layers with a softmax
 every 8: 11.6 ms -> 4.4 ms (best CPU 8.9 ms); 512 x 512 on 8 x 8, the same network: 23.7 ms -> 11.5 ms (best CPU 16.0 ms). One softmax
 layer of 128 x 512 on 4 x 16: about 330 us -> about 80 us.
+
+## Option 3: the split with the counts of a row kept between the rounds (`splith`)
+
+The split works on a slice with three passes per row because the table of results per row (the histogram) needs the row's sum, which is
+only known after round 2. `splith` counts the byte values of a row once, in the first step, and keeps the 256 counts of every row in L1
+(512 bytes per row of the core, 16 KB per tile row) for the two later steps. `run_h.sh` is the sweep, `results/splith.txt` its output
+(every run: 0 bytes differ). Time of one softmax layer, M = 128, 2026-12-05:
+
+| features | grid | features of a slice | full | split | splith |
+|---|---|---|---|---|---|
+| 1024 | 4 x 2 | 512 | 642 us | 874 us | **516 us** |
+| 1024 | 4 x 4 | 256 | 642 us | 442 us | **382 us** |
+| 1024 | 4 x 8 | 128 | 642 us | **228 us** | 295 us |
+| 1024 | 4 x 16 | 64 | 642 us | **125 us** | 239 us |
+| 768 | 4 x 2 | 384 | 528 us | 658 us | **451 us** |
+| 768 | 4 x 3 | 256 | 528 us | 441 us | **381 us** |
+| 512 | 4 x 2 | 256 | 411 us | 441 us | **379 us** |
+| 512 | 4 x 4 | 128 | 411 us | **225 us** | 292 us |
+| 512 | 4 x 16 | 32 | 411 us | **71 us** | 197 us |
+| 256 | 4 x 2 | 128 | 285 us | **223 us** | 290 us |
+| 128 | 4 x 2 | 64 | 208 us | **114 us** | 228 us |
+
+* `splith` is about 21 ns per element and 5 us per row (the counts moved to L1 and read twice); the split is 53 to 69 ns per element and
+  nothing per row. They cross between 128 and 256 features per slice.
+* With `splith` for slices of 256 features and more and the split below, no grid in the sweep is slower than the complete rows: the two
+  columns that the split made 16 to 31 % slower (audit round 8) become 8 to 20 % faster.
+
+In the operation since 2026-12-05 for slices of 256 features and more (`smx_counts_tiles = 8` in `multi_core_layout.hpp`;
+`softmax_count_row` and friends in `act_lut.hpp`; the counts are in `c_smx` when they fit L1). Measured there: 128 x (512, 64, 1024),
+last layer softmax, on 4 x 2: 697 us -> 459 us, and the operation now chooses 4 x 2 instead of 4 x 1 (587 us -> 462 us); 256 rows on
+8 x 2: 701 us -> 415 us; a softmax of 768 features on 4 x 3: 372 us -> 343 us; 20 layers with a last softmax of 1024 on 4 x 2: 1240 us ->
+1003 us. Grids with narrow slices are unchanged.

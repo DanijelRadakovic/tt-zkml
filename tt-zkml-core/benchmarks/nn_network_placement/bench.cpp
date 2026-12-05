@@ -278,12 +278,7 @@ int main(int argc, char** argv) {
             .compiler_include_paths = {include_dir},
         });
 
-    std::vector<uint32_t> compute_args = {L};
-    for (uint32_t l = 0; l < L; l++) {
-        compute_args.insert(
-            compute_args.end(),
-            {plan.Kt[l], plan.Nt[l], plan.relu[l], plan.lut.base[l], plan.lut.count[l], plan.lut.fixed[l], plan.lut.softmax[l]});
-    }
+    const std::vector<uint32_t> compute_args = plan.compute_args();
     auto noc_of = [&](uint32_t r, uint32_t c) { return device->worker_core_from_logical_core(core_of(r, c)); };
     uint64_t hops_row = 0, hops_col = 0;  // sum of the |dx| + |dy| between the cores of a grid row / of a grid column
     for (uint32_t r = 0; r < R; r++) {

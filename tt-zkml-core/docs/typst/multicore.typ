@@ -995,6 +995,22 @@ _Measured_ at 584 layers with tt-metal's own telemetry (`TT_METAL_LOG_JIT_TELEME
 
 #note[The proof side has the same limit since then: `MAX_LAYERS` of the Rust crate was 64 and is 584. A 584-layer network (layers of 32 x 64, batch 32) is run on the device, proven and verified in the device test, in 10 to 11 s; its proof has 83 MB with ReLU and 107 MB with every activation, because every layer adds its own components to the proof.]
 
+*Packed arguments and 1024 layers (2026-12-05).* The softmax work of that week made the kernels larger, and at 584 layers the free part of the buffer fell to 1.4 KB. The seven words of a layer in the compute kernel are now two: the tile columns of the input and of the output (12 bits each), three flags and the number of tables (5 bits) in one word, and the first table of the layer in the other. The writer had already gone from three words per layer to one. The arguments of a layer are now 24 bytes on all three kernels together (8 compute, 12 reader, 4 writer) instead of 44 to 52, which left 13.0 KB free at 584 layers in the tightest case.
+
+The real maximum was then found by running networks of growing depth until tt-metal refused the program, each compared bit for bit with the CPU:
+
+#tbl((1fr, auto, auto),
+  [*Network, grid*], [*Deepest that runs*], [*First that is refused*],
+  [fp32 input, 352 x 320, every activation, 11 x 10 (the tightest found)], [1126 layers], [1127],
+  [bf16, 64 x 64, every activation, one core], [1190 layers], [1191],
+)
+
+The limit is the kernel-config buffer in both; the numbers of arguments are far from theirs (the reader has 3076 of 4094 at 1024 layers). *`max_layers` is now 1024*, and so is the limit of the prover: about 2.4 KB of the buffer are then free in the tightest case, room for the kernels to grow. The earlier limit had been set at the edge, and the next addition to a kernel then needed this packing first. Checked at 1024 layers, bit for bit: fp32 on all 110 cores and on 5 x 16, every activation; bf16 on one core, 2 x 2, 4 x 2 with a wide last softmax, 4 x 16 and 8 x 8. Time: 128 x 512 on 4 x 16, 1024 layers, 10.4 ms with ReLU and 22.0 ms with every activation; 512 x 512 on 8 x 8, 19.1 ms. A 1024-layer network of 32 x 64 layers is run on the device, proven and verified in the device test in 18 to 20 s; the proof has 146 MB with ReLU and 188 MB with every activation.
+
+#note[On a grid every core keeps 128 bytes of L1 per layer for the scalers the first core writes out: 140 KB at 1024 layers, which a shape that only just fits L1 does not have. And the float value of the output of a very deep network can leave the range of a 32-bit float (the test network above does: its dequantized output is inf); the integers, which are what is proven, are not affected.]
+
+The table below is what was written before that change: its first row is done.
+
 To go deeper the arguments have to shrink, since the kernel text is fixed:
 
 #tbl((auto, 1fr, auto),
@@ -1028,7 +1044,21 @@ One softmax layer of 128 x 512 on 4 x 16 cores went from about 920 us to about 8
 
 The split added code to the compute kernel and to the writer, and at 584 layers the program no longer fit the kernel-config buffer on a wide grid (528 bytes over, @depth). The writer now takes one argument word per layer instead of three (the first column tile of a layer's accumulator is the sum of the widths before it; the softmax flag is a bit of the width), which leaves 4.1 to 4.9 KB at 584 layers on a grid, more than before.
 
-#note[The split softmax was reviewed in audit round 8 (`tt-zkml/docs/audit.md`, section 15): three independent reviewers, about 1,820 runs compared bit for bit with the CPU, 0 differences and no hang. What the round changed: a slot is sent in two parts (the values, and the tag only when every core has acknowledged them), a test with networks whose slots overlap what an earlier program left (it fails without the nonce and the clearing of the pages), a test of shapes nothing reached before, and a row sum of 0 can no longer hang a core. What it left: with two grid columns and layers of 768 features or more the softmax is 16 to 31 % slower than before the split (from three columns on it is faster; the grid the operation chooses avoids two columns there), and some guards have no test that fails without them.]
+*Wide slices (2026-12-05).* The softmax of a slice was three passes over its bytes for every width, and complete rows of a wide layer had been done with a table of results per row, so with two grid columns and a layer of 768 features or more the split was 16 to 31 % slower than what it replaced, and the operation chose one column for such layers. A slice of 256 features and more now uses the table too: the byte values of a row are counted once, in the first step, and the 256 counts of every row are kept in L1 between the two rounds (512 bytes per row of the core; without them, if they do not fit, three passes). Measured first in `benchmarks/softmax_split` ("option 3"), then in the operation, on networks where a narrow layer limits the grid to two or three columns and the last layer is a wide softmax:
+
+#tbl((1fr, auto, auto, auto),
+  [*Network (batch; layer widths)*], [*Chosen before*], [*Chosen now*], [*Change*],
+  [128; 512, 64, 1024], [4 x 1: 587 us], [4 x 2: 462 us], [- 21 %],
+  [256; 512, 64, 1024], [8 x 1: 551 us], [8 x 2: 416 us], [- 25 %],
+  [512; 512, 64, 1024], [8 x 1: 1085 us], [8 x 2: 821 us], [- 24 %],
+  [128; 512, 128, 64, 1024], [4 x 1: 567 us], [4 x 2: 427 us], [- 25 %],
+  [128; 256, 96, 768], [4 x 3: 372 us], [4 x 3: 343 us], [- 8 %],
+  [128; 20 layers of 64, 1024, 512, the last 1024], [4 x 2: 1240 us], [4 x 2: 1003 us], [- 19 %],
+)
+
+The same grid before and after, 128; 512, 64, 1024 on 4 x 2: 697 us and 459 us. Networks with narrow slices are unchanged (128 x 512, a softmax every 8 layers, 4 x 16: 4.5 ms).
+
+#note[The split softmax was reviewed in audit round 8 (`tt-zkml/docs/audit.md`, section 15): three independent reviewers, about 1,820 runs compared bit for bit with the CPU, 0 differences and no hang. What the round changed: a slot is sent in two parts (the values, and the tag only when every core has acknowledged them), a test with networks whose slots overlap what an earlier program left (it fails without the nonce and the clearing of the pages), a test of shapes nothing reached before, and a row sum of 0 can no longer hang a core. What it left: some guards have no test that fails without them; and it found the split 16 to 31 % slower than before with two grid columns and layers of 768 features or more, which the wide slices above have since removed (that change to the arithmetic of a core came after the round).]
 
 == What the fixes cost
 
@@ -1044,6 +1074,6 @@ _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.
 
 + *The exchange.* It is the largest loss at 16 cores per row. Multicast and using both NoCs did not solve it. Not tried yet: a 2-D block of cores per row so the traffic spreads over more links, and staggering the senders.
 + *K above 1024.* The grid program uses only the float requantizer, so a network with a wider layer runs on one core.
-+ *The softmax with two or three grid columns.* The softmax of a slice is three passes over its bytes (41 ns per element); the complete rows of a wide layer are done with a table of results per row (about 20 ns per element at 512 features), which the two rounds do not allow. So with two grid columns the split softmax is slightly slower than the old way was (measured in `benchmarks/softmax_split`: 0.9 times), and it pays from four columns on. The grid the operation chooses for a wide layer has more columns than that.
++ *More than 1024 layers.* The kernel-config buffer holds 1126 layers in the tightest case measured (@depth); the limit is 1024 to leave room. Beyond that the arguments of the reader (3 words per layer) and of the compute kernel would have to become data that the reader brings in, or the kernels smaller.
 + *The estimate.* It is a fit to a few shapes on one card. A grid with one tile per core is where it is weakest.
 + *The host cost of a call on many cores.* The wall time is 30 to 100 us above the time on the chip in these runs; it was not studied further.

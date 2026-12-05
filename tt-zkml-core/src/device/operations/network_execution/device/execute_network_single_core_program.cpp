@@ -133,18 +133,9 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         });
 
     // ---- runtime args ----
-    // compute: [0] number of layers, then per layer (Kt, Nt, relu, first lookup table or no_lut, number of tables, fixed output exponent, softmax).
-    // They follow from the shapes and the activations, which are part of the cache key, so they are not touched on a cache hit.
-    std::vector<uint32_t> compute_args = {L};
-    for (uint32_t l = 0; l < L; l++) {
-        compute_args.push_back(plan.Kt[l]);
-        compute_args.push_back(plan.Nt[l]);
-        compute_args.push_back(plan.relu[l]);
-        compute_args.push_back(plan.lut.base[l]);
-        compute_args.push_back(plan.lut.count[l]);
-        compute_args.push_back(plan.lut.fixed[l]);
-        compute_args.push_back(plan.lut.softmax[l]);
-    }
+    // compute: [0] number of layers, then two words per layer (NetworkPlan::compute_args). They follow from the shapes and the activations,
+    // which are part of the cache key, so they are not touched on a cache hit.
+    const std::vector<uint32_t> compute_args = plan.compute_args();
     SetRuntimeArgs(program, compute_id, core, compute_args);
     // reader: [0] x address, [1] x tiles, [2] address of the lookup tables, then per layer (weight address, weight tiles)
     std::vector<uint32_t> reader_args = {

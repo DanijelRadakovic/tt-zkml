@@ -24,8 +24,8 @@ pub const MAX_SHIFT: u32 = 20;
 /// `MAX_LAYERS` is the depth the device runs (`max_layers` of tt-zkml-core, set by the run-time arguments of its kernels). Nothing in the
 /// constraints depends on the number: the LogUp counts are bounded by `check_lookup_budget` (rows, whatever the number of layers), the tags of
 /// the tensor relation are distinct for every layer up to it (`4 * l + 3 < 2^20`, the float counters `2^20 + tensor`, the pre-activations
-/// `2^21 + l`), a leaky ReLU's table id is `16 + l`, and the sums of exponents are in `i64`. It was 64 until 2026-12.
-pub const MAX_LAYERS: usize = 584;
+/// `2^21 + l`), a leaky ReLU's table id is `16 + l`, and the sums of exponents are in `i64`. It was 64 until 2026-12-04, then 584.
+pub const MAX_LAYERS: usize = 1024;
 pub const MAX_TENSOR_ELEMENTS: usize = 1 << 24;
 
 /// The activation of a layer. The ReLU is exact on the integer accumulator, before the requantization. The others are lookup tables on the

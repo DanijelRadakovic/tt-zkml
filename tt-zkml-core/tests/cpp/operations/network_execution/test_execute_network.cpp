@@ -986,7 +986,8 @@ TEST_F(ExecuteNetworkBf16, AnEarlierSoftmaxGridRunDoesNotLeakIntoTheNext) {
 // Shapes of the softmax on a grid that the other tests do not reach (audit round 8): a slice whose rows are all negative while the row's
 // largest value is in another slice (the row maximum travels as a signed byte); slices of 3 and 6 tiles and three grid columns, fp32
 // input, softmax on every layer; 32 tile rows on one core (a slot of 4 KB); a grid row of 16 cores, a one-layer network and a last softmax
-// wider than every other layer; the second run of a grid is a cache hit.
+// wider than every other layer; slices of 256, 384 and 512 features (the softmax of a wide slice is computed another way than that of a
+// narrow one); the second run of a grid is a cache hit.
 TEST_F(ExecuteNetwork, SoftmaxOnAGridEdgeShapes) {
     using zkml::prim::NetworkGrid;
     struct Case {
@@ -1002,6 +1003,11 @@ TEST_F(ExecuteNetwork, SoftmaxOnAGridEdgeShapes) {
         {96, 96, {96, 192, 96}, {{1, 3}, {3, 3}, {3, 1}}, 0},
         {1024, 64, {128, 64}, {{1, 2}}, 0},
         {64, 64, {512}, {{1, 16}, {2, 16}}, 0},
+        // slices of 256 features and more: the table of results per row from the counts kept in L1 (and a slice of one tile in between)
+        {64, 64, {512, 64, 512}, {{1, 2}, {2, 2}}, 0},
+        {64, 64, {1024, 64}, {{1, 2}, {2, 2}}, 0},
+        {64, 64, {512, 256}, {{1, 2}, {2, 2}}, 1},
+        {128, 64, {768, 96, 768}, {{2, 3}, {4, 1}}, 0},
     };
     uint32_t seed = 7100;
     for (const auto& c : cases) {

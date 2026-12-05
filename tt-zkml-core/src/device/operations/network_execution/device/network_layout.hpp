@@ -50,20 +50,46 @@ constexpr uint32_t luts_per_tile = 4;
 /// arguments, the scalers tensor (1 + 2 per layer tiles), the packed accumulators, and on a grid the stored scalers of the mailbox (64
 /// bytes per scaler).
 ///
-/// 584 is the largest depth tt-metal accepts: the compute kernel has 1 + 7 arguments per layer, on a grid 2 more (`compute_tail_args`), and
-/// a kernel may have 4094 (1 + 7 * 584 + 2 = 4091; the assertion below ties the three numbers). The second limit is behind it: the
-/// arguments of the three kernels (44 bytes per layer, on one core and on a grid: 28 compute, 12 reader, 4 writer) share the kernel-config
-/// buffer of a core (70688 bytes on Blackhole) with the kernel text (about 41.5 KB on one core, 40 KB on a grid, the same within 300 bytes
-/// for every activation). Measured at 584 layers (tt-metal's telemetry, TT_METAL_LOG_JIT_TELEMETRY=1): about 3 KB of the buffer left on one
-/// core and 4 KB on a grid. Run at 584 layers and checked bit for bit against the CPU: every activation on one core and on 2 x 2 cores,
-/// ReLU and all activations mixed on 4 x 16 (benchmarks/nn_network_deep). Beyond the limit tt-metal throws when it builds the program; a
-/// deeper network needs fewer argument words per layer (docs/multicore.pdf, the audit section).
-constexpr uint32_t max_layers = 584;
+/// The limit is the kernel-config buffer of a core (70688 bytes on Blackhole), which the arguments of the three kernels share with the
+/// kernel text (about 42 to 43 KB): 24 bytes per layer (8 compute: two packed words, `layer_arg` below; 12 reader; 4 writer). Measured by
+/// running it (2026-12-05, bit for bit against the CPU): 1126 layers in the tightest case found (fp32 input, 11 x 10 cores, every
+/// activation; 1127 is refused by tt-metal: "Program size too large for kernel config buffer"), 1190 on one core in bf16. 1024 leaves about
+/// 2.4 KB for the kernels to grow before a network at the limit stops fitting: the limit was once set at the edge (584, when the compute
+/// kernel had 7 words per layer and a kernel may have 4094), and the next addition to a kernel then needed the arguments packed first.
+/// The numbers of arguments are far from their limit (reader 4 + 3 L = 3076 of 4094). The prover has the same limit (`MAX_LAYERS` of the
+/// Rust crate). What else grows with the depth: the scalers tensor, the packed accumulators, and on a grid 128 bytes of L1 per layer for the
+/// stored scalers of the mailbox (140 KB per core at 1024 layers).
+constexpr uint32_t max_layers = 1024;
 /// The run-time arguments of the compute kernels: `[0]` layers, then `compute_args_per_layer` words per layer; the MultiCore kernel has
 /// `compute_tail_args` more (the nonce of the launch at `compute_nonce_arg(layers)`, then the grid column of the core).
-constexpr uint32_t compute_args_per_layer = 7;
+///
+/// The two words of a layer. The first is packed, because the arguments of a deep network are what fills the kernel-config buffer of a
+/// core (7 words per layer until 2026-12-05):
+///
+///     bits  0..11   Kt, the tile columns of the layer's input      (at most 4095: `layer_arg_max_tiles`)
+///     bits 12..23   Nt, the tile columns of its output
+///     bit  24       ReLU
+///     bit  25       the output of its table activation has the fixed exponent 7
+///     bit  26       softmax
+///     bits 27..31   the number of its tables, one per exponent      (at most 31: 19 for a table activation, 26 for the softmax)
+///
+/// The second is the first table of the layer in the bank, or `no_lut`.
+constexpr uint32_t compute_args_per_layer = 2;
 constexpr uint32_t compute_tail_args = 2;
 constexpr uint32_t compute_nonce_arg(uint32_t layers) { return 1 + compute_args_per_layer * layers; }
+constexpr uint32_t layer_arg_max_tiles = 4095;
+constexpr uint32_t layer_arg_max_tables = 31;
+constexpr uint32_t layer_arg(uint32_t Kt, uint32_t Nt, bool relu, bool fixed, bool softmax, uint32_t tables) {
+    return Kt | (Nt << 12) | (relu ? 1u << 24 : 0u) | (fixed ? 1u << 25 : 0u) | (softmax ? 1u << 26 : 0u) | (tables << 27);
+}
+constexpr uint32_t layer_arg_kt(uint32_t w) { return w & 0xfff; }
+constexpr uint32_t layer_arg_nt(uint32_t w) { return (w >> 12) & 0xfff; }
+constexpr bool layer_arg_relu(uint32_t w) { return ((w >> 24) & 1) != 0; }
+constexpr bool layer_arg_fixed(uint32_t w) { return ((w >> 25) & 1) != 0; }
+constexpr bool layer_arg_softmax(uint32_t w) { return ((w >> 26) & 1) != 0; }
+constexpr uint32_t layer_arg_tables(uint32_t w) { return w >> 27; }
+static_assert(layer_arg_kt(layer_arg(4095, 1, true, false, true, 31)) == 4095 && layer_arg_nt(layer_arg(1, 4095, false, true, false, 0)) == 4095);
+static_assert(layer_arg_tables(layer_arg(4095, 4095, true, true, true, 31)) == 31 && layer_arg_softmax(layer_arg(0, 0, false, false, true, 0)));
 constexpr uint32_t max_kernel_args = 4094;  // tt-metal: 4096 words per Tensix kernel, 2 of them its own
 static_assert(1 + compute_args_per_layer * max_layers + compute_tail_args <= max_kernel_args, "max_layers: the arguments of the compute kernel");
 

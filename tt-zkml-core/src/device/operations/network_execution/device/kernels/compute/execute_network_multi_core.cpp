@@ -37,9 +37,9 @@
  * - **Requantizer.** Only the float requantizer (K <= 1024); the program is not selected for a wider layer.
  *
  * **Compile-time args**: `[0]` mt, `[1]` fp32 input, `[2]` CAP_W, `[3]` CAP_ACC, `[4]` CAP_ACT (tiles), `[5]` R, `[6]` C, `[7]` tiles of the
- * lookup tables, `[8]` the exponent of the first table of an activation, `[9]` the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax.
- * **Runtime args**: `[0]` layers, then per layer `Kt, Nt (of the whole layer), relu, first table (or no_lut), number of tables, fixed output
- * exponent, softmax`: the arguments of the single-core kernel; then the nonce of the launch (the tags of the softmax, as the writer's) and
+ * lookup tables, `[8]` the exponent of the first table of an activation, `[9]` the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax, 2 if also `c_smx` has room for the counts of the rows.
+ * **Runtime args**: `[0]` layers, then two words per layer (the packed `Kt, Nt (of the whole layer), relu, fixed output exponent, softmax,
+ * number of tables` and the first table or no_lut: network_layout.hpp, `layer_arg`): the arguments of the single-core kernel; then the nonce of the launch (the tags of the softmax, as the writer's) and
  * the grid column of the core.
  * @pre fp32_dest_acc_en, HiFi4, `UnpackToDestFp32` for `c_acc`, `c_gscale` and (fp32 input) `c_x`, `c_w`. Kt <= 32, Nt divisible by C.
  */
@@ -65,7 +65,8 @@ constexpr bool AGREE_Q = R * C > 1;  // the core sees only its part of the accum
 // The output of every layer goes through the ring and the writer: with a column split it is spread over the cores of the grid row; with a
 // softmax layer the writer has to push the activation buffer of that layer, and a buffer has one producer for the whole run (the pack
 // RISC-V and the writer count the pushed tiles differently, so they cannot take turns).
-constexpr bool EXCHANGE = C > 1 || get_compile_time_arg_val(10) == 1;
+constexpr bool EXCHANGE = C > 1 || get_compile_time_arg_val(10) != 0;
+constexpr bool SMX_COUNTS = get_compile_time_arg_val(10) == 2;  // `c_smx` has the counts of the rows (multi_core_layout.hpp)
 constexpr uint32_t ARGS_PER_LAYER = net::compute_args_per_layer;
 
 // The page of the ring `c_out` its write pointer is at: the tiles pushed to it so far, modulo its size (the same on the three RISC-Vs).
@@ -207,13 +208,13 @@ ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y
         // After the token above: the writer writes the accumulator while the pack RISC-V computes. The pack RISC-V does nothing else until
         // the softmax of the slice is done (the next thing it is asked for, the scaler of the next weights, waits behind this).
         DeviceZoneScopedN("SOFTMAX");
-        PACK((zkml::act::softmax_split({cb_next, mc::c_smx_out, mc::c_smx, mt, nt, col * nt, C, col, nonce, l})));
+        PACK((zkml::act::softmax_split({cb_next, mc::c_smx_out, mc::c_smx, mt, nt, col * nt, C, col, nonce, l, SMX_COUNTS})));
     }
 }
 
 void kernel_main() {
     const uint32_t L = get_arg_val<uint32_t>(0);
-    const uint32_t Kt0 = get_arg_val<uint32_t>(1);
+    const uint32_t Kt0 = net::layer_arg_kt(get_arg_val<uint32_t>(1));
     compute_kernel_hw_startup(mc::c_x, mc::c_out);
     PACK((zkml::act::begin(mc::c_lut, LUT_TILES)));
 
@@ -231,14 +232,15 @@ void kernel_main() {
     const uint32_t col = get_arg_val<uint32_t>(net::compute_nonce_arg(L) + 1);
     for (uint32_t l = 0; l < L; l++) {
         const uint32_t a = 1 + ARGS_PER_LAYER * l;
+        const uint32_t w = get_arg_val<uint32_t>(a);  // the packed word of the layer: network_layout.hpp, `layer_arg`
         const Layer y{
-            get_arg_val<uint32_t>(a),
+            net::layer_arg_kt(w),
+            net::layer_arg_nt(w),
             get_arg_val<uint32_t>(a + 1),
-            get_arg_val<uint32_t>(a + 3),
-            get_arg_val<uint32_t>(a + 4),
-            get_arg_val<uint32_t>(a + 2) != 0,
-            get_arg_val<uint32_t>(a + 5) != 0,
-            get_arg_val<uint32_t>(a + 6) != 0};
+            net::layer_arg_tables(w),
+            net::layer_arg_relu(w),
+            net::layer_arg_fixed(w),
+            net::layer_arg_softmax(w)};
         const bool odd = (l & 1) != 0;
         run_layer(l, odd ? mc::c_act_b : mc::c_act_a, odd ? mc::c_act_a : mc::c_act_b, y, l + 1 == L, nonce, col);
     }

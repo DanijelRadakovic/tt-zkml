@@ -49,7 +49,8 @@
  * **Compile-time args**: `[0]` Mt, `[1]` fp32 input (1) or bf16 (0), `[2]` pages of the output ring, `[3]` `CAP_W`, `[4]` `CAP_QW`, `[5]`
  * `CAP_ACC`, `[6]` `CAP_ACT` (tiles), `[7]` tiles of the lookup tables (0: none), `[8]` the exponent of the first table of an activation, `[9]`
  * the exponent of the softmax's first table of exp.
- * **Runtime args**: `[0]` number of layers, then per layer `Kt, Nt, relu, first table (or no_lut), number of tables, fixed output exponent, softmax`.
+ * **Runtime args**: `[0]` number of layers, then two words per layer: `Kt, Nt, relu, fixed output exponent, softmax, number of tables` packed
+ * into one (network_layout.hpp, `layer_arg`), and the first table (or no_lut).
  * @pre  The program enables `fp32_dest_acc_en`, HiFi4. The input buffers use `UnpackToDestFp32` for fp32. Kt <= 2080.
  */
 // clang-format on
@@ -67,7 +68,7 @@ constexpr uint32_t CAP_ACT = get_compile_time_arg_val(6);
 constexpr uint32_t LUT_TILES = get_compile_time_arg_val(7);
 constexpr int32_t LUT_E_MIN = static_cast<int32_t>(get_compile_time_arg_val(8));
 constexpr int32_t SOFTMAX_E_MIN = static_cast<int32_t>(get_compile_time_arg_val(9));
-constexpr uint32_t ARGS_PER_LAYER = 7;
+constexpr uint32_t ARGS_PER_LAYER = net::compute_args_per_layer;
 
 // Pushes `pad` tiles of padding (no data) to cb, so that a buffer reused for the next layer is back at its start.
 ALWI void push_padding(uint32_t cb, uint32_t pad) {
@@ -160,7 +161,7 @@ ALWI void run_layer(
 
 void kernel_main() {
     const uint32_t L = get_arg_val<uint32_t>(0);
-    const uint32_t Kt0 = get_arg_val<uint32_t>(1);
+    const uint32_t Kt0 = net::layer_arg_kt(get_arg_val<uint32_t>(1));
     compute_kernel_hw_startup(net::c_x, net::c_out);
     PACK((zkml::act::begin(net::c_lut, LUT_TILES)));
 
@@ -174,13 +175,14 @@ void kernel_main() {
     }
     for (uint32_t l = 0; l < L; l++) {
         const uint32_t a = 1 + ARGS_PER_LAYER * l;
-        const uint32_t Kt = get_arg_val<uint32_t>(a);
-        const uint32_t Nt = get_arg_val<uint32_t>(a + 1);
-        const bool relu = get_arg_val<uint32_t>(a + 2) != 0;
-        const uint32_t lut_base = get_arg_val<uint32_t>(a + 3);
-        const uint32_t lut_count = get_arg_val<uint32_t>(a + 4);
-        const bool lut_fixed = get_arg_val<uint32_t>(a + 5) != 0;
-        const bool softmax = get_arg_val<uint32_t>(a + 6) != 0;
+        const uint32_t w = get_arg_val<uint32_t>(a);  // the packed word of the layer: network_layout.hpp, `layer_arg`
+        const uint32_t Kt = net::layer_arg_kt(w);
+        const uint32_t Nt = net::layer_arg_nt(w);
+        const bool relu = net::layer_arg_relu(w);
+        const uint32_t lut_base = get_arg_val<uint32_t>(a + 1);
+        const uint32_t lut_count = net::layer_arg_tables(w);
+        const bool lut_fixed = net::layer_arg_fixed(w);
+        const bool softmax = net::layer_arg_softmax(w);
         const bool odd = (l & 1) != 0;
         run_layer(l, odd ? net::c_act_b : net::c_act_a, odd ? net::c_act_a : net::c_act_b, Kt, Nt, relu, lut_base, lut_count, lut_fixed, softmax, l + 1 == L);
     }
