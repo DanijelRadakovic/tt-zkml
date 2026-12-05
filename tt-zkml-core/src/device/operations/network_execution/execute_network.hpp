@@ -52,6 +52,8 @@ struct NetworkResult {
     std::vector<float> scaler_values() const;
     /// The accumulators of all layers with ONE read of the device (`acc_raw(l)` reads the whole packed tensor for every layer).
     std::vector<std::vector<uint32_t>> acc_raw_all() const;
+    /// The same into memory of the caller: `dst[l]` has room for `[M, N_l]` row-major. No copy besides the one out of the device tensor.
+    void acc_raw_into(const std::vector<uint32_t*>& dst) const;
     /// The accumulator of layer l, `[M, N_l]` row-major, raw sign-magnitude bits (as in `acc`).
     std::vector<uint32_t> acc_raw(uint32_t l) const;
     /// The accumulator of layer l as signed integers.

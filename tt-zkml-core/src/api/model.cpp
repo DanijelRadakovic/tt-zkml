@@ -13,6 +13,7 @@
 
 #include <tt-metalium/host_api.hpp>
 #include <ttnn/device.hpp>
+#include <ttnn/tensor/host_buffer/functions.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/types.hpp>
 #include <tt-umd/pcie/pci_device.hpp>
@@ -82,6 +83,36 @@ Device::~Device() {
     }
 }
 
+Device::Device(std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh) : mesh_(std::move(mesh)) {}
+
+Devices::Devices(std::vector<uint32_t> ids) : ids_(std::move(ids)) {
+    const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
+    if (root == nullptr || *root == '\0') {
+        tt::tt_metal::SetRootDir(ZKML_TT_METAL_HOME);
+    }
+    if (ids_.empty()) {
+        for (uint32_t i = 0; i < Device::count(); i++) {
+            ids_.push_back(i);
+        }
+    }
+    if (ids_.empty()) {
+        throw std::runtime_error("no Tenstorrent device found");
+    }
+    std::vector<int> wanted(ids_.begin(), ids_.end());
+    // one unit mesh per device: each has its own command queue, so a program started on one does not wait for another
+    auto meshes = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(wanted, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE);
+    for (const uint32_t id : ids_) {
+        auto it = meshes.find(static_cast<int>(id));
+        if (it == meshes.end()) {
+            throw std::runtime_error("device " + std::to_string(id) + " could not be opened");
+        }
+        it->second->enable_program_cache();
+        devices_.push_back(std::unique_ptr<Device>(new Device(it->second)));
+    }
+}
+
+Devices::~Devices() = default;
+
 uint32_t Device::count() { return static_cast<uint32_t>(tt::umd::PCIDevice::enumerate_devices().size()); }
 
 Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype) :
@@ -132,7 +163,17 @@ void Model::load_parameters(const std::vector<std::vector<float>>& weights) {
     weights_ = std::move(loaded);
 }
 
-Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
+namespace {
+// what `start` leaves for `finish`: the device tensors of the run
+struct RunState {
+    zkml::prim::NetworkResult result;
+    uint32_t batch = 0;
+};
+}  // namespace
+
+Trace Model::forward(const std::vector<float>& x, uint32_t batch) const { return finish(start(x, batch)); }
+
+Model::Run Model::start(const std::vector<float>& x, uint32_t batch) const {
     if (weights_.empty()) {
         throw std::logic_error("forward: call load_parameters first");
     }
@@ -144,7 +185,9 @@ Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
         throw std::invalid_argument("forward: x must have batch * in_features = " + std::to_string(static_cast<size_t>(batch) * in) + " values");
     }
     ttnn::Tensor tx = ttnn::Tensor::from_vector(x, matrix_spec(batch, in, dtype_), mesh_.get());
-    const auto r = zkml::prim::execute_network(
+    auto state = std::make_shared<RunState>();
+    state->batch = batch;
+    state->result = zkml::prim::execute_network(
         tx,
         weights_,
         activations_of(layers_),
@@ -155,26 +198,95 @@ Trace Model::forward(const std::vector<float>& x, uint32_t batch) const {
                            lut_.front(),
                            activations_of(layers_),
                            zkml::prim::ActivationBank::bits_of(activations_of(layers_), slopes_of(layers_))}));
+    Run run;
+    run.state_ = std::move(state);
+    return run;
+}
 
+Trace Model::finish(Run run) const {
+    if (!run.state_) {
+        throw std::logic_error("finish: the run was not started (or was finished before)");
+    }
+    const auto state = std::static_pointer_cast<RunState>(run.state_);
     Trace t;
-    t.batch = batch;
-    t.in_features = in;
-    t.widths = r.widths;
-    t.output = r.out.to_vector<uint8_t>();
+    t.batch = state->batch;
+    t.in_features = layers_.front().in_features;
+    t.widths = state->result.widths;
+    const size_t L = t.widths.size();
+    t.output.resize(static_cast<size_t>(t.batch) * t.widths.back());
+    t.scaler_w.resize(L);
+    t.scaler_out.resize(L);
+    TraceDest dest;
+    dest.output = t.output.data();
+    dest.scaler_w = t.scaler_w.data();
+    dest.scaler_out = t.scaler_out.data();
+    for (size_t l = 0; l < L; l++) {
+        t.acc.emplace_back(static_cast<size_t>(t.batch) * t.widths[l]);
+        dest.acc.push_back(t.acc.back().data());
+    }
+    finish_into(std::move(run), dest);
+    t.scaler_x = dest.scaler_x;
+    t.output_exponent = dest.output_exponent;
+    return t;
+}
+
+void Model::finish_into(Run run, TraceDest& dest) const {
+    if (!run.state_) {
+        throw std::logic_error("finish: the run was not started (or was finished before)");
+    }
+    const auto state = std::static_pointer_cast<RunState>(run.state_);
+    const auto& r = state->result;
+    {
+        const ttnn::Tensor host = r.out.cpu(/*blocking=*/true).to_layout(ttnn::Layout::ROW_MAJOR);
+        const auto bytes = tt::tt_metal::host_buffer::get_as<uint8_t>(host);
+        std::copy(bytes.begin(), bytes.end(), dest.output);
+    }
     // one read of the scalers and one of the accumulators, whatever the number of layers
     const auto scalers = r.scaler_values();
-    t.acc = r.acc_raw_all();
-    t.scaler_x = scalers.at(0);
-    int64_t e = std::ilogb(t.scaler_x);
+    r.acc_raw_into(dest.acc);
+    dest.scaler_x = scalers.at(0);
+    int64_t e = std::ilogb(dest.scaler_x);
     for (uint32_t l = 0; l < r.layers(); l++) {
-        t.scaler_w.push_back(scalers.at(1 + l));
-        t.scaler_out.push_back(scalers.at(1 + r.layers() + l));
+        dest.scaler_w[l] = scalers.at(1 + l);
+        dest.scaler_out[l] = scalers.at(1 + r.layers() + l);
         const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
         e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_output_exponent
-                                                              : e + std::ilogb(t.scaler_w.back()) + std::ilogb(t.scaler_out.back());
+                                                              : e + std::ilogb(dest.scaler_w[l]) + std::ilogb(dest.scaler_out[l]);
     }
-    t.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));
-    return t;
+    dest.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));
+}
+
+ModelGroup::ModelGroup(Devices& devices, std::vector<LayerSpec> layers, DataType dtype) {
+    if (devices.size() == 0) {
+        throw std::invalid_argument("a model group needs at least one device");
+    }
+    for (size_t i = 0; i < devices.size(); i++) {
+        models_.emplace_back(devices[i], layers, dtype);
+    }
+}
+
+void ModelGroup::load_parameters(const std::vector<std::vector<float>>& weights) {
+    for (auto& m : models_) {
+        m.load_parameters(weights);
+    }
+}
+
+std::vector<Trace> ModelGroup::forward(const std::vector<std::vector<float>>& inputs, uint32_t batch) const {
+    std::vector<Trace> traces;
+    traces.reserve(inputs.size());
+    for (size_t first = 0; first < inputs.size(); first += models_.size()) {
+        const size_t n = std::min(models_.size(), inputs.size() - first);
+        // start one run on every device, then collect them: the devices compute at the same time
+        std::vector<Model::Run> runs;
+        for (size_t i = 0; i < n; i++) {
+            runs.push_back(models_[i].start(inputs[first + i], batch));
+        }
+        // (Reading the traces from one thread per device was measured and is not faster: see benchmarks/multi_card/README.md.)
+        for (size_t i = 0; i < n; i++) {
+            traces.push_back(models_[i].finish(std::move(runs[i])));
+        }
+    }
+    return traces;
 }
 
 }  // namespace zkml

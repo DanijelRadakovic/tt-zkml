@@ -38,10 +38,17 @@ target_include_directories(zkml_ops PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_ops PUBLIC TTNN::TTNN)
 
 # The public C++ API (src/api): zkml::Device, zkml::Model, zkml::Trace on top of the operations. The C ABI of the repository's abi/ project wraps it.
-add_library(zkml_api STATIC src/api/model.cpp)
+add_library(zkml_api STATIC src/api/model.cpp src/api/card_pool.cpp)
 add_library(tt_zkml::core ALIAS zkml_api)
 target_link_libraries(zkml_api PUBLIC zkml_ops)
 target_compile_definitions(zkml_api PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# The worker process of zkml::CardPool (one per card; api/card_pool.hpp). The library starts the one built here unless
+# $ZKML_CARD_WORKER names another.
+add_executable(zkml_card_worker src/api/card_worker.cpp)
+target_link_libraries(zkml_card_worker PRIVATE zkml_api)
+set_target_properties(zkml_card_worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(zkml_api PRIVATE ZKML_CARD_WORKER_PATH="${CMAKE_CURRENT_BINARY_DIR}/zkml_card_worker")
 
 # Tests (GoogleTest; every one needs a Tenstorrent device).
 # tt-metal builds GoogleTest but installs no CMake config for it, so use its build products directly.
@@ -187,6 +194,15 @@ add_executable(zkml_softmax_split_bench benchmarks/softmax_split/bench.cpp)
 target_include_directories(zkml_softmax_split_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_softmax_split_bench PRIVATE TT::Metalium)
 target_compile_definitions(zkml_softmax_split_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# Several cards: what the machine has (benchmarks/multi_card/)
+add_executable(zkml_cards_probe benchmarks/multi_card/probe.cpp)
+target_link_libraries(zkml_cards_probe PRIVATE TT::Metalium)
+target_compile_definitions(zkml_cards_probe PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+add_executable(zkml_cards_bench benchmarks/multi_card/bench.cpp)
+target_link_libraries(zkml_cards_bench PRIVATE zkml_api)
+add_executable(zkml_cards_pool_bench benchmarks/multi_card/pool_bench.cpp)
+target_link_libraries(zkml_cards_pool_bench PRIVATE zkml_api)
 
 # API documentation from the Doxygen comments in src/: `cmake --build .build/default --target docs`,
 # output in <build dir>/docs/html/index.html. Optional: the target exists only if Doxygen is installed.

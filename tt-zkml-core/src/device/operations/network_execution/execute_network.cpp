@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include "ttnn/tensor/host_buffer/functions.hpp"
 #include "execute_network.hpp"
 
 #include <algorithm>
@@ -45,19 +46,31 @@ std::vector<float> NetworkResult::scaler_values() const {
     }
     return v;
 }
-std::vector<std::vector<uint32_t>> NetworkResult::acc_raw_all() const {
-    const auto all = acc.to_vector<uint32_t>();
+void NetworkResult::acc_raw_into(const std::vector<uint32_t*>& dst) const {
+    // one read of the device and one conversion to row-major; the columns of every layer then go straight to where the caller wants them
+    // (`to_vector` would copy the whole tensor once more)
+    const ttnn::Tensor host = acc.cpu(/*blocking=*/true).to_layout(ttnn::Layout::ROW_MAJOR);
+    const auto all = tt::tt_metal::host_buffer::get_as<uint32_t>(host);
     const size_t total = std::accumulate(widths.begin(), widths.end(), size_t{0});
     const size_t m = all.size() / total;
-    std::vector<std::vector<uint32_t>> v;
     size_t off = 0;
-    for (const uint32_t n : widths) {
-        v.emplace_back(m * n);
+    for (size_t l = 0; l < widths.size(); l++) {
+        const size_t n = widths[l];
         for (size_t i = 0; i < m; i++) {
-            std::copy_n(&all[i * total + off], n, &v.back()[i * n]);
+            std::copy_n(&all[i * total + off], n, dst[l] + i * n);
         }
         off += n;
     }
+}
+std::vector<std::vector<uint32_t>> NetworkResult::acc_raw_all() const {
+    const size_t m = out.logical_shape()[0];
+    std::vector<std::vector<uint32_t>> v;
+    std::vector<uint32_t*> dst;
+    for (const uint32_t n : widths) {
+        v.emplace_back(m * n);
+        dst.push_back(v.back().data());
+    }
+    acc_raw_into(dst);
     return v;
 }
 std::vector<int32_t> NetworkResult::acc_values(uint32_t l) const {

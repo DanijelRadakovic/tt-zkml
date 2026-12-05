@@ -1,0 +1,25 @@
+# 2026-12-05T02:32Z, window 8 s
+processes n=1 M=128 widths=512 L=32: passes_per_s=310.5 wrong=0
+processes n=2 M=128 widths=512 L=32: passes_per_s=452.0 wrong=0
+processes n=3 M=128 widths=512 L=32: passes_per_s=454.4 wrong=0
+processes n=4 M=128 widths=512 L=32: passes_per_s=457.9 wrong=0
+processes n=1 M=128 widths=512 L=200: passes_per_s=44.5 wrong=0
+processes n=2 M=128 widths=512 L=200: passes_per_s=64.0 wrong=0
+processes n=3 M=128 widths=512 L=200: passes_per_s=69.0 wrong=0
+processes n=4 M=128 widths=512 L=200: passes_per_s=70.9 wrong=0
+processes n=1 M=512 widths=512 L=32: passes_per_s=48.2 wrong=0
+processes n=2 M=512 widths=512 L=32: passes_per_s=76.2 wrong=0
+processes n=3 M=512 widths=512 L=32: passes_per_s=89.2 wrong=0
+processes n=4 M=512 widths=512 L=32: passes_per_s=95.5 wrong=0
+processes n=1 M=128 widths=128 L=8: passes_per_s=2881.0 wrong=0
+processes n=2 M=128 widths=128 L=8: passes_per_s=5496.4 wrong=0
+processes n=3 M=128 widths=128 L=8: passes_per_s=8092.9 wrong=0
+processes n=4 M=128 widths=128 L=8: passes_per_s=10037.0 wrong=0
+processes n=1 M=64 widths=64 L=4: passes_per_s=10592.1 wrong=0
+processes n=2 M=64 widths=64 L=4: passes_per_s=20575.9 wrong=0
+processes n=3 M=64 widths=64 L=4: passes_per_s=29192.6 wrong=0
+processes n=4 M=64 widths=64 L=4: passes_per_s=35864.9 wrong=0
+processes n=1 M=64 widths=64 L=32: passes_per_s=2283.2 wrong=0
+processes n=2 M=64 widths=64 L=32: passes_per_s=4486.9 wrong=0
+processes n=3 M=64 widths=64 L=32: passes_per_s=6436.8 wrong=0
+processes n=4 M=64 widths=64 L=32: passes_per_s=8146.4 wrong=0
