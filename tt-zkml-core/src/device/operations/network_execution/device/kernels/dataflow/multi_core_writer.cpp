@@ -23,12 +23,14 @@
  *   is done, and pushes its own activation buffer to compute when every core of the row has said so. The tiles of the activations and of
  *   the accumulator are in column-major order, so the slice of a core is one contiguous block of the activation buffer.
  * - **Softmax.** In a network with a softmax layer every layer is exchanged, also without a column split (then only with the core
- *   itself), and so is a last softmax layer, because compute works on the complete activation buffer (see the compute kernel). For a last softmax layer the writer then copies the core's slice of that
- *   buffer to DRAM, when compute says it is done.
+ *   itself). The slice of a softmax layer goes into the core's OWN next activation buffer first, where the pack RISC-V of compute computes
+ *   the softmax of the slice (multi_core_layout.hpp, "The softmax"): the writer stores the tag "landed", forwards the two pages compute
+ *   pushes to `c_smx_out` (the largest values, then the sums, of the rows of the slice) into the slots of every core of the grid row, and
+ *   on the third page sends the finished slice to the other cores of the row, or, for the last layer, to DRAM.
  *
  * Per layer, in order: agree on the scaler of the weights, wait for the slices of the previous layer's output and push the activation
  * buffer, agree on the scaler of the requantization, send the slice (or, last layer, write the output to DRAM), write the accumulator to
- * DRAM, tell the row that the slice has arrived. The wait for the others' slices comes after the next layer's weight agreement because
+ * DRAM, (softmax layer: the rounds of the softmax and the finished slice,) tell the row that the slice has arrived. The wait for the others' slices comes after the next layer's weight agreement because
  * compute quantizes the next layer's weights before it needs the activations: the exchange overlaps that.
  *
  * The first core of the grid also writes the scalers: the first element of tile i of the scalers tensor.
@@ -36,7 +38,7 @@
  * **Compile-time args**: `[0]` layers, `[1]` CAP_ACC, `[2]` CAP_ACT, `[3]` R, `[4]` C, `[5]` mt, `[6]` 1 if a layer is a softmax, then `TensorAccessorArgs` of out, of the
  * scalers and of the accumulators.
  * **Runtime args**: `[0]` out address, `[1]` scalers address, `[2]` acc address, `[3]` grid row, `[4]` grid column, `[5]` column tiles of
- * the packed accumulators, `[6]` the nonce of the launch (multi_core_layout.hpp), then per layer `(Nt, first column tile of its accumulator, softmax)`, then the NoC `(x, y)` of the R cores of
+ * the packed accumulators, `[6]` the nonce of the launch (multi_core_layout.hpp), then per layer one word (`Nt`, bit 31: the layer is a softmax; one word because the arguments of a deep network are what limits its depth: the first column tile of a layer's accumulator is the sum of the `Nt` before it), then the NoC `(x, y)` of the R cores of
  * the grid column, then of the C cores of the grid row.
  */
 // clang-format on
@@ -51,7 +53,7 @@ constexpr uint32_t C = get_compile_time_arg_val(4);
 constexpr uint32_t mt = get_compile_time_arg_val(5);
 constexpr bool VIA_WRITER = C > 1 || get_compile_time_arg_val(6) == 1;  // the output of every layer goes through this kernel
 constexpr uint32_t ARGS = 7;
-constexpr uint32_t ARGS_PER_LAYER = 3;
+constexpr uint32_t ARGS_PER_LAYER = 1;
 constexpr uint32_t COL_PEERS = ARGS + ARGS_PER_LAYER * LAYERS;
 constexpr uint32_t ROW_PEERS = COL_PEERS + 2 * R;
 constexpr uint32_t u8_tile = 1024, i32_tile = 4096;
@@ -169,14 +171,18 @@ void kernel_main() {
 
     bool exchanged = false;  // the output of the previous layer went through the exchange: this core pushes the activation buffer
     uint32_t ring_pos = 0;  // where the ring c_out is: see step 3
+    uint32_t nt_before = 0;  // the column tiles of the layers so far
     for (uint32_t l = 0; l < LAYERS; l++) {
-        const uint32_t Nt = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * l);
-        const uint32_t nt_off = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * l + 1);
-        const bool softmax = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * l + 2) != 0;
+        const uint32_t layer_arg = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * l);
+        const uint32_t Nt = layer_arg & 0x7fffffffu;
+        const bool softmax = (layer_arg >> 31) != 0;
+        const uint32_t nt_off = nt_before;  // the first column tile of this layer's accumulator in the packed tensor
+        nt_before += Nt;
         const uint32_t nt = Nt / C, c0 = col * nt, tiles = mt * nt;
         const bool last = l + 1 == LAYERS;
         const bool to_dram = last && !softmax;
         const bool exchange = !to_dram && VIA_WRITER;
+        const uint32_t smx_addr = softmax ? get_write_ptr(mc::c_smx) : 0;
 
         // 1. the scaler of the weights
         {
@@ -245,6 +251,9 @@ void kernel_main() {
                     }
                 } else {
                     for (uint32_t p = 0; p < C; p++) {
+                        if (softmax && p != col) {
+                            continue;  // the requantized slice of a softmax layer: only into this core's own buffer
+                        }
                         noc_async_write(
                             src,
                             get_noc_addr(
@@ -264,6 +273,11 @@ void kernel_main() {
                 }
             }
             ring_pos = pos;
+            if (softmax) {
+                // every write above is acknowledged (the barrier before each pop): the slice is in this core's buffer, compute may start
+                volatile tt_l1_ptr uint32_t* landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(smx_addr);
+                landed[0] = mc::mail_tag(nonce, mc::smx_landed, l);
+            }
         }
         // 4. the accumulator: tile j * mt + i of the slice is page (row * mt + i) * total_nt + nt_off + c0 + j of the packed tensor
         {
@@ -281,37 +295,73 @@ void kernel_main() {
             noc_async_write_barrier();  // as in step 3: acknowledged before the pages are popped
             cb_pop_front(mc::c_acc, CAP_ACC);
         }
-        if (exchange) {
+        if (softmax) {
+            DeviceZoneScopedN("SOFTMAX");
+            // the two rounds: compute's page into slot [round][this core] of every core of the grid row (multi_core_layout.hpp)
+            for (uint32_t round = 0; C > 1 && round < 2; round++) {
+                cb_wait_front(mc::c_smx_out, 1);
+                const uint32_t src = get_read_ptr(mc::c_smx_out);
+                const uint32_t slot = smx_addr + mc::smx_slot(round, col, mt, C);
+                // The values first, and the tag (the last 16 bytes of the slot) only when every core has acknowledged the values: a reader that
+                // sees the tag then has the values, whatever the order in which a transfer reaches L1 (the words of one transfer are not
+                // known to be written in order, and a slot of more than 16 KB is several transfers; audit round 8).
+                const uint32_t body = mc::smx_slot_bytes(round, mt) - 16;
+                for (uint32_t part = 0; part < 2; part++) {
+                    for (uint32_t p = 0; p < C; p++) {
+                        const uint64_t dst =
+                            get_noc_addr(get_arg_val<uint32_t>(ROW_PEERS + 2 * p), get_arg_val<uint32_t>(ROW_PEERS + 2 * p + 1), slot + part * body);
+                        noc_async_write(src + part * body, dst, part == 0 ? body : 16);
+                    }
+                    noc_async_write_barrier();  // part 0: the values are there before the tag is sent; part 1: before the page is popped
+                }
+                // the tag does not stay in the page: a later program may have a slot where this page is (the nonce is the guard; this
+                // is the same hygiene as the clearing of the slots at the end)
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + mc::smx_slot_bytes(round, mt) - 4) = 0;
+                cb_pop_front(mc::c_smx_out, 1);
+            }
+            // the third page: the softmax of the slice is in this core's buffer
+            cb_wait_front(mc::c_smx_out, 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(mc::c_smx_out) + mc::smx_slot_bytes(0, mt) - 4) = 0;
+            cb_pop_front(mc::c_smx_out, 1);
+            const uint32_t slice = act_addr[(l + 1) & 1] + c0 * mt * u8_tile;
+            if (last) {
+                for (uint32_t j = 0; j < nt; j++) {
+                    for (uint32_t i = 0; i < mt; i++) {
+                        noc_async_write(slice + (j * mt + i) * u8_tile, out.get_noc_addr((row * mt + i) * Nt + c0 + j), u8_tile);
+                    }
+                }
+            } else {
+                for (uint32_t p = 0; p < C; p++) {
+                    if (p != col) {
+                        noc_async_write(
+                            slice,
+                            get_noc_addr(get_arg_val<uint32_t>(ROW_PEERS + 2 * p), get_arg_val<uint32_t>(ROW_PEERS + 2 * p + 1), slice),
+                            tiles * u8_tile);
+                    }
+                }
+            }
+        }
+        if (exchange && !(last && softmax)) {
             DeviceZoneScopedN("DONE");
             noc_async_write_barrier();  // the bytes of the slice are in the buffers of the row
             if (C > 1) {
                 mail_send(mc::mail_done, l, true, C, col, 1);
             }
         }
-        exchanged = exchange;
-    }
-    if (exchanged) {
-        // The last layer is a softmax: push the complete activation buffer, wait for compute's softmax, copy the core's slice to DRAM.
-        const uint32_t Nt = get_arg_val<uint32_t>(ARGS + ARGS_PER_LAYER * (LAYERS - 1));
-        const uint32_t nt = Nt / C, c0 = col * nt;
-        if (C > 1) {
-            (void)mail_min(mc::mail_done, LAYERS - 1, C, col, 1);
-        }
-        const uint32_t cb = (LAYERS & 1) ? mc::c_act_b : mc::c_act_a;
-        cb_reserve_back(cb, CAP_ACT);
-        cb_push_back(cb, CAP_ACT);
-        cb_wait_front(mc::c_done, 1);
-        cb_pop_front(mc::c_done, 1);
-        const uint32_t src = act_addr[LAYERS & 1] + c0 * mt * u8_tile;
-        for (uint32_t j = 0; j < nt; j++) {
-            for (uint32_t i = 0; i < mt; i++) {
-                noc_async_write(src + (j * mt + i) * u8_tile, out.get_noc_addr((row * mt + i) * Nt + c0 + j), u8_tile);
-            }
-        }
+        exchanged = exchange && !(last && softmax);
     }
     noc_async_write_barrier();
     // the tags of the slots and of the messages this core sent (every message sent to this core has been read: nothing arrives any more)
     for (uint32_t i = 0; i < mc::mail_store_word; i += mc::mail_slot_words) {
         mail[i + 1] = 0;
+    }
+    if (get_compile_time_arg_val(6) == 1) {  // the tags of the softmax: "landed" and the last word of every slot
+        const uint32_t smx = get_write_ptr(mc::c_smx);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(smx) = 0;
+        for (uint32_t round = 0; round < 2; round++) {
+            for (uint32_t p = 0; p < C; p++) {
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(smx + mc::smx_slot(round, p, mt, C) + mc::smx_slot_bytes(round, mt) - 4) = 0;
+            }
+        }
     }
 }

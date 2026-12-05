@@ -898,6 +898,151 @@ TEST_F(ExecuteNetwork, GridMatchesOneCore) {
     EXPECT_EQ(automatic.out.to_vector<uint8_t>(), out);
 }
 
+// The softmax on a grid: every core computes the softmax of its slice of the rows, and the cores of a grid row agree on the largest value and
+// on the sum of every row in two rounds (multi_core_layout.hpp, "The softmax"). Softmax layers first, one after another, in the middle and
+// last; slices of one and of several tiles, cores with one and with two tile rows; every grid twice (the second run is a cache hit with a
+// new nonce), with another softmax network on a grid in between, whose slots are at other addresses.
+TEST_F(ExecuteNetworkBf16, SoftmaxOnAGridMatchesOneCore) {
+    using zkml::prim::NetworkGrid;
+    const uint32_t M = 256, K = 128;
+    const std::vector<uint32_t> Ns = {256, 128, 512, 256};
+    const std::vector<Activation> acts = {Activation::Softmax, Activation::Softmax, Activation::ReLU, Activation::Softmax};
+    const auto ws = make_weights(K, Ns, 5100);
+    Tensor tx = to_device(uniform(static_cast<size_t>(M) * K, 51, -2.f, 2.f), M, K);
+    std::vector<Tensor> tws;
+    uint32_t k = K;
+    for (size_t l = 0; l < Ns.size(); l++) {
+        tws.push_back(to_device(ws[l], k, Ns[l]));
+        k = Ns[l];
+    }
+    const auto bank = zkml::prim::make_activation_bank(dev(), acts, {});
+    // the other network: 64 rows, layers of 128 and 64, softmax on both
+    const std::vector<Activation> other_acts = {Activation::Softmax, Activation::Softmax};
+    const auto other_ws = make_weights(64, {128, 64}, 5200);
+    Tensor other_x = to_device(uniform(64 * 64, 52, -2.f, 2.f), 64, 64);
+    const std::vector<Tensor> other_tws = {to_device(other_ws[0], 64, 128), to_device(other_ws[1], 128, 64)};
+    const auto other_bank = zkml::prim::make_activation_bank(dev(), other_acts, {});
+    const auto other_one =
+        zkml::prim::execute_network(other_x, other_tws, other_acts, std::nullopt, {}, other_bank, NetworkGrid{1, 1}).out.to_vector<uint8_t>();
+
+    const auto one = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, bank, NetworkGrid{1, 1});
+    const auto out = one.out.to_vector<uint8_t>();
+    const auto acc = one.acc.to_vector<uint32_t>();
+    for (const NetworkGrid grid : {NetworkGrid{1, 4}, NetworkGrid{4, 4}, NetworkGrid{8, 2}, NetworkGrid{4, 1}, NetworkGrid{2, 4}}) {
+        for (int run = 0; run < 2; run++) {
+            SCOPED_TRACE(std::to_string(grid.rows) + " x " + std::to_string(grid.cols) + " cores, run " + std::to_string(run));
+            const auto got = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, bank, grid);
+            EXPECT_EQ(got.out.to_vector<uint8_t>(), out);
+            EXPECT_EQ(got.acc.to_vector<uint32_t>(), acc);
+            EXPECT_EQ(got.scaler_values(), one.scaler_values());
+            EXPECT_EQ(
+                zkml::prim::execute_network(other_x, other_tws, other_acts, std::nullopt, {}, other_bank, NetworkGrid{2, 2}).out.to_vector<uint8_t>(),
+                other_one);
+        }
+    }
+}
+
+// The slots of the softmax on a grid are L1 memory that other cores write, recognised by a tag, like the mailbox: what an earlier program
+// left at the same address must not be taken for a value of this run. The pairs are the ones the device reviewer of audit round 8
+// constructed from the buffer layout: the tag word of a slot of B is where A left the tag of a page it handed to its writer. With the
+// nonce taken out of the softmax tags (a constant in `softmax_split` and in the writer's "landed" tag) B is wrong or hangs in a part of
+// the runs; with it, never.
+TEST_F(ExecuteNetworkBf16, AnEarlierSoftmaxGridRunDoesNotLeakIntoTheNext) {
+    using zkml::prim::NetworkGrid;
+    struct Net {
+        uint32_t M, K, N;
+        NetworkGrid grid;
+    };
+    const std::vector<std::pair<Net, Net>> pairs = {
+        {{64, 32, 768, {1, 8}}, {32, 96, 256, {1, 2}}},
+        {{32, 192, 256, {1, 2}}, {128, 160, 64, {1, 2}}},
+        {{128, 224, 256, {1, 8}}, {64, 96, 384, {1, 4}}},
+    };
+    const std::vector<Activation> acts = {Activation::Softmax};
+    const auto bank = zkml::prim::make_activation_bank(dev(), acts, {});
+    uint32_t seed = 6100;
+    for (const auto& [na, nb] : pairs) {
+        auto tensors = [&](const Net& n) {
+            seed += 10;
+            return std::pair<Tensor, Tensor>{
+                to_device(uniform(static_cast<size_t>(n.M) * n.K, seed, -2.f, 2.f), n.M, n.K),
+                to_device(uniform(static_cast<size_t>(n.K) * n.N, seed + 1, -1.f, 1.f), n.K, n.N)};
+        };
+        const auto [xa, wa] = tensors(na);
+        const auto [xb, wb] = tensors(nb);
+        auto run = [&](const Tensor& x, const Tensor& w, NetworkGrid g) {
+            return zkml::prim::execute_network(x, {w}, acts, std::nullopt, {}, bank, g).out.to_vector<uint8_t>();
+        };
+        const auto want_a = run(xa, wa, NetworkGrid{1, 1}), want_b = run(xb, wb, NetworkGrid{1, 1});
+        uint32_t wrong = 0;
+        for (int i = 0; i < 25; i++) {
+            wrong += run(xa, wa, na.grid) != want_a;
+            wrong += run(xb, wb, nb.grid) != want_b;
+        }
+        EXPECT_EQ(wrong, 0u) << "of 50 runs, a softmax of " << na.M << " x " << na.N << " and one of " << nb.M << " x " << nb.N << " in turn";
+    }
+}
+
+// Shapes of the softmax on a grid that the other tests do not reach (audit round 8): a slice whose rows are all negative while the row's
+// largest value is in another slice (the row maximum travels as a signed byte); slices of 3 and 6 tiles and three grid columns, fp32
+// input, softmax on every layer; 32 tile rows on one core (a slot of 4 KB); a grid row of 16 cores, a one-layer network and a last softmax
+// wider than every other layer; the second run of a grid is a cache hit.
+TEST_F(ExecuteNetwork, SoftmaxOnAGridEdgeShapes) {
+    using zkml::prim::NetworkGrid;
+    struct Case {
+        uint32_t M, K;
+        std::vector<uint32_t> Ns;
+        std::vector<NetworkGrid> grids;
+        int data;  // 0: uniform; 1: x >= 0 and the first half of the weight columns negative; 2: x = 0
+    };
+    const std::vector<Case> cases = {
+        {64, 64, {128, 64}, {{1, 2}, {2, 2}}, 1},
+        {64, 64, {128}, {{1, 4}, {2, 4}}, 1},
+        {64, 64, {128, 64}, {{1, 2}, {2, 1}}, 2},
+        {96, 96, {96, 192, 96}, {{1, 3}, {3, 3}, {3, 1}}, 0},
+        {1024, 64, {128, 64}, {{1, 2}}, 0},
+        {64, 64, {512}, {{1, 16}, {2, 16}}, 0},
+    };
+    uint32_t seed = 7100;
+    for (const auto& c : cases) {
+        seed += 10;
+        const std::vector<Activation> acts(c.Ns.size(), Activation::Softmax);
+        auto x = c.data == 2 ? std::vector<float>(static_cast<size_t>(c.M) * c.K, 0.f)
+                             : uniform(static_cast<size_t>(c.M) * c.K, seed, c.data == 1 ? 0.f : -2.f, 2.f);
+        Tensor tx = to_device(x, c.M, c.K);
+        std::vector<Tensor> tws;
+        uint32_t k = c.K;
+        for (size_t l = 0; l < c.Ns.size(); l++) {
+            auto w = uniform(static_cast<size_t>(k) * c.Ns[l], seed + 1 + l, -1.f, 1.f);
+            if (c.data == 1) {
+                for (uint32_t i = 0; i < k; i++) {
+                    for (uint32_t j = 0; j < c.Ns[l] / 2; j++) {
+                        w[static_cast<size_t>(i) * c.Ns[l] + j] = -std::abs(w[static_cast<size_t>(i) * c.Ns[l] + j]) - 0.01f;
+                    }
+                }
+            }
+            tws.push_back(to_device(w, k, c.Ns[l]));
+            k = c.Ns[l];
+        }
+        const auto bank = zkml::prim::make_activation_bank(dev(), acts, {});
+        const auto one = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, bank, NetworkGrid{1, 1});
+        const auto out = one.out.to_vector<uint8_t>();
+        const auto acc = one.acc.to_vector<uint32_t>();
+        for (const NetworkGrid grid : c.grids) {
+            SCOPED_TRACE(
+                std::to_string(c.M) + " x " + std::to_string(c.Ns.back()) + ", data " + std::to_string(c.data) + ", " + std::to_string(grid.rows) +
+                " x " + std::to_string(grid.cols) + " cores");
+            const auto got = zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, bank, grid);
+            EXPECT_EQ(got.out.to_vector<uint8_t>(), out);
+            EXPECT_EQ(got.acc.to_vector<uint32_t>(), acc);
+            EXPECT_EQ(got.scaler_values(), one.scaler_values());
+            const size_t entries = dev()->num_program_cache_entries();
+            EXPECT_EQ(zkml::prim::execute_network(tx, tws, acts, std::nullopt, {}, bank, grid).out.to_vector<uint8_t>(), out);
+            EXPECT_EQ(dev()->num_program_cache_entries(), entries) << "the second run of a grid is a cache hit";
+        }
+    }
+}
+
 // The output ring of a core keeps its position from layer to layer. With a column split every layer goes through it, and when the slices of
 // the layers have different numbers of tiles (layers of different widths: 1, 2, 1, 2, ... tiles here), or a number that does not divide the
 // ring (3 tiles), a layer starts in the middle of the ring and a later one reaches its end with a block that must be cut there. Square

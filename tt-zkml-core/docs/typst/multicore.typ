@@ -861,7 +861,7 @@ The `MultiCore` program of `execute_network` is the benchmark program of @measur
 == What had to be added for the activations
 
 - *Table activations* (sigmoid, tanh, swish, gelu, leaky ReLU). The table of a layer depends on the exponents of the scalers, which the pack RISC-V of the compute kernel tracks. On a grid it has to track the *agreed* scalers: it reads the exponent from the tile the writer hands to compute. The table is then applied to the core's own slice, before the slice is exchanged, so this work is divided by both splits.
-- *Softmax.* It needs whole rows, and with a column split a core has whole rows only after the exchange. So a softmax layer requantizes its slice without a table, the slices are exchanged as usual, and each core computes the softmax in place on the complete activation buffer: before the matmul of the next layer, or, for a last softmax layer, before the writer copies the core's slice to DRAM. Every core of a grid row computes the same softmax, so the column split does not divide this work; the batch split does.
+- *Softmax.* It needs whole rows, and with a column split a core has a slice of them. What a core needs of the rest of a row are two numbers: the row's largest value and the row's sum. So a softmax layer requantizes its slice without a table, the slice goes into the core's own next activation buffer, and there the pack RISC-V computes the softmax of the slice in three steps with two rounds among the cores of the grid row in between: the largest value of every row of the slice (round 1: the largest of the C values is the row's), the sum of the exponentials of the slice against that value (round 2: the sum of the C values is the row's), the results. Two rounds because the definition is in integers on a rounded table of exp: a sum taken against the largest value of a slice cannot be converted exactly to the row's. The values travel like the messages of the mailbox, in slots of L1 that the other cores write (`multi_core_layout.hpp`, "The softmax"), with the nonce of the launch in the tag. Then the writer sends the finished slice to the other cores of the row, or to DRAM. Until 2026-12-04 every core of a grid row computed the softmax of the complete rows, so the column split did not divide this work (@softmaxsplit).
 
 == Bit-exactness
 
@@ -911,7 +911,7 @@ A batch of M = 352 is 11 tile rows, and a width of 320 or 640 is 10 or 20 tile c
   [softmax as the last layer], [6079 us], [1326 us], [4.6x],
 )
 
-A table activation is a loop on the pack RISC-V over every output byte, by far the slowest stage on one core. On a grid each core runs it on its own slice only, so the gain is larger than for ReLU. The softmax gains less because it is only divided by the four grid rows.
+A table activation is a loop on the pack RISC-V over every output byte, by far the slowest stage on one core. On a grid each core runs it on its own slice only, so the gain is larger than for ReLU. The softmax gained less in this measurement because it was only divided by the four grid rows; that has changed since, see @softmaxsplit.
 
 = Problems that occurred and what the audit fixed <audit>
 
@@ -974,7 +974,7 @@ The depth was capped at 256 layers, a number that had been run, not a limit that
 
 #tbl((auto, 1fr, auto),
   [*Limit*], [*What uses it*], [*Reached at*],
-  [4094 arguments per kernel], [The compute kernel: 1 + 7 words per layer (Kt, Nt, ReLU, and four words for the tables of the activation).], [584 layers (4089 words)],
+  [4094 arguments per kernel], [The compute kernel: 1 + 7 words per layer (Kt, Nt, ReLU, and four words for the tables of the activation).], [584 layers (4089 words on one core, 4091 on a grid)],
   [70,688 bytes of kernel-config buffer per core], [The arguments of the three kernels, 44 bytes per layer on one core and 52 on a grid, and the kernel text.], [about 620 layers],
 )
 
@@ -1004,6 +1004,32 @@ To go deeper the arguments have to shrink, since the kernel text is fixed:
   [A smaller kernel], [Every 5 KB of text removed is about 100 layers.], [a little],
 )
 
+== The softmax: from three times slower than the CPU to twice as fast <softmaxsplit>
+
+The softmax was the one place where the grid lost to the CPU. Two changes, both on 2026-12-04, both bit-identical to the definition the circuit proves (every variant was first measured in a benchmark of its own, against `softmax_row`):
+
++ *Cheaper per element* (`benchmarks/softmax_riscv`). The softmax was one division per element in a byte loop. Now the bytes are read as words, the division is a multiplication with the reciprocal of the row's sum and an exact correction, and from 128 features on a row is two passes with a table of results per row (one division per distinct value).
++ *Divided by the grid columns* (`benchmarks/softmax_split`). Every core computes the softmax of its slice; the cores of a grid row agree on the largest value and on the sum of every row in two rounds, which cost 1 to 3 us together.
+
+_Measured_ (bf16, median of 10 runs, grid 4 x 16 unless said):
+
+#tbl((1fr, auto, auto, auto, auto),
+  [*Network*], [*Before*], [*Cheaper per element*], [*and split*], [*Best CPU*],
+  [128 x 512, 16 layers, last softmax], [1218 us], [536 us], [265 us], [564 us],
+  [128 x 512, 200 layers, last softmax], [3207 us], [2388 us], [2082 us], [8429 us],
+  [128 x 512, 200 layers, a softmax every 8], [28.7 ms], [11.6 ms], [4.4 ms], [8.9 ms],
+  [512 x 512, 200 layers, a softmax every 8, 8 x 8], [58.8 ms], [23.7 ms], [11.5 ms], [16.0 ms],
+  [128 x 1024, 32 layers, a softmax every 8], [11.0 ms], [3.6 ms], [1.5 ms], [],
+  [128 x 128, 200 layers, a softmax every 8, 4 x 4], [8.4 ms], [6.6 ms], [3.0 ms], [],
+  [128 x 64, 200 layers, a softmax every 8, 4 x 2], [5.0 ms], [3.8 ms], [2.8 ms], [],
+)
+
+One softmax layer of 128 x 512 on 4 x 16 cores went from about 920 us to about 80 us. Networks without a softmax are unchanged (128 x 512, 32 layers, ReLU: 356 us).
+
+The split added code to the compute kernel and to the writer, and at 584 layers the program no longer fit the kernel-config buffer on a wide grid (528 bytes over, @depth). The writer now takes one argument word per layer instead of three (the first column tile of a layer's accumulator is the sum of the widths before it; the softmax flag is a bit of the width), which leaves 4.1 to 4.9 KB at 584 layers on a grid, more than before.
+
+#note[The split softmax was reviewed in audit round 8 (`tt-zkml/docs/audit.md`, section 15): three independent reviewers, about 1,820 runs compared bit for bit with the CPU, 0 differences and no hang. What the round changed: a slot is sent in two parts (the values, and the tag only when every core has acknowledged them), a test with networks whose slots overlap what an earlier program left (it fails without the nonce and the clearing of the pages), a test of shapes nothing reached before, and a row sum of 0 can no longer hang a core. What it left: with two grid columns and layers of 768 features or more the softmax is 16 to 31 % slower than before the split (from three columns on it is faster; the grid the operation chooses avoids two columns there), and some guards have no test that fails without them.]
+
 == What the fixes cost
 
 _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.5 % on 4 x 16 cores (128 x 512, 32 layers: 366.7 us against 354.4 us), +0.3 % to +1.0 % on 1 x 16, 8 x 1 and 2 x 2. The cost is in the writer's wait loops, so it grows with the number of peers. The nonce and `rebase_front` cost nothing that can be measured.
@@ -1018,6 +1044,6 @@ _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.
 
 + *The exchange.* It is the largest loss at 16 cores per row. Multicast and using both NoCs did not solve it. Not tried yet: a 2-D block of cores per row so the traffic spreads over more links, and staggering the senders.
 + *K above 1024.* The grid program uses only the float requantizer, so a network with a wider layer runs on one core.
-+ *The softmax on a grid.* Every core of a grid row computes the softmax of the whole rows, because the next layer needs all of it on every core. The work is not divided by the column split, and in a network with a softmax every layer goes through the writer. Since 2026-12-04 the softmax itself is 3 to 4 times cheaper for wide layers (a row is two passes with a table of results per row instead of a division per element: `benchmarks/softmax_riscv`): 128 x 512 with a last softmax on 4 x 16 went from 1218 us to 536 us (best CPU 564 us), and 200 layers with a softmax every 8 from 28.7 ms to 11.6 ms (best CPU 8.9 ms). What is left is the division by the columns.
++ *The softmax with two or three grid columns.* The softmax of a slice is three passes over its bytes (41 ns per element); the complete rows of a wide layer are done with a table of results per row (about 20 ns per element at 512 features), which the two rounds do not allow. So with two grid columns the split softmax is slightly slower than the old way was (measured in `benchmarks/softmax_split`: 0.9 times), and it pays from four columns on. The grid the operation chooses for a wide layer has more columns than that.
 + *The estimate.* It is a fit to a few shapes on one card. A grid with one tile per core is where it is weakest.
 + *The host cost of a call on many cores.* The wall time is 30 to 100 us above the time on the chip in these runs; it was not studied further.

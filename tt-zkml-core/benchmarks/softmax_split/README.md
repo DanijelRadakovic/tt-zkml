@@ -32,3 +32,8 @@ Time of one softmax layer (the slowest core), Blackhole, 2026-12-04:
   features). So the split pays from about 4 grid columns on, and loses with 2.
 * These kernels run on a data-movement RISC-V, where the same code is slower than on the pack RISC-V of the operation: `full` for
   128 x 512 on 4 x 16 is 421 us here and about 330 us in the operation. The ratios should carry over, not the absolute numbers.
+
+In the operation since 2026-12-04 (`softmax_split` in `act_lut.hpp`, the writer, `multi_core_layout.hpp`). Measured there (bf16, median of
+10, the grid as given): 128 x 512 with a last softmax, 16 layers, on 4 x 16: 536 us -> 265 us (best CPU 564 us); 200 layers with a softmax
+every 8: 11.6 ms -> 4.4 ms (best CPU 8.9 ms); 512 x 512 on 8 x 8, the same network: 23.7 ms -> 11.5 ms (best CPU 16.0 ms). One softmax
+layer of 128 x 512 on 4 x 16: about 330 us -> about 80 us.

@@ -108,7 +108,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
         CreateKernel(program, kernel_path(__FILE__, "kernels/dataflow/multi_core_reader.cpp"), all, reader_config);
 
     // ---- writer ----
-    const uint32_t has_softmax = std::any_of(plan.lut.softmax.begin(), plan.lut.softmax.end(), [](uint32_t s) { return s != 0; }) ? 1u : 0u;
+    const uint32_t has_softmax = grid.has_softmax ? 1u : 0u;  // one predicate for the buffers (the plan) and for both kernels
     std::vector<uint32_t> writer_ct = {L, grid.cap_acc, grid.cap_act, R, C, mt, has_softmax};
     TensorAccessorArgs(*outputs[ExecuteNetworkOperation::out_index()].buffer()).append_to(writer_ct);
     TensorAccessorArgs(*outputs[ExecuteNetworkOperation::scalers_index()].buffer()).append_to(writer_ct);
@@ -162,7 +162,9 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
     for (uint32_t r = 0; r < R; r++) {
         for (uint32_t c = 0; c < C; c++) {
             const CoreCoord core = grid.core(r, c);
-            SetRuntimeArgs(program, compute_id, core, compute_args);
+            std::vector<uint32_t> ca = compute_args;
+            ca.insert(ca.end(), {nonce, c});  // for the softmax of a layer: the tags of its slots, and the core's slice
+            SetRuntimeArgs(program, compute_id, core, ca);
 
             std::vector<uint32_t> ra = {x.buffer()->address(), r * mt, c, lut_tiles != 0 ? tensor_args.lut->buffer()->address() : 0u};
             for (uint32_t l = 0; l < L; l++) {
@@ -179,7 +181,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
                 plan.total_nt,
                 nonce};
             for (uint32_t l = 0; l < L; l++) {
-                wa.insert(wa.end(), {plan.Nt[l], plan.nt_off[l], plan.lut.softmax[l]});
+                wa.push_back(plan.Nt[l] | (plan.lut.softmax[l] != 0 ? 0x80000000u : 0u));  // one word per layer: see the writer
             }
             for (uint32_t p = 0; p < R; p++) {  // the cores of this grid column
                 const auto v = noc_of(p, c);
@@ -192,7 +194,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
             SetRuntimeArgs(program, writer_id, core, wa);
         }
     }
-    return {std::move(program), {reader_id, writer_id, L, std::move(cores)}};
+    return {std::move(program), {reader_id, writer_id, compute_id, L, std::move(cores)}};
 }
 
 void ExecuteNetworkOperation::MultiCore::override_runtime_arguments(
@@ -219,6 +221,7 @@ void ExecuteNetworkOperation::MultiCore::override_runtime_arguments(
         writer_args[1] = outputs[ExecuteNetworkOperation::scalers_index()].buffer()->address();
         writer_args[2] = outputs[ExecuteNetworkOperation::acc_index()].buffer()->address();
         writer_args[writer_nonce_arg] = nonce;
+        GetRuntimeArgs(program, shared.compute_id, core)[zkml::network::compute_nonce_arg(shared.layers)] = nonce;
     }
 }
 

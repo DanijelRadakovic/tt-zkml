@@ -26,6 +26,7 @@
 
 #include <cstdint>
 
+#include "device/operations/network_execution/device/multi_core_layout.hpp"  // the slots of the softmax on a grid (plain constants)
 #include "internal/tt-1xx/cache.h"
 
 namespace zkml::act {
@@ -155,7 +156,7 @@ inline uint32_t softmax_div(uint32_t num, uint32_t twice, uint32_t inv) {
     return q;
 }
 
-inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
+inline void softmax_local_table() {
     SoftmaxLocal& L = softmax_local;
     if (L.of != state.table) {  // a new layer (`select` and `begin` reset `of`)
         const uint16_t* t = reinterpret_cast<const uint16_t*>(state.table);  // the bank is 16-byte aligned
@@ -167,12 +168,76 @@ inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
         }
         L.of = state.table;
     }
+}
+
+inline int32_t softmax_value(uint32_t b) { return (b & 0x80) ? -static_cast<int32_t>(b & 0x7f) : static_cast<int32_t>(b); }
+
+// One row of a band, the three passes one at a time (the split softmax of a grid needs them apart: softmax_split). `chunks` runs of 16 bytes;
+// run c of row `row` is at `base + (c >> 1) * tile_bytes` in its tile.
+struct SoftmaxRow {
+    uint8_t* base;
+    uint32_t tile_bytes, chunks, in_tile;
+    SoftmaxRow(uint8_t* b, uint32_t nt, uint32_t stride, uint32_t row) :
+        base(b), tile_bytes(stride), chunks(2 * nt), in_tile((row >> 4) * 512 + (row & 15) * 16) {}
+    softmax_word* run(uint32_t c) const { return reinterpret_cast<softmax_word*>(base + (c >> 1) * tile_bytes + in_tile + (c & 1) * 256); }
+    int32_t largest() const {
+        int32_t m = -127;
+        for (uint32_t c = 0; c < chunks; c++) {
+            const softmax_word* p = run(c);
+            const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+            for (uint32_t i = 0; i < 4; i++) {
+                for (uint32_t k = 0; k < 32; k += 8) {
+                    const int32_t v = softmax_value((w[i] >> k) & 0xff);
+                    m = v > m ? v : m;
+                }
+            }
+        }
+        return m;
+    }
+    uint32_t sum(int32_t m) const {
+        uint32_t s = 0;
+        for (uint32_t c = 0; c < chunks; c++) {
+            const softmax_word* p = run(c);
+            const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+            for (uint32_t i = 0; i < 4; i++) {
+                for (uint32_t k = 0; k < 32; k += 8) {
+                    s += softmax_local.exp[m - softmax_value((w[i] >> k) & 0xff)];
+                }
+            }
+        }
+        return s;
+    }
+    void results(int32_t m, uint32_t sum) const {
+        // (a sum of 0 cannot come from the generated tables, where exp[0] = 4096; a foreign bank must not hang the core in `softmax_div`)
+        const uint32_t twice = sum == 0 ? 1 : 2 * sum, inv = 0xffffffffu / twice;
+        for (uint32_t c = 0; c < chunks; c++) {
+            softmax_word* p = run(c);
+            const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
+            uint32_t o[4];
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t ow = 0;
+                for (uint32_t k = 0; k < 32; k += 8) {
+                    const uint32_t q = softmax_div(256u * softmax_local.exp[m - softmax_value((w[i] >> k) & 0xff)] + sum, twice, inv);
+                    ow |= (q > 127 ? 127u : q) << k;
+                }
+                o[i] = ow;
+            }
+            p[0] = o[0];
+            p[1] = o[1];
+            p[2] = o[2];
+            p[3] = o[3];
+        }
+    }
+};
+
+inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
+    softmax_local_table();
+    SoftmaxLocal& L = softmax_local;
     const uint32_t chunks = 2 * nt;  // a row is 2 * nt runs of 16 bytes: the left and the right face of every tile
-    auto value = [](uint32_t b) { return (b & 0x80) ? -static_cast<int32_t>(b & 0x7f) : static_cast<int32_t>(b); };
+    auto value = softmax_value;
     for (uint32_t row = 0; row < 32; row++) {
-        // the 16 bytes of the row in face `c & 1` of tile `c >> 1`
-        const uint32_t in_tile = (row >> 4) * 512 + (row & 15) * 16;
-        auto run = [&](uint32_t c) { return reinterpret_cast<softmax_word*>(base + (c >> 1) * tile_bytes + in_tile + (c & 1) * 256); };
+        const SoftmaxRow r(base, nt, tile_bytes, row);
+        auto run = [&](uint32_t c) { return r.run(c); };
         if (nt >= 4) {
             for (uint32_t c = 0; c < chunks; c++) {
                 const softmax_word* p = run(c);
@@ -204,7 +269,7 @@ inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
                     sum += n * L.exp[m - value(b)];
                 }
             }
-            const uint32_t twice = 2 * sum, inv = 0xffffffffu / twice;
+            const uint32_t twice = sum == 0 ? 1 : 2 * sum, inv = 0xffffffffu / twice;
             for (uint32_t b = 0; b < 256; b++) {
                 if (L.count[b] != 0) {
                     const uint32_t q = softmax_div(256u * L.exp[m - value(b)] + sum, twice, inv);
@@ -226,45 +291,8 @@ inline void softmax_band(uint8_t* base, uint32_t nt, uint32_t tile_bytes) {
                 p[3] = o[3];
             }
         } else {
-            int32_t m = -127;
-            for (uint32_t c = 0; c < chunks; c++) {
-                const softmax_word* p = run(c);
-                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
-                for (uint32_t i = 0; i < 4; i++) {
-                    for (uint32_t k = 0; k < 32; k += 8) {
-                        const int32_t v = value((w[i] >> k) & 0xff);
-                        m = v > m ? v : m;
-                    }
-                }
-            }
-            uint32_t sum = 0;
-            for (uint32_t c = 0; c < chunks; c++) {
-                const softmax_word* p = run(c);
-                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
-                for (uint32_t i = 0; i < 4; i++) {
-                    for (uint32_t k = 0; k < 32; k += 8) {
-                        sum += L.exp[m - value((w[i] >> k) & 0xff)];
-                    }
-                }
-            }
-            const uint32_t twice = 2 * sum, inv = 0xffffffffu / twice;
-            for (uint32_t c = 0; c < chunks; c++) {
-                softmax_word* p = run(c);
-                const uint32_t w[4] = {p[0], p[1], p[2], p[3]};
-                uint32_t o[4];
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t ow = 0;
-                    for (uint32_t k = 0; k < 32; k += 8) {
-                        const uint32_t q = softmax_div(256u * L.exp[m - value((w[i] >> k) & 0xff)] + sum, twice, inv);
-                        ow |= (q > 127 ? 127u : q) << k;
-                    }
-                    o[i] = ow;
-                }
-                p[0] = o[0];
-                p[1] = o[1];
-                p[2] = o[2];
-                p[3] = o[3];
-            }
+            const int32_t m = r.largest();
+            r.results(m, r.sum(m));
         }
     }
     // the stores above are in L1 before the caller issues the push: a fence (the documented ordering point), and the last word read back
@@ -291,24 +319,95 @@ inline void note_global_scaler(uint32_t cb) {
     state.last = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
 }
 
-// The softmax of an activation buffer another RISC-V fills (the writer, with the slices of all cores of the grid row): waits until the buffer
-// has been pushed `fills` times in all (`pages` each, always the whole buffer, so it starts at this RISC-V's write pointer), then works on
-// the `mt` bands of `nt` tiles. The tiles are in column-major order: tile row m of column tile k is tile k * mt + m.
-inline void softmax_resident(uint32_t cb, uint32_t fills, uint32_t pages, uint32_t mt, uint32_t nt) {
-    volatile tt_l1_ptr uint32_t* received = get_cb_tiles_received_ptr(cb);
-    const uint16_t want = static_cast<uint16_t>(fills * pages);
-    // this RISC-V has pushed the buffer itself in an earlier layer, so the counter may sit in its L1 data cache, which does not see the
-    // writer's push: invalidate before every read
-    do {
-        invalidate_l1_cache();
-    } while (static_cast<uint16_t>(reg_read(reinterpret_cast<uint32_t>(received))) != want);
+// The softmax of a layer on a grid of cores (multi_core_layout.hpp, "The softmax"): the core's slice of the layer's requantized output is in its
+// own activation buffer `cb_act` (the writer put it there and stored the tag "landed"), `mt` bands of `nt` tiles from tile `first` on, in
+// column-major order (tile row m of column tile k is tile k * mt + m). With one core in the grid row (`C == 1`) the slice is the complete rows
+// and this is `softmax_band`. Otherwise: the largest value of every row of the slice goes to the writer (a page of `cb_out`), the largest of the
+// C values in the slots is the row's; the same with the sums; then the results of the slice, in place. A last page tells the writer that the
+// slice is final. `area`: `c_smx`; `me`: the grid column; `tag_of(kind)`: the tag of this layer.
+struct SoftmaxSplit {
+    uint32_t cb_act, cb_out, cb_area, mt, nt, first, C, me, nonce, layer;
+};
+inline void softmax_split(const SoftmaxSplit& a) {
+    namespace mc = zkml::network::mc;
     ckernel::tensix_sync();
-    invalidate_l1_cache();
-    uint8_t* base = reserved_bytes(cb);
-    const uint32_t tile_bytes = static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift;
-    for (uint32_t m = 0; m < mt; m++) {
-        softmax_band(base + m * tile_bytes, nt, mt * tile_bytes);
+    uint8_t* area = reserved_bytes(a.cb_area);  // never pushed: the start of the buffer
+    auto tag_of = [&](uint32_t kind) { return mc::mail_tag(a.nonce, kind, a.layer); };
+    // another RISC-V or another core writes these words, which this RISC-V's L1 data cache does not see: invalidate before every read
+    auto wait_for = [](const uint8_t* word, uint32_t tag) {
+        const volatile uint32_t* w = reinterpret_cast<const volatile uint32_t*>(word);
+        do {
+            invalidate_l1_cache();
+        } while (*w != tag);
+    };
+    wait_for(area, tag_of(mc::smx_landed));
+    // the activation buffers are pushed whole (by the writer, or by this RISC-V for the input of the network): the buffer starts at the
+    // write pointer
+    const uint32_t tile_bytes = static_cast<uint32_t>(get_local_cb_interface(a.cb_act).fifo_page_size) << cb_addr_shift;
+    uint8_t* slice = reserved_bytes(a.cb_act) + a.first * a.mt * tile_bytes;
+    const uint32_t stride = a.mt * tile_bytes, rows = 32 * a.mt;
+    softmax_local_table();
+    // a page for the writer: `fill` writes the values, the tag goes into the last word of the slot of that round
+    auto hand_over = [&](uint32_t round, uint32_t kind, auto&& fill) {
+        llk_wait_for_free_tiles<false, false, false>(a.cb_out, 1);
+        uint8_t* page = reserved_bytes(a.cb_out);
+        fill(page);
+        volatile uint32_t* tag = reinterpret_cast<volatile uint32_t*>(page + mc::smx_slot_bytes(round, a.mt) - 4);
+        *tag = tag_of(kind);
+        invalidate_l1_cache();
+        [[maybe_unused]] const uint32_t settled = *tag;  // in L1 before the push that lets the writer send the page
+        llk_push_tiles<false, false>(a.cb_out, 1);
+    };
+    if (a.C == 1) {
+        for (uint32_t m = 0; m < a.mt; m++) {
+            softmax_band(slice + m * tile_bytes, a.nt, stride);
+        }
+    } else {
+        int8_t* row_max = reinterpret_cast<int8_t*>(area + mc::smx_scratch(0, a.mt, a.C));
+        uint32_t* row_sum = reinterpret_cast<uint32_t*>(area + mc::smx_scratch(1, a.mt, a.C));
+        hand_over(0, mc::smx_max, [&](uint8_t* page) {
+            for (uint32_t r = 0; r < rows; r++) {
+                page[r] = static_cast<uint8_t>(SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).largest());
+            }
+        });
+        for (uint32_t p = 0; p < a.C; p++) {
+            wait_for(area + mc::smx_slot(0, p, a.mt, a.C) + mc::smx_slot_bytes(0, a.mt) - 4, tag_of(mc::smx_max));
+        }
+        invalidate_l1_cache();
+        for (uint32_t r = 0; r < rows; r++) {
+            int32_t m = -127;
+            for (uint32_t p = 0; p < a.C; p++) {
+                const int32_t v = reinterpret_cast<const int8_t*>(area + mc::smx_slot(0, p, a.mt, a.C))[r];
+                m = v > m ? v : m;
+            }
+            row_max[r] = static_cast<int8_t>(m);
+        }
+        hand_over(1, mc::smx_sum, [&](uint8_t* page) {
+            uint32_t* sums = reinterpret_cast<uint32_t*>(page);
+            for (uint32_t r = 0; r < rows; r++) {
+                sums[r] = SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).sum(row_max[r]);
+            }
+        });
+        for (uint32_t p = 0; p < a.C; p++) {
+            wait_for(area + mc::smx_slot(1, p, a.mt, a.C) + mc::smx_slot_bytes(1, a.mt) - 4, tag_of(mc::smx_sum));
+        }
+        invalidate_l1_cache();
+        for (uint32_t r = 0; r < rows; r++) {
+            uint32_t sum = 0;
+            for (uint32_t p = 0; p < a.C; p++) {
+                sum += reinterpret_cast<const uint32_t*>(area + mc::smx_slot(1, p, a.mt, a.C))[r];
+            }
+            row_sum[r] = sum;
+        }
+        for (uint32_t r = 0; r < rows; r++) {
+            SoftmaxRow(slice + (r >> 5) * tile_bytes, a.nt, stride, r & 31).results(row_max[r], row_sum[r]);
+        }
+        // the results are in L1 before the writer is told to send them
+        invalidate_l1_cache();
+        const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(slice + (a.nt * a.mt - 1) * tile_bytes + 1024 - 4);
+        [[maybe_unused]] const uint32_t settled = *last;
     }
+    hand_over(0, mc::smx_landed, [](uint8_t*) {});  // "the slice is final" (the writer does not read the page)
 }
 
 #endif  // TRISC_PACK

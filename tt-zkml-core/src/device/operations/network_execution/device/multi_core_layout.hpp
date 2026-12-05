@@ -13,11 +13,12 @@
 //   c_4/5 act_a/b    the core's rows of the quantized activations, all columns (ping-pong); column-major tile order
 //   c_6   lut        the lookup tables of the table activations, resident; only when a layer has one
 //   c_7   gscale     the global scaler of a tensor, from the writer to compute (one fp32 tile; only its first four rows are filled)
-//   c_8   done       tokens from compute to the writer: the accumulator of a layer has been requantized; the softmax of the last layer is done
-//   c_9   sync       tokens from the pack RISC-V of compute to its unpack RISC-V: the softmax of the input of a layer is done
+//   c_8   done       tokens from compute to the writer: the accumulator of a layer has been requantized
+//   c_9   smx_out    the softmax of a layer on a grid: what the pack RISC-V of compute hands to the writer (see "The softmax" below)
 //   c_16  out        ring: the requantized bytes of the core's slice, on their way to the cores of the grid row (or to DRAM)
 //   c_17..19         the core's local scalers of x, of the weights, of the requantization
 //   c_20  mail       raw L1 memory of the writer (never pushed): the mailbox the other cores write into, see below
+//   c_21  smx        raw L1 memory (never pushed): the slots of the softmax the other cores write into, see "The softmax" below
 
 #pragma once
 
@@ -34,12 +35,13 @@ constexpr uint32_t c_act_b = 5;
 constexpr uint32_t c_lut = 6;
 constexpr uint32_t c_gscale = 7;
 constexpr uint32_t c_done = 8;
-constexpr uint32_t c_sync = 9;
+constexpr uint32_t c_smx_out = 9;
 constexpr uint32_t c_out = 16;
 constexpr uint32_t c_scale_x = 17;
 constexpr uint32_t c_scale_w = 18;
 constexpr uint32_t c_scale_out = 19;
 constexpr uint32_t c_mail = 20;
+constexpr uint32_t c_smx = 21;
 
 constexpr uint32_t out_ring_pages = 8;  // two DST halves of four tiles
 constexpr uint32_t max_group = 16;      // cores of one grid row, and of one grid column
@@ -67,7 +69,7 @@ constexpr uint32_t mail_words = mail_kinds * 2 * max_group * mail_slot_words;  /
 // previous one of another kind out of the same words.
 constexpr uint32_t mail_tx_word(uint32_t kind, uint32_t bank) { return mail_words + (kind * 2 + bank) * mail_slot_words; }
 constexpr uint32_t mail_store_word = mail_words + mail_kinds * 2 * mail_slot_words;  // the scalers the first core writes to DRAM, 16 words apart
-// The tag of a message: the nonce of the launch (18 bits, never 0), the kind and the round + 1 (at most 257 for 256 layers).
+// The tag of a message: the nonce of the launch (18 bits, never 0), the kind and the round + 1 (at most 585 for 584 layers; 12 bits).
 constexpr uint32_t mail_nonce_bits = 18;
 constexpr uint32_t mail_tag(uint32_t nonce, uint32_t kind, uint32_t round) { return (nonce << 14) | (kind << 12) | (round + 1); }
 /// Bytes of the mailbox buffer for a network of `layers` layers: the slots, the messages being sent and 1 + 2 * layers stored scalers.
@@ -76,5 +78,40 @@ constexpr uint32_t mail_bytes(uint32_t layers) { return 4 * (mail_store_word + (
 constexpr uint32_t mail_slot(uint32_t kind, uint32_t bank, uint32_t sender) {
     return ((kind * 2 + bank) * max_group + sender) * mail_slot_words;
 }
+
+// The softmax of a layer on a grid. A softmax needs whole rows of the batch, and a column split spreads a row over the C cores of a grid row.
+// Every core computes the softmax of its own slice; what it needs of the rest of a row are two numbers, which the cores of the grid row
+// exchange in two rounds (the definition is in integers on a rounded table of exp, so the sums must be taken against the largest value of
+// the whole row, which has to be known first):
+//
+//   round 1   the largest value of every row of the slice  ->  the row's largest value m is the largest of the C values
+//   round 2   the sum of exp[m - r_j] over the slice       ->  the row's sum S is the sum of the C values
+//
+// The values travel like the messages of the mailbox: the pack RISC-V of compute pushes a page to `c_smx_out`, the writer writes it into
+// slot [round][sender] of `c_smx` on every core of the grid row (its own included), and the pack RISC-V of every core reads the slots
+// directly. `c_smx` (same address on every core):
+//
+//   word 0                       the tag "the core's own slice of this layer is in its activation buffer" (stored by the core's writer)
+//   64 + p * slot1               round 1 of sender p: one byte per row of the core (32 * mt), the tag in the LAST word of the slot
+//   64 + C * slot1 + p * slot2   round 2 of sender p: one word per row, the tag in the last word
+//   then                         the row maxima and the row sums of the core, after each round (scratch of the pack RISC-V)
+//
+// The tag is `mail_tag(nonce, kind, layer)` in the last word of a slot. The writer sends a slot in two parts: everything but its last 16
+// bytes, and, when every core of the row has acknowledged that (the write barrier), the last 16 bytes with the tag. So a core that sees the
+// tag has the values: nothing is assumed about the order in which the words of a transfer reach L1. A slot is written again only by a
+// later softmax layer, which a core reaches only after every core of the row has finished this one (the `done` message), so no value is
+// overwritten before it is read.
+enum SmxKind : uint32_t { smx_landed = 0, smx_max = 1, smx_sum = 2 };
+constexpr uint32_t smx_slot_bytes(uint32_t round, uint32_t mt) { return ((round == 0 ? 32 : 128) * mt + 4 + 63) & ~63u; }
+constexpr uint32_t smx_slot(uint32_t round, uint32_t sender, uint32_t mt, uint32_t C) {
+    return 64 + (round == 0 ? 0 : C * smx_slot_bytes(0, mt)) + sender * smx_slot_bytes(round, mt);
+}
+constexpr uint32_t smx_scratch(uint32_t round, uint32_t mt, uint32_t C) {
+    return 64 + C * (smx_slot_bytes(0, mt) + smx_slot_bytes(1, mt)) + (round == 0 ? 0 : smx_slot_bytes(0, mt));
+}
+/// Bytes of `c_smx` for a grid row of C cores with mt tile rows each.
+constexpr uint32_t smx_bytes(uint32_t mt, uint32_t C) { return 64 + (C + 1) * (smx_slot_bytes(0, mt) + smx_slot_bytes(1, mt)); }
+/// Bytes of a page of `c_smx_out`: a slot of round 2, the larger one.
+constexpr uint32_t smx_out_page(uint32_t mt) { return smx_slot_bytes(1, mt); }
 
 }  // namespace zkml::network::mc

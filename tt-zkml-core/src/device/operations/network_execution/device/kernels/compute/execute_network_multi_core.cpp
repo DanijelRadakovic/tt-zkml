@@ -29,16 +29,18 @@
  *   grid row, and the next activation buffer is pushed by the writer when all slices are there.
  * - **Tile order.** The activations and the accumulator are in column-major tile order (tile (m, k) is tile k * mt + m), so the slice of a
  *   core is one contiguous block of an activation buffer.
- * - **Softmax.** It needs whole rows, which the core has only after the exchange. So a softmax layer requantizes its slice without a table,
- *   the slice goes through the ring and the writer (in a network with a softmax every layer does, also when there is no column split; a
- *   last softmax layer does too), and the pack RISC-V computes the softmax in place on the complete activation buffer: before the matmul of the next layer,
- *   or, for the last layer, before the writer copies the core's slice to DRAM. Every core of a grid row computes the same softmax.
+ * - **Softmax.** It needs whole rows, and the core has a slice of them. A softmax layer requantizes its slice without a table; the slice
+ *   goes through the ring and the writer into the core's OWN next activation buffer (in a network with a softmax every layer goes through
+ *   the writer, also when there is no column split); there the pack RISC-V computes the softmax of the slice in place, with the largest
+ *   value and the sum of every row agreed among the cores of the grid row in two rounds (`softmax_split` in act_lut.hpp;
+ *   multi_core_layout.hpp, "The softmax"); then the writer sends the finished slice to the other cores of the row, or to DRAM.
  * - **Requantizer.** Only the float requantizer (K <= 1024); the program is not selected for a wider layer.
  *
  * **Compile-time args**: `[0]` mt, `[1]` fp32 input, `[2]` CAP_W, `[3]` CAP_ACC, `[4]` CAP_ACT (tiles), `[5]` R, `[6]` C, `[7]` tiles of the
  * lookup tables, `[8]` the exponent of the first table of an activation, `[9]` the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax.
  * **Runtime args**: `[0]` layers, then per layer `Kt, Nt (of the whole layer), relu, first table (or no_lut), number of tables, fixed output
- * exponent, softmax`: the arguments of the single-core kernel.
+ * exponent, softmax`: the arguments of the single-core kernel; then the nonce of the launch (the tags of the softmax, as the writer's) and
+ * the grid column of the core.
  * @pre fp32_dest_acc_en, HiFi4, `UnpackToDestFp32` for `c_acc`, `c_gscale` and (fp32 input) `c_x`, `c_w`. Kt <= 32, Nt divisible by C.
  */
 // clang-format on
@@ -64,7 +66,7 @@ constexpr bool AGREE_Q = R * C > 1;  // the core sees only its part of the accum
 // softmax layer the writer has to push the activation buffer of that layer, and a buffer has one producer for the whole run (the pack
 // RISC-V and the writer count the pushed tiles differently, so they cannot take turns).
 constexpr bool EXCHANGE = C > 1 || get_compile_time_arg_val(10) == 1;
-constexpr uint32_t ARGS_PER_LAYER = 7;
+constexpr uint32_t ARGS_PER_LAYER = net::compute_args_per_layer;
 
 // The page of the ring `c_out` its write pointer is at: the tiles pushed to it so far, modulo its size (the same on the three RISC-Vs).
 static uint32_t ring_pos = 0;
@@ -138,20 +140,13 @@ ALWI void matmul_stage_cm(uint32_t cb_a, uint32_t cb_b, uint32_t cb_acc, uint32_
     }
 }
 
-// The softmax of the activation buffer `cb` (the output of a softmax layer of `Nt` tile columns, complete after the exchange), in place on
-// the pack RISC-V. `fills`: how often the buffer has been pushed so far, this output included.
-ALWI void softmax_in_place(uint32_t cb, uint32_t fills, uint32_t Nt) {
-    DeviceZoneScopedN("SOFTMAX");
-    PACK((zkml::act::softmax_resident(cb, fills, CAP_ACT, mt, Nt)));
-}
-
 struct Layer {
     uint32_t Kt, Nt, lut_base, lut_count;
     bool relu, lut_fixed, softmax;
 };
 
-// Layer `l`: reads `cb_in` (the output of layer l - 1, a softmax layer when `softmax_in`), writes `cb_next` or the ring.
-ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y, bool softmax_in, bool last) {
+// Layer `l`: reads `cb_in` (the output of layer l - 1), writes `cb_next` or the ring. `nonce`, `col`: for the softmax of the layer.
+ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y, bool last, uint32_t nonce, uint32_t col) {
     const uint32_t nt = y.Nt / C;
     {
         DeviceZoneScopedN("QUANT_W");
@@ -163,15 +158,6 @@ ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y
         quant_pass_rt<false, false, true>(mc::c_w, mc::c_qw, y.Kt * nt, y.Kt * nt);
         push_padding(mc::c_qw, CAP_W - y.Kt * nt);
         CircularBuffer(mc::c_w).pop_front(CAP_W);
-    }
-    if (softmax_in) {
-        // act_a is filled before layer 0 and by every odd layer, act_b by every even layer
-        softmax_in_place(cb_in, (l & 1) ? (l + 1) / 2 : l / 2 + 1, y.Kt);
-        CircularBuffer sync(mc::c_sync);  // the unpack RISC-V reads the buffer only when the pack RISC-V is done with it
-        sync.reserve_back(1);
-        sync.push_back(1);
-        sync.wait_front(1);
-        sync.pop_front(1);
     }
     {
         DeviceZoneScopedN("MATMUL");
@@ -217,6 +203,12 @@ ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y
     CircularBuffer done(mc::c_done);
     done.reserve_back(1);
     done.push_back(1);
+    if (y.softmax) {
+        // After the token above: the writer writes the accumulator while the pack RISC-V computes. The pack RISC-V does nothing else until
+        // the softmax of the slice is done (the next thing it is asked for, the scaler of the next weights, waits behind this).
+        DeviceZoneScopedN("SOFTMAX");
+        PACK((zkml::act::softmax_split({cb_next, mc::c_smx_out, mc::c_smx, mt, nt, col * nt, C, col, nonce, l})));
+    }
 }
 
 void kernel_main() {
@@ -235,8 +227,8 @@ void kernel_main() {
         quant_pass_rt<false, false, true>(mc::c_x, mc::c_act_a, mt * Kt0, CAP_ACT);
         push_padding(mc::c_act_a, CAP_ACT - mt * Kt0);
     }
-    bool softmax_in = false;
-    uint32_t Nt_last = 0;
+    const uint32_t nonce = get_arg_val<uint32_t>(net::compute_nonce_arg(L));
+    const uint32_t col = get_arg_val<uint32_t>(net::compute_nonce_arg(L) + 1);
     for (uint32_t l = 0; l < L; l++) {
         const uint32_t a = 1 + ARGS_PER_LAYER * l;
         const Layer y{
@@ -248,19 +240,6 @@ void kernel_main() {
             get_arg_val<uint32_t>(a + 5) != 0,
             get_arg_val<uint32_t>(a + 6) != 0};
         const bool odd = (l & 1) != 0;
-        run_layer(l, odd ? mc::c_act_b : mc::c_act_a, odd ? mc::c_act_a : mc::c_act_b, y, softmax_in, l + 1 == L);
-        softmax_in = y.softmax;
-        Nt_last = y.Nt;
-    }
-    if (softmax_in) {
-        // the last layer is a softmax: its complete output is in the activation buffer a next layer would read
-        const uint32_t cb = (L & 1) ? mc::c_act_b : mc::c_act_a;
-        softmax_in_place(cb, (L & 1) ? (L + 1) / 2 : L / 2 + 1, Nt_last);
-        CircularBuffer done(mc::c_done);  // the writer may copy the core's slice to DRAM
-        done.reserve_back(1);
-        done.push_back(1);
-        CircularBuffer act(cb);
-        act.wait_front(CAP_ACT);
-        act.pop_front(CAP_ACT);
+        run_layer(l, odd ? mc::c_act_b : mc::c_act_a, odd ? mc::c_act_a : mc::c_act_b, y, l + 1 == L, nonce, col);
     }
 }

@@ -100,7 +100,6 @@ std::optional<MultiCorePlan> plan_buffers(const NetworkPlan& p, uint32_t R, uint
             {mc::c_act_b, g.cap_act, u8},
             {mc::c_gscale, 1, f32},
             {mc::c_done, 2, u8},
-            {mc::c_sync, 2, u8},
             {mc::c_out, mc::out_ring_pages, u8},
             {mc::c_scale_x, zkml::network::scaler_pages, f32},
             {mc::c_scale_w, zkml::network::scaler_pages, f32},
@@ -290,7 +289,9 @@ int main(int argc, char** argv) {
     for (uint32_t r = 0; r < R; r++) {
         for (uint32_t c = 0; c < C; c++) {
             const CoreCoord core = core_of(r, c);
-            SetRuntimeArgs(program, compute_id, core, compute_args);
+            std::vector<uint32_t> ca = compute_args;
+            ca.insert(ca.end(), {0x2A5A5u, c});
+            SetRuntimeArgs(program, compute_id, core, ca);
             std::vector<uint32_t> ra = {x.buffer()->address(), r * mt, c, 0u};
             for (uint32_t l = 0; l < L; l++) {
                 ra.insert(ra.end(), {weights[l].buffer()->address(), plan.Kt[l], plan.Nt[l]});
@@ -298,7 +299,7 @@ int main(int argc, char** argv) {
             SetRuntimeArgs(program, reader_id, core, ra);
             std::vector<uint32_t> wa = {out.buffer()->address(), scalers.buffer()->address(), acc.buffer()->address(), r, c, plan.total_nt, 0x2A5A5u};
             for (uint32_t l = 0; l < L; l++) {
-                wa.insert(wa.end(), {plan.Nt[l], plan.nt_off[l], plan.lut.softmax[l]});
+                wa.push_back(plan.Nt[l]);
             }
             const auto me = noc_of(r, c);
             auto dist = [&](const CoreCoord& v) {

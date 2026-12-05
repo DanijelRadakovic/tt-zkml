@@ -79,6 +79,7 @@ struct ExecuteNetworkOperation {
         struct shared_variables_t {
             tt::tt_metal::KernelHandle reader_id;
             tt::tt_metal::KernelHandle writer_id;
+            tt::tt_metal::KernelHandle compute_id;
             uint32_t layers;
             std::vector<tt::tt_metal::CoreCoord> cores;
         };

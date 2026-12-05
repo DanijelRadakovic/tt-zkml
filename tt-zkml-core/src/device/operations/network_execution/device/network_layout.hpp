@@ -50,14 +50,22 @@ constexpr uint32_t luts_per_tile = 4;
 /// arguments, the scalers tensor (1 + 2 per layer tiles), the packed accumulators, and on a grid the stored scalers of the mailbox (64
 /// bytes per scaler).
 ///
-/// 584 is the largest depth tt-metal accepts: the compute kernel has 1 + 7 arguments per layer and a kernel may have 4094 (1 + 7 * 584 =
-/// 4089). The second limit is right behind it: the arguments of the three kernels (44 bytes per layer on one core, 52 on a grid) share
-/// the kernel-config buffer of a core (70688 bytes on Blackhole) with the kernel text (about 42.8 KB on one core, 38 KB on a grid, the
-/// same within 300 bytes for every activation). Measured at 584 layers (tt-metal's telemetry, TT_METAL_LOG_JIT_TELEMETRY=1): 1.5 to 2 KB of
-/// the buffer left, so about 620 layers would fit it. Run at 584 layers and checked bit for bit against the CPU: every activation on one
-/// core and on 2 x 2 cores, ReLU on 4 x 16 (benchmarks/nn_network_deep). Beyond the limit tt-metal throws when it builds the program; a
+/// 584 is the largest depth tt-metal accepts: the compute kernel has 1 + 7 arguments per layer, on a grid 2 more (`compute_tail_args`), and
+/// a kernel may have 4094 (1 + 7 * 584 + 2 = 4091; the assertion below ties the three numbers). The second limit is behind it: the
+/// arguments of the three kernels (44 bytes per layer, on one core and on a grid: 28 compute, 12 reader, 4 writer) share the kernel-config
+/// buffer of a core (70688 bytes on Blackhole) with the kernel text (about 41.5 KB on one core, 40 KB on a grid, the same within 300 bytes
+/// for every activation). Measured at 584 layers (tt-metal's telemetry, TT_METAL_LOG_JIT_TELEMETRY=1): about 3 KB of the buffer left on one
+/// core and 4 KB on a grid. Run at 584 layers and checked bit for bit against the CPU: every activation on one core and on 2 x 2 cores,
+/// ReLU and all activations mixed on 4 x 16 (benchmarks/nn_network_deep). Beyond the limit tt-metal throws when it builds the program; a
 /// deeper network needs fewer argument words per layer (docs/multicore.pdf, the audit section).
 constexpr uint32_t max_layers = 584;
+/// The run-time arguments of the compute kernels: `[0]` layers, then `compute_args_per_layer` words per layer; the MultiCore kernel has
+/// `compute_tail_args` more (the nonce of the launch at `compute_nonce_arg(layers)`, then the grid column of the core).
+constexpr uint32_t compute_args_per_layer = 7;
+constexpr uint32_t compute_tail_args = 2;
+constexpr uint32_t compute_nonce_arg(uint32_t layers) { return 1 + compute_args_per_layer * layers; }
+constexpr uint32_t max_kernel_args = 4094;  // tt-metal: 4096 words per Tensix kernel, 2 of them its own
+static_assert(1 + compute_args_per_layer * max_layers + compute_tail_args <= max_kernel_args, "max_layers: the arguments of the compute kernel");
 
 /// A fp32 DST (fp32_dest_acc_en) with half sync holds 4 tiles.
 constexpr uint32_t dst_tiles = 4;

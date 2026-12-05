@@ -53,6 +53,7 @@ struct MultiCorePlan {
     uint32_t cap_act = 0;      // tiles of each activation buffer: the core's rows, all columns
     uint32_t cols_per_row = 1; // columns of cores one grid row takes on the chip
     uint32_t per_col = 1;      // cores of a grid row in one column of cores
+    bool has_softmax = false;  // a layer is a softmax: `c_smx_out` and `c_smx` exist, and every layer goes through the writer
     std::vector<zkml::common::CbSpec> cbs;  // in the order the program creates them
 
     tt::tt_metal::CoreCoord core(uint32_t r, uint32_t c) const { return {r * cols_per_row + c / per_col, c % per_col}; }
@@ -102,6 +103,8 @@ struct MultiCorePlan {
         const uint32_t in_bytes = tt::tile_size(p.fp32_in ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
         const uint32_t u8 = tt::tile_size(tt::DataFormat::UInt8), i32 = tt::tile_size(tt::DataFormat::Int32);
         const uint32_t f32 = tt::tile_size(tt::DataFormat::Float32);
+        const bool has_softmax = std::any_of(p.lut.softmax.begin(), p.lut.softmax.end(), [](uint32_t s) { return s != 0; });
+        g.has_softmax = has_softmax;
         auto buffers = [&](uint32_t w_pages) {
             std::vector<zkml::common::CbSpec> cbs = {
                 {mc::c_x, g.mt * p.Kt[0], in_bytes},
@@ -116,12 +119,17 @@ struct MultiCorePlan {
             }
             cbs.push_back({mc::c_gscale, 1, f32});  // one page: the pack RISC-V reads the tile at the start of the buffer
             cbs.push_back({mc::c_done, 2, u8});
-            cbs.push_back({mc::c_sync, 2, u8});
+            if (has_softmax) {
+                cbs.push_back({mc::c_smx_out, 2, mc::smx_out_page(g.mt)});
+            }
             cbs.push_back({mc::c_out, mc::out_ring_pages, u8});
             cbs.push_back({mc::c_scale_x, zkml::network::scaler_pages, f32});
             cbs.push_back({mc::c_scale_w, zkml::network::scaler_pages, f32});
             cbs.push_back({mc::c_scale_out, zkml::network::scaler_pages, f32});
             cbs.push_back({mc::c_mail, 1, mc::mail_bytes(p.layers)});
+            if (has_softmax) {
+                cbs.push_back({mc::c_smx, 1, mc::smx_bytes(g.mt, C)});
+            }
             return cbs;
         };
         g.w_pages = 2 * g.cap_w;
@@ -157,8 +165,12 @@ inline double estimate_us(const NetworkPlan& p, uint32_t R, uint32_t C) {
     for (uint32_t l = 0; l < p.layers; l++) {
         const double nt = static_cast<double>(p.Nt[l]) / C;
         us += quant_tile * p.Kt[l] * nt + matmul_tile * mt * p.Kt[l] * nt + requant_tile * mt * nt;
-        if (p.lut.softmax[l] != 0) {
-            // every core of a grid row computes the softmax of the whole rows
+        // (A softmax network without a column split still sends every layer through the ring and the writer; that detour is not in the
+        // estimate: measured on 4 x 1, 128 x 512, it is within the noise of the softmax itself.)
+        if (p.lut.softmax[l] != 0 && C > 1) {
+            // every core the softmax of its slice, three passes, and two rounds among the cores of the grid row
+            us += softmax_narrow_tile * mt * nt + 3.0;
+        } else if (p.lut.softmax[l] != 0) {
             us += mt * (p.Nt[l] < 4 ? softmax_narrow_tile * p.Nt[l] : softmax_wide_tile * p.Nt[l] + softmax_wide_band);
         } else if (p.lut.base[l] != zkml::network::no_lut) {
             us += table_tile * mt * nt;

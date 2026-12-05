@@ -676,3 +676,75 @@ What changes for a verifier: the bound on a hostile statement is 9 times larger 
 by the lookup budget and each tensor by `2^24` elements). And a deep proof is large: 83 MB for the 584-layer ReLU network above, 107 MB with
 the activations (about 140 to 180 KB per layer for these small layers: every layer adds its own components and their openings), 10 to 11 s
 to run, prove and verify.
+
+## 15. Round 8: the split softmax on a grid
+
+Until 2026-12-04 every core of a grid row computed the softmax of the complete rows. Now every core computes the softmax of its slice, and
+the cores of a grid row agree on the largest value and on the sum of every row in two rounds through slots in L1 that the other cores write
+(`multi_core_layout.hpp`, "The softmax"; `softmax_split` in `act_lut.hpp`; the writer forwards the values). The definition and the circuit
+are unchanged. Three independent reviewers, given the code and questions: the kernels (reading, and an emulation of the kernel code on the
+host), the host code, and experiments on the device from a private copy.
+
+### 15.1 Result
+
+No wrong result and no hang in a supported configuration. The device reviewer compared about 1,820 runs with an independent CPU
+implementation, bit for bit (output, accumulators, scalers): 0 differences. What the round changed:
+
+| id | where | finding | state |
+| --- | --- | --- | --- |
+| R8-1 | writer, slots | The tag of a slot was the last word of one NoC transfer, on the assumption that a transfer reaches L1 in order; the values and the tag are in different 16-byte words, and a slot above 16 KB is several transfers. Not reproduced (the reviewer moved the tag to the first word, also with injected delays: no difference), but nothing in tt-metal states the order. | fixed: the values first, the write barrier, then the last 16 bytes with the tag |
+| R8-2 | tests | No test noticed the nonce being removed from the softmax tags. The reviewer constructed pairs of networks where the tag word of a slot of the second is where the first left the tag of a page it handed to its writer: with a constant nonce 12 of 60 runs wrong and a hang; unmutated 0 of 120. | test `AnEarlierSoftmaxGridRunDoesNotLeakIntoTheNext` (the reviewer's pairs); the writer also clears the tag of a page before it pops it |
+| R8-3 | pack RISC-V | A row sum of 0 made `softmax_div` loop for ever. Not reachable with the generated tables (the largest value contributes 4096); reachable with a foreign table bank, and it is how a stale value shows as a hang. | fixed: a sum of 0 divides by 1 |
+| R8-4 | host | Limits and comments were those of before the change: the compute kernel has 2 more arguments on a grid (4091 of 4094 at 584 layers), the predicate "the network has a softmax" and the index of the nonce existed twice. | fixed: one predicate in the plan, the indices in `network_layout.hpp`, a `static_assert` that ties `max_layers` to the argument layout |
+| R8-5 | tests | Shapes no test reached: slices whose rows are all negative, slices of 3 and 6 tiles and three columns with fp32 input, 32 tile rows per core, a grid row of 16, a one-layer network, the cache hit of a softmax grid. | test `SoftmaxOnAGridEdgeShapes` |
+
+### 15.2 What the reviewers established
+
+* **Arithmetic.** `softmax_div` is exact (the reviewer's bounds: num < 2^23, 8192 <= 2S <= 2^23, the estimate is the quotient or one below);
+  the kernel code compiled for the host with the cores as threads matched `softmax_row` on about 19,000 rows (C from 1 to 16, every table,
+  rows of -0, of -127, lone maxima) under the address and undefined-behaviour sanitizers, and 6 * 10^8 divisions matched `/`.
+* **Addresses and sizes.** Slots, scratch and pages do not overlap, are 64-byte aligned and agree between the three users, for 1 to 512
+  tile rows per core and 1 to 16 columns (brute force on the host).
+* **Protocol.** No deadlock and no slot rewritten before it is read, traced for a softmax first, in the middle, twice in a row and last,
+  with one column and with one row. On the device: seven variants of an injected delay of 0.3 ms (writer or pack RISC-V; first, last or
+  alternating column) gave 0 differences in 161 runs.
+* **Run-time arguments and buffers** agree between host and kernels for general L, R, C; the program cache key covers what the new buffers
+  depend on; both nonces are rewritten on a cache hit.
+* **Limits.** 584 layers with softmax on grids up to all 110 cores, bf16 and fp32; 32 tile rows per core; rows of 16 cores; 1024 features.
+  The smallest free part of the kernel-config buffer at 584 layers is about 3 KB (fp32, 11 x 10).
+
+### 15.3 The guards, removed one at a time (device reviewer, before R8-1)
+
+| removed | the tests | reading |
+| --- | --- | --- |
+| the nonce in the tags | pass (before R8-2) | needed: see R8-2 |
+| the nonce and the clearing of the tags at the end | 3 tests fail | caught |
+| the wait for "landed" | pass | needed: with a delayed writer 2 of 2 runs wrong and 3 hangs. No test has such a delay. |
+| "push `c_done`, then softmax" swapped | hang | caught |
+| the `done` message of a softmax layer | hang | caught |
+| the tag in the last word (moved to the first) | pass, also with delays | not observable; replaced by R8-1 |
+| the cache invalidations before the reads | pass | not observable on this hardware (as for the mailbox) |
+| the read-backs before a push | pass | not observable |
+| the barrier before a page is popped (flushed, or nothing) | pass | slack: two pages, a page is rewritten a round later |
+| the barrier before `done`; `done` before the slice | pass, also with delays | implied by the order of the NoC from one core to another and by the next weight agreement |
+| the requantized slice of a softmax layer sent to all cores | pass | not a guard: it saves traffic |
+| arithmetic: the division without its correction, the reductions over C - 1 cores | fail or hang | caught |
+
+### 15.4 Left open
+
+* **Guards without a test.** The wait for "landed" (shown to be needed only with an injected delay), the two-part send of R8-1 (written
+  after the reviewer's mutation runs: its regression set on the final code passed, 562 runs, but no mutation of it was tried), the cache
+  invalidations and read-backs. They rest on the reasoning, as the same guards of the mailbox do.
+* **The nonce alone.** `AnEarlierSoftmaxGridRunDoesNotLeakIntoTheNext` fails when the nonce is constant AND the pages are not cleared (10 of
+  50 runs wrong); with either one it passes. The case only the nonce covers, a run that was cut off, has no test: the reviewer killed runs
+  in the middle of a softmax layer 15 times and found no failure even with the nonce off.
+* **Two grid columns and wide layers are slower than before.** The softmax of a slice is three passes over its bytes; complete rows of 128
+  features or more used a table of results per row. Measured against the previous commit, one softmax layer: 1024 features on 1 x 2, 2 x 2,
+  4 x 2: +27 to +31 %; 768 features on 4 x 2: +16 %; 512 features: 0 to +5 %. From three columns on it is faster (768 on 4 x 3: -18 %;
+  1024 on 1 x 16: -78 %). The grid the operation chooses avoids it in the cases looked at; a grid the caller forces does not.
+* A host process that is killed during a run leaves the cores busy: the next device open fails until the board is reset. One follow-up run
+  after such a kill hung instead (not reproduced, output not captured).
+* The check of the output bytes is weak for a softmax of 512 features and more (the output is all zero or one-hot); wrong sums there show
+  through the accumulators of later layers. The arithmetic mutations were caught at 64 to 256 features.
+* Not done: the nonce after 262,143 launches or colliding across processes; a "landed" word faked by tensor data; watcher and profiler
+  builds; two programs at once.
