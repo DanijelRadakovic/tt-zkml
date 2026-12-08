@@ -913,6 +913,8 @@ A batch of M = 352 is 11 tile rows, and a width of 320 or 640 is 10 or 20 tile c
 
 A table activation is a loop on the pack RISC-V over every output byte, by far the slowest stage on one core. On a grid each core runs it on its own slice only, so the gain is larger than for ReLU. The softmax gained less in this measurement because it was only divided by the four grid rows; that has changed since, see @softmaxsplit.
 
+#note[Since 2026-12-08 the loop of a table activation, like the rows of a softmax, is divided among the *three* compute RISC-Vs of a core (@trisc). The numbers of this table are from before that.]
+
 = Problems that occurred and what the audit fixed <audit>
 
 The grid program was reviewed on 2026-12-04 (audit round 7; the full record is in `tt-zkml/docs/audit.md`, section 14). Three reviewers worked independently: one read the kernels, one the host code, one ran experiments on the device. In isolation the program was right: about 3,000 grid runs against one core, no difference and no hang. The problems were at the edges: what an *earlier* program leaves behind, very deep networks, and the host's cache. Every fix has a test that fails without it.
@@ -1009,7 +1011,28 @@ The limit is the kernel-config buffer in both; the numbers of arguments are far 
 
 #note[On a grid every core keeps 128 bytes of L1 per layer for the scalers the first core writes out: 140 KB at 1024 layers, which a shape that only just fits L1 does not have. And the float value of the output of a very deep network can leave the range of a 32-bit float (the test network above does: its dequantized output is inf); the integers, which are what is proven, are not affected.]
 
-The table below is what was written before that change: its first row is done.
+*Sixteen bytes per layer (2026-12-08).* The softmax code went into all three compute kernels (@trisc), about 8 KB of text, and a network with a softmax then held 846 layers. The arguments of a layer are now 16 bytes instead of 24:
+
+#tbl((auto, auto, auto, 1fr),
+  [*Kernel*], [*Before*], [*Now*], [*How*],
+  [compute], [2 words], [1 word], [the tile columns of the input and of the output (12 bits each) and the activation (3 bits). What the kernel needs to know about an activation follows from it, and the place of the layer's tables in the bank is *replayed* by the kernel, layer after layer, instead of being an argument (`LutCursor` in `network_layout.hpp`)],
+  [reader on a grid], [3 words], [2 words], [the two tile counts share a word],
+  [writer on one core], [2 words], [1 word], [the first column tile of a layer's accumulator is a running sum, as on a grid],
+)
+
+The host runs the same replay when it builds the arguments and refuses to start the program if it disagrees with its own layout of the bank, so the two cannot drift apart silently. A network without a softmax has no softmax code in its kernels any more. _Measured_ at 1024 layers, each compared bit for bit with the CPU (bf16; a Blackhole p150b):
+
+#tbl((1fr, auto),
+  [*Network, grid*], [*Left in the buffer at 1024 layers*],
+  [128 x 512, every activation, 4 x 16 (the tightest found)], [2560 B],
+  [128 x 64, every activation, 4 x 2], [2720 B],
+  [32 x 32, every activation, one core], [3600 B],
+  [128 x 512, gelu (no softmax), 4 x 16], [18.7 KB],
+)
+
+`max_layers` stays 1024, which is also the limit of the prover; the Rust device test runs, proves and verifies 1024 layers with every activation and a softmax at the end.
+
+The table below is what was written before the first packing: its first row is done.
 
 To go deeper the arguments have to shrink, since the kernel text is fixed:
 
@@ -1060,6 +1083,39 @@ The same grid before and after, 128; 512, 64, 1024 on 4 x 2: 697 us and 459 us. 
 
 #note[The split softmax was reviewed in audit round 8 (`tt-zkml/docs/audit.md`, section 15): three independent reviewers, about 1,820 runs compared bit for bit with the CPU, 0 differences and no hang. What the round changed: a slot is sent in two parts (the values, and the tag only when every core has acknowledged them), a test with networks whose slots overlap what an earlier program left (it fails without the nonce and the clearing of the pages), a test of shapes nothing reached before, and a row sum of 0 can no longer hang a core. What it left: some guards have no test that fails without them; and it found the split 16 to 31 % slower than before with two grid columns and layers of 768 features or more, which the wide slices above have since removed (that change to the arithmetic of a core came after the round).]
 
+== The softmax and the table activations on three processors <trisc>
+
+Until 2026-12-08 the softmax and the table activations ran on the pack RISC-V alone, while the unpack and the math RISC-V of the core waited: they have issued everything the layer needs from them, and the next thing they are asked for waits behind the pack RISC-V. All three see the same L1, and the rows of a softmax (and the bytes of a table activation) are independent, so the work is divided in three (`softmax.pdf` has the details and the benchmark):
+
+#tbl((auto, 1fr),
+  [*Who*], [*What*],
+  [pack RISC-V], [leads. It waits for the packer (one core) or for the tag "landed" (a grid), sends the other two an address through the *hardware mailboxes* of the core, does its third, and waits for a word from each before it pushes],
+  [unpack and math RISC-V], [block in a mailbox read until the address arrives (a read of an empty mailbox blocks, so the word is also the wait), drop their L1 cache, do their third in place, make sure their bytes are in L1 and send a word back],
+)
+
+- *One core:* per band of a softmax layer rows 0 to 10, 11 to 21 and 22 to 31; per block of a table activation a third of its bytes each.
+- *A grid:* each of the three steps of a slice (the largest value, the sum, the results) is divided the same way. The three write what a step produces for their rows into scratch words of `c_smx`; the pack RISC-V fills the page for the writer from them. The writer and the slots are unchanged.
+
+#note[These hardware mailboxes are queues of 32-bit words between the processors of *one* core. The mailbox of `mailbox.pdf` is a piece of L1 that *other cores* write over the NoC. Only the name is shared.]
+
+_Measured_ in a benchmark of the sweep alone (`benchmarks/softmax_trisc`): 2.7 to 3.0 times for the softmax at every width from 32 to 1024 features. Whole networks, the same card before and after ("mix": every activation in turn, a softmax every 8 layers; the second step is the table activations):
+
+#tbl((1fr, auto, auto, auto, auto),
+  [*Network*], [*Grid*], [*Before*], [*Softmax over three*], [*And the tables*],
+  [128 x 64, 16 layers, last layer softmax], [one core], [443 us], [233 us], [-],
+  [128 x (512, 64, 1024), last layer softmax], [4 x 2], [421 us], [230 us], [-],
+  [128 x 512, 16 layers, last layer softmax], [4 x 16], [271 us], [254 us], [-],
+  [128 x 512, 200 layers, mix], [one core], [108.6 ms], [85.9 ms], [52.9 ms],
+  [128 x 512, 200 layers, mix], [4 x 16], [4415 us], [3645 us], [3287 us],
+  [512 x 512, 200 layers, mix], [8 x 8], [11.5 ms], [8.5 ms], [6.6 ms],
+  [128 x 512, 200 layers, gelu], [4 x 16], [3296 us], [-], [2626 us],
+  [512 x 512, 200 layers, gelu], [8 x 8], [8467 us], [-], [5174 us],
+  [128 x 128, 200 layers, gelu], [one core], [22.6 ms], [-], [9.3 ms],
+  [128 x 512, 200 layers, ReLU], [4 x 16], [1990 us], [-], [2023 us],
+)
+
+ReLU is the packer's and does not change. The price was kernel text, which is what limits the depth of a network: @depth has how it was paid. This change was *not* reviewed by an independent reviewer; it passes every test (C++ core, C ABI, Python, the Rust crate with its device proofs) and is bit for bit equal to the CPU network on every network tried.
+
 == What the fixes cost
 
 _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.5 % on 4 x 16 cores (128 x 512, 32 layers: 366.7 us against 354.4 us), +0.3 % to +1.0 % on 1 x 16, 8 x 1 and 2 x 2. The cost is in the writer's wait loops, so it grows with the number of peers. The nonce and `rebase_front` cost nothing that can be measured.
@@ -1067,13 +1123,13 @@ _Measured_, the flush in the poll and the read-backs together, 30 runs each: +3.
 == Not fixed
 
 + *Grids that do not fit as a rectangle* are refused: a grid needs R x ceil(C / 10) of the 11 chip columns, so 16 x 4 or 6 x 16 cannot be placed although the card has 110 cores and the mailbox allows 16 rows. Measured with another placement, these grids were faster in one network of seven, by 7 %, so this was left as it is (@distribution).
-+ *A peer that never answers* still hangs the whole operation: the poll has no timeout.
++ *A peer that never answers* still hangs the whole operation: the poll has no timeout. The same holds inside a core since the three processors share the softmax: a mailbox read has no timeout.
 + *The nonce is not a protection against an adversary*, only against leftovers. The proof does not depend on the grid, so this is a question of correct results from a trusted device, not of soundness.
 
 = What is still open
 
 + *The exchange.* It is the largest loss at 16 cores per row. Multicast and using both NoCs did not solve it. Not tried yet: a 2-D block of cores per row so the traffic spreads over more links, and staggering the senders.
 + *K above 1024.* The grid program uses only the float requantizer, so a network with a wider layer runs on one core.
-+ *More than 1024 layers.* The kernel-config buffer holds 1126 layers in the tightest case measured (@depth); the limit is 1024 to leave room. Beyond that the arguments of the reader (3 words per layer) and of the compute kernel would have to become data that the reader brings in, or the kernels smaller.
++ *More than 1024 layers.* The kernel-config buffer holds 1126 layers in the tightest case measured (@depth); the limit is 1024 to leave room. (That was at 24 bytes per layer; at 16, with the softmax code in three kernels, about 160 layers fit above 1024 in the tightest case.) Beyond that the arguments of the reader and of the compute kernel would have to become data that the reader brings in, or the kernels smaller.
 + *The estimate.* It is a fit to a few shapes on one card. A grid with one tile per core is where it is weakest.
 + *The host cost of a call on many cores.* The wall time is 30 to 100 us above the time on the chip in these runs; it was not studied further.

@@ -46,14 +46,17 @@ The questions from the notes, with the short answer to each and the section that
   [*The textbook formula is not safe; ours is.* The basic formula overflows in floats (@intro). Ours cannot: there is no float in it. Everything is taken relative to the largest value of the row, so every exponential is between 0 and 4096, the sum is between 4096 and 2#super[22], and the divisor is never 0. The bounds are listed, and the one place where an "inf" was seen (the float value of the output of a very deep network) is not in the softmax.],
   [@safe],
   [What does "a byte loop on the pack RISC-V, three passes over every row" mean?],
-  [The softmax is not done by the vector unit but by ordinary software on one of the small processors of the core, which walks over the bytes of a row three times: once for the largest value, once for the sum, once for the results. That was the whole original implementation.],
-  [@where],
+  [The softmax is not done by the vector unit but by ordinary software on one of the small processors of the core, which walks over the bytes of a row three times: once for the largest value, once for the sum, once for the results. That was the whole original implementation. Since then the passes got cheaper, and the rows are divided among *three* of those processors (@trisc).],
+  [@where, @trisc],
   [Will "L1 shared tiles" improve the softmax?],
   [*Yes, and it is built.* On a grid of cores each core now computes the softmax of its own slice of a row, and the cores of a grid row exchange two small vectors through a piece of L1 that the other cores write into. That is the shared tile. It divides the softmax by the number of grid columns.],
   [@split],
   [What exactly was optimized?],
-  [Four steps: cheaper arithmetic per element, a table of results per row, the split over the grid columns, and the table again for wide slices. Together: one softmax layer of 128 x 512 on 64 cores went from about 920 us to about 80 us, and the network that was 3.3 times slower than the CPU is 2 times faster.],
+  [Five steps: cheaper arithmetic per element, a table of results per row, the split over the grid columns, the table again for wide slices, and the rows divided among the three compute processors of a core (@trisc, 1.3 to 2 times more on a network where the softmax matters). The first four together: one softmax layer of 128 x 512 on 64 cores went from about 920 us to about 80 us, and the network that was 3.3 times slower than the CPU is 2 times faster.],
   [@perelement to @results],
+  [Could the largest value of a row come from the vector unit, so that two passes are enough?],
+  [*It can, and it is not worth it.* Measured: 4 to 16 % below 128 features and nothing above, for an extra sweep of the vector unit and an extra buffer. Dividing the rows among three processors gives 2.7 to 3 times at every width, so that is what was built.],
+  [@trisc],
 )
 
 #pagebreak()
@@ -479,6 +482,8 @@ So the softmax, like the table activations, is ordinary C++ on a RISC-V. It is t
 
 #warn[These processors are small: the clock is 1.35 GHz, and the measured times fit about one instruction per clock cycle, so a loop that spends 80 instructions on an element spends about 60 ns on it. The CPU that the device is compared with does the same softmax with wide vector instructions and pays almost nothing for it. *That gap, software on a tiny processor against AVX-512, is why the softmax was the one place where the device lost, and why it was hard to compare: on the CPU the softmax does not show in the time of a network at all.*]
 
+#note[This describes where the softmax *started*. The pack RISC-V still leads, because it is the one that knows when the packer has finished, but since 2026-12-08 the other two compute processors do two thirds of the rows: @trisc.]
+
 == The bytes of a row
 
 The requantized values are in *UInt8 tiles* of 32 x 32 bytes, each stored as four 16 x 16 *faces*. A *band* is 32 rows of the batch; with N features it is nt = N / 32 tiles side by side. Row r of the batch is therefore not one piece of memory: it is 16 bytes in the left face and 16 in the right face of every tile of the band, 2 #sym.dot nt runs of 16 bytes.
@@ -684,6 +689,80 @@ The fix: for a slice of 256 features or more the byte values of a row are counte
 
 If the counters do not fit in L1 (a core with many rows), the plan leaves them out and the slice is done with three passes: slower, the same result.
 
+= All three processors: the rows divided <trisc>
+
+Everything so far made the work of *one* processor smaller. This section uses two more.
+
+== Two processors with nothing to do
+
+While the pack RISC-V computes the softmax of a band, the unpack and the math RISC-V of the same core wait. They have already issued every instruction the layer needs from them, and the next thing they are asked for (the weights of the next layer) waits behind the softmax.
+
+#align(center)[
+  #cell(3.4cm, c_idle, h: 26pt)[unpack RISC-V:\ *idle*] #h(4pt) #cell(3.4cm, c_idle, h: 26pt)[math RISC-V:\ *idle*] #h(4pt) #cell(4.6cm, c_c, h: 26pt)[pack RISC-V:\ all 32 rows of the band]
+]
+
+All three see the same L1, so each can read and overwrite the bytes of a band. And the rows of a softmax are *independent*: every row has its own largest value and its own sum. So the rows can be divided with nothing to exchange, unlike the split over the grid columns (@split), where one row is spread over several cores.
+
+#align(center)[
+  #cell(4.2cm, c_c, h: 26pt)[pack RISC-V:\ rows 0 to 10] #h(4pt) #cell(4.2cm, c_a, h: 26pt)[unpack RISC-V:\ rows 11 to 21] #h(4pt) #cell(4.2cm, c_b, h: 26pt)[math RISC-V:\ rows 22 to 31]
+]
+
+== How the three agree: the hardware mailboxes
+
+The other two must not touch the band before the packer has written it, and the pack RISC-V must not hand the band on before they are done. Between the processors of one core there is a small hardware queue in every direction (the *mailbox*: 32-bit words, see `babyrisc.pdf`), and *a read of an empty mailbox blocks until a word arrives*. So one word is both the message and the wait:
+
+#tbl((auto, 1fr, 1fr),
+  [], [*Pack RISC-V (leads)*], [*Unpack and math RISC-V*],
+  [once per layer], [sends the address of the layer's table of exp], [copy the table into their own local memory],
+  [1], [waits until the packer has written the band], [blocked in a mailbox read],
+  [2], [sends the address of the band to both], [wake up, drop their L1 cache (the packer wrote these bytes)],
+  [3], [rows 0 to 10, in place], [rows 11 to 21 and 22 to 31, in place],
+  [4], [blocked in a read from each of them], [make sure their bytes are in L1, send a word back],
+  [5], [pushes the band], [go on with the next band],
+)
+
+Every processor has its own copy of the table of exp, its own counters and its own table of results; the rows are whole runs of 16 bytes, so no two processors ever write the same word.
+
+#note[This mailbox is the hardware queue *inside* a core. It is not the "mailbox" of `mailbox.pdf`, which is a piece of L1 that *other cores* write into over the NoC. The two only share the name.]
+
+On a grid, each of the three steps of a slice (the largest value, the sum, the results: @split) is divided the same way: the pack RISC-V sends a word per step, the three write what the step produces for their rows into scratch words in the shared tile, and the pack RISC-V fills the page for the writer from there.
+
+== What was measured first, and what was not built
+
+`benchmarks/softmax_trisc` runs the real requantization sweep of a softmax layer on one core, with the softmax done in several ways, and checks every byte against the definition. The softmax alone, 128 rows, _measured_:
+
+#tbl((auto, auto, auto, auto, auto, auto),
+  [*Features*], [*pack RISC-V alone*], [*rows over three*], [*largest value from the vector unit*], [*gain, rows over three*], [*gain, vector unit*],
+  [32], [167 us], [62 us], [158 us], [2.71 x], [1.06 x],
+  [64], [350 us], [127 us], [306 us], [2.77 x], [1.14 x],
+  [96], [521 us], [188 us], [453 us], [2.77 x], [1.15 x],
+  [128], [806 us], [269 us], [772 us], [3.00 x], [1.04 x],
+  [256], [1060 us], [358 us], [1041 us], [2.96 x], [1.02 x],
+  [512], [1462 us], [501 us], [1492 us], [2.92 x], [0.98 x],
+  [1024], [2273 us], [757 us], [2283 us], [3.00 x], [1.00 x],
+)
+
+- *The rows over three processors: 2.7 to 3 times at every width*, for every distribution of the values. The three do not slow each other down in L1, and the two words per band cost nothing that shows.
+- *The largest value from the vector unit* removes the first of the three passes: after the requantization a sweep of `SFPSWAP` folds a block into 8 values per row, which are packed to a page of their own. It gives 4 to 16 % below 128 features, where the pass it removes is the cheapest of the three, and nothing above, where the rows go through the counters and the largest value is a short scan. It needs an extra sweep and an extra buffer. *It was not built.*
+
+== The table activations too
+
+Sigmoid, tanh, swish, gelu and leaky ReLU are a byte lookup on every packed block (`apply` in `act_lut.hpp`), until then also on the pack RISC-V alone. They are divided the same way: a third of the bytes of a block each, the same handshake, the table read from L1 by all three.
+
+== The price: kernel text, and how it was paid
+
+The softmax code is now in three kernels instead of one, about 8 KB of text more. The text of the kernels shares one buffer of 70,688 bytes per core with the arguments of the layers, and that buffer is what limits the depth of a network (`multicore.pdf`). With the arguments as they were, *a network with a softmax held 846 layers instead of 1024.*
+
+#tbl((1fr, 1fr),
+  [*What was done*], [*Effect*],
+  [The routines are single copies, not inlined at every call; a kernel has only the code of its own case (one core, a grid row of one core, a split row)], [less text, the same speed],
+  [A network without a softmax has no softmax code at all], [it has *more* room than before: 18.7 KB left at 1024 layers (2.4 KB before)],
+  [Compiling the routines for size], [gave the space back *and the speed* (128 x 64: 326 us instead of 233): not used],
+  [The arguments of a layer packed from 24 to 16 bytes], [1024 layers again, with 2.6 KB left in the tightest case measured],
+)
+
+The packing: the compute kernel has one word per layer (the two tile counts and the activation) and works out by itself where the tables of a layer are in the bank, by replaying the host's layout; the host runs the same replay when it builds the arguments and refuses to start if the two differ. The reader has two words per layer, the writer one.
+
 = What it added up to <results>
 
 == One softmax layer
@@ -719,8 +798,44 @@ Wide slices (a narrow layer limits the grid to two or three columns, the last la
   [128; 20 layers, the last one 1024 wide], [4 x 2: 1240 us], [4 x 2: 1003 us], [-19 %],
 )
 
+== With the rows over three processors
+
+The same card before and after (a Blackhole p150b; the tables above are from a p100a), bf16, median of 10. "Mix" is every activation in turn with a softmax every 8 layers. The first step is the softmax, the second the table activations:
+
+#tbl((1fr, auto, auto, auto, auto, auto),
+  [*Network*], [*Grid*], [*Before*], [*Softmax over three*], [*And the tables*], [*In all*],
+  [128 x 64, 16 layers, last layer softmax], [one core], [443 us], [*233 us*], [-], [1.90 x],
+  [128 x 512, 16 layers, last layer softmax], [one core], [3259 us], [*2402 us*], [-], [1.36 x],
+  [128 x (512, 64, 1024), last layer softmax], [4 x 2], [421 us], [*230 us*], [-], [1.83 x],
+  [128 x 512, 16 layers, last layer softmax], [4 x 16], [271 us], [254 us], [-], [1.07 x],
+  [128 x 64, 200 layers, mix], [one core], [15.8 ms], [10.4 ms], [*6.3 ms*], [2.51 x],
+  [128 x 128, 200 layers, mix], [4 x 4], [3094 us], [2352 us], [*1860 us*], [1.66 x],
+  [128 x 512, 200 layers, mix], [one core], [108.6 ms], [85.9 ms], [*52.9 ms*], [2.05 x],
+  [128 x 512, 200 layers, mix], [4 x 16], [4415 us], [3645 us], [*3287 us*], [1.34 x],
+  [512 x 512, 200 layers, mix], [8 x 8], [11.5 ms], [8.5 ms], [*6.6 ms*], [1.74 x],
+)
+
+The gain follows how much of a network is softmax (or table activations): nothing where a softmax of 32 features per core is a small part of 16 layers on 64 cores, 2 times and more where they are most of it. A network with a table activation on every layer (gelu, 200 layers) went from 11.2 to 4.6 ms on one core and from 8.5 to 5.2 ms at 512 x 512 on 8 x 8.
+
+Against the CPU of that machine (an AMD Ryzen 7 7700X with AVX-512, the best of 1 to 16 threads), _measured_ after the softmax step and before the tables were divided:
+
+#tbl((1fr, auto, auto, auto, auto),
+  [*Network*], [*Best CPU*], [*Grid*], [*On the grid*], [*Grid against CPU*],
+  [128 x 32, 16 layers, last layer softmax], [32 us], [4 x 1], [102 us], [0.32 x],
+  [128 x 128, 16 layers, last layer softmax], [119 us], [4 x 4], [130 us], [0.92 x],
+  [128 x 256, 16 layers, last layer softmax], [221 us], [4 x 8], [160 us], [1.38 x],
+  [128 x 512, 16 layers, last layer softmax], [667 us], [4 x 16], [252 us], [2.65 x],
+  [128 x 1024, 16 layers, last layer softmax], [3626 us], [4 x 16], [568 us], [6.39 x],
+  [128 x 512, 200 layers, mix], [9068 us], [4 x 16], [3715 us], [2.44 x],
+  [512 x 512, 200 layers, mix], [18.2 ms], [8 x 8], [8607 us], [2.11 x],
+)
+
+The device wins from about 256 features on; below that the whole network fits in the CPU's cache and one thread is fastest. On one core the device stays behind the CPU everywhere.
+
 == What is still true
 
+- *The three-processor split was not reviewed by an independent reviewer.* It passes every test of the C++ core, of the C ABI, of Python and of the Rust crate (which proves and verifies device runs of 1024 layers), and is bit for bit equal to the CPU network on every network tried.
+- *A processor that never answers hangs the layer.* The mailbox reads have no timeout.
 - *With one grid column nothing is split.* A softmax then costs what it costs on one core, divided by the grid rows only.
 - *A peer that never answers hangs the layer.* The rounds wait without a timeout, like the mailbox.
 - *Some guards have no test that fails without them* (the wait for "landed", the two-part send, the cache invalidations). They rest on the reasoning and on the review of audit round 8. The split with the counters and everything after it was *not* reviewed by an independent reviewer.
@@ -751,10 +866,12 @@ The cost on the proof side is the width: 15 columns and 12 lookups per feature a
   [*What*], [*Where*],
   [The definition, in C++], [`src/common/activation.hpp`: `softmax_row`, `softmax_exponent_index`, `softmax_max_features`],
   [The tables of exp], [`src/common/activation_tables.hpp` (`SOFTMAX_TABLES`), generated by `scripts/gen_activation_tables.py`],
-  [On the device, per row], [`src/device/kernels/compute/act_lut.hpp`: `softmax_div` (the reciprocal), `SoftmaxRow` (the three passes), `softmax_band` (histogram or three passes), `softmax_local` (the local table and counters)],
+  [On the device, per row], [`src/device/kernels/compute/act_lut.hpp`: `softmax_div` (the reciprocal), `SoftmaxRow` (the three passes), `softmax_band_rows` (histogram or three passes, for a range of rows), `softmax_local` (the local table and counters)],
+  [Over the three processors], [the same file: `softmax` and `softmax_peer_band` (one core), `softmax_split_peer` (a grid), `softmax_part_begin` (which rows are whose), `apply`, `apply_peer`, `apply_bytes` (the table activations); the calls in `layer_stages.hpp`],
+  [The arguments of a layer], [`network_layout.hpp`: `layer_arg`, `LutCursor`],
   [On a grid], [the same file: `softmax_split`, `softmax_count_row`, `softmax_sum_of_counts`, `softmax_results_of_counts`; the slots in `multi_core_layout.hpp` ("The softmax", `smx_*`); the writer's part in `kernels/dataflow/multi_core_writer.cpp`],
   [The circuit], [`tt-zkml/lib/tt-zkml/src/air/` (`Kind::Softmax`), described in `zk-circuits.pdf`, section 8],
   [Tests], [`test_execute_network.cpp`: `Softmax*`, `SoftmaxOnAGridMatchesOneCore`, `SoftmaxOnAGridEdgeShapes`, `AnEarlierSoftmaxGridRunDoesNotLeakIntoTheNext`; Rust: `tests/audit_softmax.rs`],
-  [Benchmarks], [`benchmarks/softmax_riscv` (per element), `benchmarks/softmax_split` (the split, and the counters), `benchmarks/nn_network_deep` (whole networks against the CPU)],
+  [Benchmarks], [`benchmarks/softmax_riscv` (per element), `benchmarks/softmax_split` (the split, and the counters), `benchmarks/softmax_trisc` (the three processors, the vector unit, and the networks before and after), `benchmarks/nn_network_deep` (whole networks against the CPU)],
   [Audits], [`tt-zkml/docs/audit.md`: section 13 (the softmax, round 6), section 15 (the split, round 8), section 16 (what came after)],
 )
