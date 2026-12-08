@@ -1,0 +1,122 @@
+# AMD Ryzen 7 7700X 8-Core Processor, 8 CPUs, load 0.60 1.39 2.49, 2026-12-08T19:21Z
+net M=128 widths=32 L=16 act=softmax
+deep cpu threads=1 M=128 widths=32 L=16 act=softmax: net_us=32.1 layer_us=2.01 min_us=31.7 reps=10 macs=2097152
+deep cpu threads=2 M=128 widths=32 L=16 act=softmax: net_us=88.8 layer_us=5.55 min_us=84.3 reps=10 macs=2097152
+deep cpu threads=4 M=128 widths=32 L=16 act=softmax: net_us=75.4 layer_us=4.71 min_us=73.6 reps=10 macs=2097152
+deep cpu threads=8 M=128 widths=32 L=16 act=softmax: net_us=157.5 layer_us=9.84 min_us=156.9 reps=10 macs=2097152
+deep cpu threads=16 M=128 widths=32 L=16 act=softmax: net_us=519.4 layer_us=32.46 min_us=514.9 reps=10 macs=2097152
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=32 L=16 act=softmax: net_us=135.3 layer_us=8.45 min_us=129.3 reps=10 macs=2097152
+deep dev bf16 grid=auto R=4 C=1 cores=4 M=128 widths=32 L=16 act=softmax: net_us=101.7 layer_us=6.36 min_us=88.0 reps=10 macs=2097152
+net M=128 widths=64 L=16 act=softmax
+deep cpu threads=1 M=128 widths=64 L=16 act=softmax: net_us=65.8 layer_us=4.12 min_us=65.2 reps=10 macs=8388608
+deep cpu threads=2 M=128 widths=64 L=16 act=softmax: net_us=80.0 layer_us=5.00 min_us=78.4 reps=10 macs=8388608
+deep cpu threads=4 M=128 widths=64 L=16 act=softmax: net_us=82.6 layer_us=5.16 min_us=77.9 reps=10 macs=8388608
+deep cpu threads=8 M=128 widths=64 L=16 act=softmax: net_us=179.7 layer_us=11.23 min_us=178.8 reps=10 macs=8388608
+deep cpu threads=16 M=128 widths=64 L=16 act=softmax: net_us=647.3 layer_us=40.46 min_us=640.0 reps=10 macs=8388608
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=64 L=16 act=softmax: net_us=227.4 layer_us=14.21 min_us=224.8 reps=10 macs=8388608
+deep dev bf16 grid=auto R=4 C=2 cores=8 M=128 widths=64 L=16 act=softmax: net_us=108.5 layer_us=6.78 min_us=107.5 reps=10 macs=8388608
+net M=128 widths=128 L=16 act=softmax
+deep cpu threads=1 M=128 widths=128 L=16 act=softmax: net_us=179.6 layer_us=11.22 min_us=177.7 reps=10 macs=33554432
+deep cpu threads=2 M=128 widths=128 L=16 act=softmax: net_us=163.0 layer_us=10.19 min_us=150.4 reps=10 macs=33554432
+deep cpu threads=4 M=128 widths=128 L=16 act=softmax: net_us=119.4 layer_us=7.46 min_us=117.5 reps=10 macs=33554432
+deep cpu threads=8 M=128 widths=128 L=16 act=softmax: net_us=211.8 layer_us=13.24 min_us=210.7 reps=10 macs=33554432
+deep cpu threads=16 M=128 widths=128 L=16 act=softmax: net_us=864.2 layer_us=54.01 min_us=849.7 reps=10 macs=33554432
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=128 L=16 act=softmax: net_us=453.8 layer_us=28.36 min_us=452.9 reps=10 macs=33554432
+deep dev bf16 grid=auto R=4 C=4 cores=16 M=128 widths=128 L=16 act=softmax: net_us=130.0 layer_us=8.13 min_us=126.6 reps=10 macs=33554432
+net M=128 widths=256 L=16 act=softmax
+deep cpu threads=1 M=128 widths=256 L=16 act=softmax: net_us=605.5 layer_us=37.84 min_us=599.8 reps=10 macs=134217728
+deep cpu threads=2 M=128 widths=256 L=16 act=softmax: net_us=375.2 layer_us=23.45 min_us=371.7 reps=10 macs=134217728
+deep cpu threads=4 M=128 widths=256 L=16 act=softmax: net_us=221.0 layer_us=13.81 min_us=218.2 reps=10 macs=134217728
+deep cpu threads=8 M=128 widths=256 L=16 act=softmax: net_us=330.7 layer_us=20.67 min_us=328.6 reps=10 macs=134217728
+deep cpu threads=16 M=128 widths=256 L=16 act=softmax: net_us=682.1 layer_us=42.63 min_us=675.6 reps=10 macs=134217728
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=256 L=16 act=softmax: net_us=914.0 layer_us=57.13 min_us=909.9 reps=10 macs=134217728
+deep dev bf16 grid=auto R=4 C=8 cores=32 M=128 widths=256 L=16 act=softmax: net_us=159.6 layer_us=9.98 min_us=157.6 reps=10 macs=134217728
+net M=128 widths=512 L=16 act=softmax
+deep cpu threads=1 M=128 widths=512 L=16 act=softmax: net_us=2238.1 layer_us=139.88 min_us=2219.2 reps=10 macs=536870912
+deep cpu threads=2 M=128 widths=512 L=16 act=softmax: net_us=1229.7 layer_us=76.86 min_us=1206.0 reps=10 macs=536870912
+deep cpu threads=4 M=128 widths=512 L=16 act=softmax: net_us=667.1 layer_us=41.70 min_us=660.9 reps=10 macs=536870912
+deep cpu threads=8 M=128 widths=512 L=16 act=softmax: net_us=797.8 layer_us=49.86 min_us=780.3 reps=10 macs=536870912
+deep cpu threads=16 M=128 widths=512 L=16 act=softmax: net_us=1325.7 layer_us=82.86 min_us=1291.2 reps=10 macs=536870912
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=512 L=16 act=softmax: net_us=2411.4 layer_us=150.71 min_us=2400.2 reps=10 macs=536870912
+deep dev bf16 grid=auto R=4 C=16 cores=64 M=128 widths=512 L=16 act=softmax: net_us=251.6 layer_us=15.73 min_us=240.3 reps=10 macs=536870912
+net M=128 widths=1024 L=16 act=softmax
+deep cpu threads=1 M=128 widths=1024 L=16 act=softmax: net_us=9999.2 layer_us=624.95 min_us=9957.2 reps=10 macs=2147483648
+deep cpu threads=2 M=128 widths=1024 L=16 act=softmax: net_us=5648.5 layer_us=353.03 min_us=5583.1 reps=10 macs=2147483648
+deep cpu threads=4 M=128 widths=1024 L=16 act=softmax: net_us=3626.1 layer_us=226.63 min_us=3577.3 reps=10 macs=2147483648
+deep cpu threads=8 M=128 widths=1024 L=16 act=softmax: net_us=4344.2 layer_us=271.51 min_us=4302.3 reps=10 macs=2147483648
+deep cpu threads=16 M=128 widths=1024 L=16 act=softmax: net_us=4041.9 layer_us=252.62 min_us=2604.6 reps=10 macs=2147483648
+deep dev bf16 grid=1x1 M=128 widths=1024 L=16 act=softmax: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+deep dev bf16 grid=auto R=4 C=16 cores=64 M=128 widths=1024 L=16 act=softmax: net_us=567.7 layer_us=35.48 min_us=536.6 reps=10 macs=2147483648
+net M=512 widths=512 L=16 act=softmax
+deep cpu threads=1 M=512 widths=512 L=16 act=softmax: net_us=7588.4 layer_us=474.28 min_us=7569.0 reps=10 macs=2147483648
+deep cpu threads=2 M=512 widths=512 L=16 act=softmax: net_us=3898.0 layer_us=243.63 min_us=3879.2 reps=10 macs=2147483648
+deep cpu threads=4 M=512 widths=512 L=16 act=softmax: net_us=2070.7 layer_us=129.42 min_us=2001.5 reps=10 macs=2147483648
+deep cpu threads=8 M=512 widths=512 L=16 act=softmax: net_us=2180.7 layer_us=136.29 min_us=2155.6 reps=10 macs=2147483648
+deep cpu threads=16 M=512 widths=512 L=16 act=softmax: net_us=3008.8 layer_us=188.05 min_us=1809.9 reps=10 macs=2147483648
+deep dev bf16 grid=1x1 M=512 widths=512 L=16 act=softmax: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+deep dev bf16 grid=auto R=8 C=8 cores=64 M=512 widths=512 L=16 act=softmax: net_us=428.1 layer_us=26.76 min_us=425.6 reps=10 macs=2147483648
+net M=128 widths=512 L=200 act=softmax
+deep cpu threads=1 M=128 widths=512 L=200 act=softmax: net_us=30127.1 layer_us=150.64 min_us=29993.0 reps=10 macs=6710886400
+deep cpu threads=2 M=128 widths=512 L=200 act=softmax: net_us=18077.7 layer_us=90.39 min_us=18018.7 reps=10 macs=6710886400
+deep cpu threads=4 M=128 widths=512 L=200 act=softmax: net_us=11816.9 layer_us=59.08 min_us=11764.3 reps=10 macs=6710886400
+deep cpu threads=8 M=128 widths=512 L=200 act=softmax: net_us=8901.0 layer_us=44.50 min_us=8824.1 reps=10 macs=6710886400
+deep cpu threads=16 M=128 widths=512 L=200 act=softmax: net_us=14832.9 layer_us=74.16 min_us=10551.2 reps=10 macs=6710886400
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=512 L=200 act=softmax: net_us=24532.3 layer_us=122.66 min_us=24483.8 reps=10 macs=6710886400
+deep dev bf16 grid=auto R=4 C=16 cores=64 M=128 widths=512 L=200 act=softmax: net_us=2019.4 layer_us=10.10 min_us=2009.1 reps=10 macs=6710886400
+net M=128 widths=512,64,1024 L=3 act=softmax
+deep cpu threads=1 M=128 widths=512,64,1024 L=3 act=softmax: net_us=376.7 layer_us=125.57 min_us=368.8 reps=10 macs=79691776
+deep cpu threads=2 M=128 widths=512,64,1024 L=3 act=softmax: net_us=205.1 layer_us=68.36 min_us=201.4 reps=10 macs=79691776
+deep cpu threads=4 M=128 widths=512,64,1024 L=3 act=softmax: net_us=116.2 layer_us=38.73 min_us=112.2 reps=10 macs=79691776
+deep cpu threads=8 M=128 widths=512,64,1024 L=3 act=softmax: net_us=140.7 layer_us=46.89 min_us=139.2 reps=10 macs=79691776
+deep cpu threads=16 M=128 widths=512,64,1024 L=3 act=softmax: net_us=313.1 layer_us=104.38 min_us=297.2 reps=10 macs=79691776
+deep dev bf16 grid=1x1 M=128 widths=512,64,1024 L=3 act=softmax: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+deep dev bf16 grid=auto R=4 C=2 cores=8 M=128 widths=512,64,1024 L=3 act=softmax: net_us=234.7 layer_us=78.22 min_us=228.5 reps=10 macs=79691776
+deep dev bf16 grid=4x2 R=4 C=2 cores=8 M=128 widths=512,64,1024 L=3 act=softmax: net_us=228.8 layer_us=76.27 min_us=227.0 reps=10 macs=79691776
+net M=128 widths=64 L=200 act=mix
+deep cpu threads=1 M=128 widths=64 L=200 act=mix: net_us=1002.4 layer_us=5.01 min_us=991.5 reps=10 macs=104857600
+deep cpu threads=2 M=128 widths=64 L=200 act=mix: net_us=1079.6 layer_us=5.40 min_us=1046.9 reps=10 macs=104857600
+deep cpu threads=4 M=128 widths=64 L=200 act=mix: net_us=989.1 layer_us=4.95 min_us=970.7 reps=10 macs=104857600
+deep cpu threads=8 M=128 widths=64 L=200 act=mix: net_us=2326.4 layer_us=11.63 min_us=2284.0 reps=10 macs=104857600
+deep cpu threads=16 M=128 widths=64 L=200 act=mix: net_us=4511.3 layer_us=22.56 min_us=3495.9 reps=10 macs=104857600
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=64 L=200 act=mix: net_us=10414.4 layer_us=52.07 min_us=10367.6 reps=10 macs=104857600
+deep dev bf16 grid=auto R=4 C=2 cores=8 M=128 widths=64 L=200 act=mix: net_us=2161.1 layer_us=10.81 min_us=2105.8 reps=10 macs=104857600
+net M=128 widths=128 L=200 act=mix
+deep cpu threads=1 M=128 widths=128 L=200 act=mix: net_us=2569.9 layer_us=12.85 min_us=2551.5 reps=10 macs=419430400
+deep cpu threads=2 M=128 widths=128 L=200 act=mix: net_us=2016.8 layer_us=10.08 min_us=1959.4 reps=10 macs=419430400
+deep cpu threads=4 M=128 widths=128 L=200 act=mix: net_us=1410.0 layer_us=7.05 min_us=1395.2 reps=10 macs=419430400
+deep cpu threads=8 M=128 widths=128 L=200 act=mix: net_us=2792.8 layer_us=13.96 min_us=2774.8 reps=10 macs=419430400
+deep cpu threads=16 M=128 widths=128 L=200 act=mix: net_us=5278.0 layer_us=26.39 min_us=5231.4 reps=10 macs=419430400
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=128 L=200 act=mix: net_us=21633.8 layer_us=108.17 min_us=21614.7 reps=10 macs=419430400
+deep dev bf16 grid=auto R=4 C=4 cores=16 M=128 widths=128 L=200 act=mix: net_us=2352.9 layer_us=11.76 min_us=2312.2 reps=10 macs=419430400
+net M=128 widths=512 L=200 act=mix
+deep cpu threads=1 M=128 widths=512 L=200 act=mix: net_us=31439.5 layer_us=157.20 min_us=31339.0 reps=10 macs=6710886400
+deep cpu threads=2 M=128 widths=512 L=200 act=mix: net_us=18835.0 layer_us=94.17 min_us=18820.0 reps=10 macs=6710886400
+deep cpu threads=4 M=128 widths=512 L=200 act=mix: net_us=12048.5 layer_us=60.24 min_us=11971.3 reps=10 macs=6710886400
+deep cpu threads=8 M=128 widths=512 L=200 act=mix: net_us=9068.4 layer_us=45.34 min_us=8980.9 reps=10 macs=6710886400
+deep cpu threads=16 M=128 widths=512 L=200 act=mix: net_us=14177.1 layer_us=70.89 min_us=12307.4 reps=10 macs=6710886400
+deep dev bf16 grid=1x1 R=1 C=1 cores=1 M=128 widths=512 L=200 act=mix: net_us=85936.7 layer_us=429.68 min_us=85929.1 reps=10 macs=6710886400
+deep dev bf16 grid=auto R=4 C=16 cores=64 M=128 widths=512 L=200 act=mix: net_us=3714.8 layer_us=18.57 min_us=3574.7 reps=10 macs=6710886400
+net M=512 widths=512 L=200 act=mix
+deep cpu threads=1 M=512 widths=512 L=200 act=mix: net_us=101046.9 layer_us=505.23 min_us=100988.5 reps=10 macs=26843545600
+deep cpu threads=2 M=512 widths=512 L=200 act=mix: net_us=54158.4 layer_us=270.79 min_us=53956.4 reps=10 macs=26843545600
+deep cpu threads=4 M=512 widths=512 L=200 act=mix: net_us=29696.1 layer_us=148.48 min_us=29532.2 reps=10 macs=26843545600
+deep cpu threads=8 M=512 widths=512 L=200 act=mix: net_us=18167.8 layer_us=90.84 min_us=18085.4 reps=10 macs=26843545600
+deep cpu threads=16 M=512 widths=512 L=200 act=mix: net_us=27295.2 layer_us=136.48 min_us=20009.6 reps=10 macs=26843545600
+deep dev bf16 grid=1x1 M=512 widths=512 L=200 act=mix: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+deep dev bf16 grid=auto R=8 C=8 cores=64 M=512 widths=512 L=200 act=mix: net_us=8607.0 layer_us=43.04 min_us=8602.5 reps=10 macs=26843545600
+net M=128 widths=1024 L=32 act=mix
+deep cpu threads=1 M=128 widths=1024 L=32 act=mix: net_us=20018.0 layer_us=625.56 min_us=19858.6 reps=10 macs=4294967296
+deep cpu threads=2 M=128 widths=1024 L=32 act=mix: net_us=11234.5 layer_us=351.08 min_us=11203.2 reps=10 macs=4294967296
+deep cpu threads=4 M=128 widths=1024 L=32 act=mix: net_us=7153.1 layer_us=223.53 min_us=7144.6 reps=10 macs=4294967296
+deep cpu threads=8 M=128 widths=1024 L=32 act=mix: net_us=5338.3 layer_us=166.82 min_us=5163.5 reps=10 macs=4294967296
+deep cpu threads=16 M=128 widths=1024 L=32 act=mix: net_us=7749.2 layer_us=242.16 min_us=7393.7 reps=10 macs=4294967296
+deep dev bf16 grid=1x1 M=128 widths=1024 L=32 act=mix: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+deep dev bf16 grid=auto R=4 C=16 cores=64 M=128 widths=1024 L=32 act=mix: net_us=1223.7 layer_us=38.24 min_us=1216.5 reps=10 macs=4294967296
+net M=128 widths=1024,512,256,512 L=200 act=mix
+deep cpu threads=1 M=128 widths=1024,512,256,512 L=200 act=mix: net_us=39811.4 layer_us=199.06 min_us=39721.3 reps=10 macs=8388608000
+deep cpu threads=2 M=128 widths=1024,512,256,512 L=200 act=mix: net_us=23050.4 layer_us=115.25 min_us=23021.0 reps=10 macs=8388608000
+deep cpu threads=4 M=128 widths=1024,512,256,512 L=200 act=mix: net_us=14942.5 layer_us=74.71 min_us=14877.3 reps=10 macs=8388608000
+deep cpu threads=8 M=128 widths=1024,512,256,512 L=200 act=mix: net_us=11222.7 layer_us=56.11 min_us=11159.9 reps=10 macs=8388608000
+deep cpu threads=16 M=128 widths=1024,512,256,512 L=200 act=mix: net_us=16943.3 layer_us=84.72 min_us=12959.1 reps=10 macs=8388608000
+deep dev bf16 grid=1x1 M=128 widths=1024,512,256,512 L=200 act=mix: n/a (execute_network: x, one layer of weights, the accumulator, the quantized activations of every layer and the output must fit in the L1 of one core: use smaller tensors or fewer layers.)
+deep dev bf16 grid=auto R=4 C=8 cores=32 M=128 widths=1024,512,256,512 L=200 act=mix: net_us=5854.9 layer_us=29.27 min_us=5763.2 reps=10 macs=8388608000

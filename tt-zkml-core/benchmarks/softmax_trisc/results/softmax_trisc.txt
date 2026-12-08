@@ -1,0 +1,277 @@
+# 2026-12-08T18:02Z, M = 128 rows, 10 repetitions
+softmax_trisc none M=128 N=32 dist=gauss e=4: sweep_us=1.1 softmax_us=0.0 ns_per_element=0.00; 0 of 4096 bytes differ from the requantized values
+softmax_trisc pack M=128 N=32 dist=gauss e=4: sweep_us=168.0 softmax_us=166.9 ns_per_element=40.75; 0 of 4096 bytes differ from the definition
+softmax_trisc split3 M=128 N=32 dist=gauss e=4: sweep_us=62.8 softmax_us=61.7 ns_per_element=15.07; 0 of 4096 bytes differ from the definition
+softmax_trisc vmax M=128 N=32 dist=gauss e=4: sweep_us=158.7 softmax_us=157.6 ns_per_element=38.47; 0 of 4096 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=32 dist=gauss e=4: sweep_us=58.3 softmax_us=57.2 ns_per_element=13.97; 0 of 4096 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=32 dist=gauss e=4: sweep_us=171.5 softmax_us=170.4 ns_per_element=41.60; 0 of 4096 bytes differ from the definition
+softmax_trisc none M=128 N=32 dist=relu e=4: sweep_us=1.1 softmax_us=0.0 ns_per_element=0.00; 0 of 4096 bytes differ from the requantized values
+softmax_trisc pack M=128 N=32 dist=relu e=4: sweep_us=145.4 softmax_us=144.3 ns_per_element=35.23; 0 of 4096 bytes differ from the definition
+softmax_trisc split3 M=128 N=32 dist=relu e=4: sweep_us=55.2 softmax_us=54.1 ns_per_element=13.21; 0 of 4096 bytes differ from the definition
+softmax_trisc vmax M=128 N=32 dist=relu e=4: sweep_us=145.0 softmax_us=143.9 ns_per_element=35.14; 0 of 4096 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=32 dist=relu e=4: sweep_us=53.4 softmax_us=52.3 ns_per_element=12.78; 0 of 4096 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=32 dist=relu e=4: sweep_us=149.5 softmax_us=148.4 ns_per_element=36.24; 0 of 4096 bytes differ from the definition
+softmax_trisc none M=128 N=32 dist=uniform e=4: sweep_us=1.1 softmax_us=0.0 ns_per_element=0.00; 0 of 4096 bytes differ from the requantized values
+softmax_trisc pack M=128 N=32 dist=uniform e=4: sweep_us=168.4 softmax_us=167.3 ns_per_element=40.85; 0 of 4096 bytes differ from the definition
+softmax_trisc split3 M=128 N=32 dist=uniform e=4: sweep_us=62.9 softmax_us=61.8 ns_per_element=15.08; 0 of 4096 bytes differ from the definition
+softmax_trisc vmax M=128 N=32 dist=uniform e=4: sweep_us=158.8 softmax_us=157.7 ns_per_element=38.51; 0 of 4096 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=32 dist=uniform e=4: sweep_us=58.3 softmax_us=57.2 ns_per_element=13.96; 0 of 4096 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=32 dist=uniform e=4: sweep_us=171.9 softmax_us=170.8 ns_per_element=41.70; 0 of 4096 bytes differ from the definition
+softmax_trisc none M=128 N=32 dist=neg e=4: sweep_us=1.1 softmax_us=0.0 ns_per_element=0.00; 0 of 4096 bytes differ from the requantized values
+softmax_trisc pack M=128 N=32 dist=neg e=4: sweep_us=157.5 softmax_us=156.4 ns_per_element=38.19; 0 of 4096 bytes differ from the definition
+softmax_trisc split3 M=128 N=32 dist=neg e=4: sweep_us=59.4 softmax_us=58.3 ns_per_element=14.23; 0 of 4096 bytes differ from the definition
+softmax_trisc vmax M=128 N=32 dist=neg e=4: sweep_us=151.2 softmax_us=150.1 ns_per_element=36.65; 0 of 4096 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=32 dist=neg e=4: sweep_us=55.6 softmax_us=54.5 ns_per_element=13.31; 0 of 4096 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=32 dist=neg e=4: sweep_us=161.7 softmax_us=160.6 ns_per_element=39.20; 0 of 4096 bytes differ from the definition
+softmax_trisc none M=128 N=32 dist=flat e=4: sweep_us=1.1 softmax_us=0.0 ns_per_element=0.00; 0 of 4096 bytes differ from the requantized values
+softmax_trisc pack M=128 N=32 dist=flat e=4: sweep_us=145.4 softmax_us=144.3 ns_per_element=35.23; 0 of 4096 bytes differ from the definition
+softmax_trisc split3 M=128 N=32 dist=flat e=4: sweep_us=55.2 softmax_us=54.1 ns_per_element=13.21; 0 of 4096 bytes differ from the definition
+softmax_trisc vmax M=128 N=32 dist=flat e=4: sweep_us=145.0 softmax_us=143.9 ns_per_element=35.14; 0 of 4096 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=32 dist=flat e=4: sweep_us=53.4 softmax_us=52.3 ns_per_element=12.78; 0 of 4096 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=32 dist=flat e=4: sweep_us=149.5 softmax_us=148.4 ns_per_element=36.24; 0 of 4096 bytes differ from the definition
+softmax_trisc none M=128 N=64 dist=gauss e=4: sweep_us=1.4 softmax_us=0.0 ns_per_element=0.00; 0 of 8192 bytes differ from the requantized values
+softmax_trisc pack M=128 N=64 dist=gauss e=4: sweep_us=351.7 softmax_us=350.3 ns_per_element=42.76; 0 of 8192 bytes differ from the definition
+softmax_trisc split3 M=128 N=64 dist=gauss e=4: sweep_us=127.8 softmax_us=126.5 ns_per_element=15.44; 0 of 8192 bytes differ from the definition
+softmax_trisc vmax M=128 N=64 dist=gauss e=4: sweep_us=307.6 softmax_us=306.3 ns_per_element=37.39; 0 of 8192 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=64 dist=gauss e=4: sweep_us=112.9 softmax_us=111.5 ns_per_element=13.61; 0 of 8192 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=64 dist=gauss e=4: sweep_us=363.1 softmax_us=361.7 ns_per_element=44.16; 0 of 8192 bytes differ from the definition
+softmax_trisc none M=128 N=64 dist=relu e=4: sweep_us=1.4 softmax_us=0.0 ns_per_element=0.00; 0 of 8192 bytes differ from the requantized values
+softmax_trisc pack M=128 N=64 dist=relu e=4: sweep_us=313.8 softmax_us=312.4 ns_per_element=38.14; 0 of 8192 bytes differ from the definition
+softmax_trisc split3 M=128 N=64 dist=relu e=4: sweep_us=114.7 softmax_us=113.3 ns_per_element=13.83; 0 of 8192 bytes differ from the definition
+softmax_trisc vmax M=128 N=64 dist=relu e=4: sweep_us=278.9 softmax_us=277.5 ns_per_element=33.88; 0 of 8192 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=64 dist=relu e=4: sweep_us=103.6 softmax_us=102.2 ns_per_element=12.47; 0 of 8192 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=64 dist=relu e=4: sweep_us=325.6 softmax_us=324.2 ns_per_element=39.58; 0 of 8192 bytes differ from the definition
+softmax_trisc none M=128 N=64 dist=uniform e=4: sweep_us=1.4 softmax_us=0.0 ns_per_element=0.00; 0 of 8192 bytes differ from the requantized values
+softmax_trisc pack M=128 N=64 dist=uniform e=4: sweep_us=352.5 softmax_us=351.1 ns_per_element=42.86; 0 of 8192 bytes differ from the definition
+softmax_trisc split3 M=128 N=64 dist=uniform e=4: sweep_us=128.2 softmax_us=126.8 ns_per_element=15.48; 0 of 8192 bytes differ from the definition
+softmax_trisc vmax M=128 N=64 dist=uniform e=4: sweep_us=308.3 softmax_us=306.9 ns_per_element=37.47; 0 of 8192 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=64 dist=uniform e=4: sweep_us=113.1 softmax_us=111.7 ns_per_element=13.64; 0 of 8192 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=64 dist=uniform e=4: sweep_us=364.0 softmax_us=362.6 ns_per_element=44.26; 0 of 8192 bytes differ from the definition
+softmax_trisc none M=128 N=64 dist=neg e=4: sweep_us=1.4 softmax_us=0.0 ns_per_element=0.00; 0 of 8192 bytes differ from the requantized values
+softmax_trisc pack M=128 N=64 dist=neg e=4: sweep_us=325.5 softmax_us=324.2 ns_per_element=39.57; 0 of 8192 bytes differ from the definition
+softmax_trisc split3 M=128 N=64 dist=neg e=4: sweep_us=118.8 softmax_us=117.4 ns_per_element=14.33; 0 of 8192 bytes differ from the definition
+softmax_trisc vmax M=128 N=64 dist=neg e=4: sweep_us=290.7 softmax_us=289.3 ns_per_element=35.31; 0 of 8192 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=64 dist=neg e=4: sweep_us=107.7 softmax_us=106.3 ns_per_element=12.98; 0 of 8192 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=64 dist=neg e=4: sweep_us=337.3 softmax_us=336.0 ns_per_element=41.01; 0 of 8192 bytes differ from the definition
+softmax_trisc none M=128 N=64 dist=flat e=4: sweep_us=1.4 softmax_us=0.0 ns_per_element=0.00; 0 of 8192 bytes differ from the requantized values
+softmax_trisc pack M=128 N=64 dist=flat e=4: sweep_us=313.8 softmax_us=312.4 ns_per_element=38.14; 0 of 8192 bytes differ from the definition
+softmax_trisc split3 M=128 N=64 dist=flat e=4: sweep_us=114.7 softmax_us=113.3 ns_per_element=13.83; 0 of 8192 bytes differ from the definition
+softmax_trisc vmax M=128 N=64 dist=flat e=4: sweep_us=278.9 softmax_us=277.5 ns_per_element=33.88; 0 of 8192 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=64 dist=flat e=4: sweep_us=103.6 softmax_us=102.2 ns_per_element=12.47; 0 of 8192 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=64 dist=flat e=4: sweep_us=325.6 softmax_us=324.2 ns_per_element=39.58; 0 of 8192 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=gauss e=4: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=gauss e=4: sweep_us=523.5 softmax_us=521.3 ns_per_element=42.43; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=gauss e=4: sweep_us=190.1 softmax_us=188.0 ns_per_element=15.30; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=gauss e=4: sweep_us=455.0 softmax_us=452.9 ns_per_element=36.86; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=gauss e=4: sweep_us=166.6 softmax_us=164.5 ns_per_element=13.39; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=gauss e=4: sweep_us=551.8 softmax_us=549.7 ns_per_element=44.73; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=relu e=4: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=relu e=4: sweep_us=466.7 softmax_us=464.6 ns_per_element=37.81; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=relu e=4: sweep_us=171.0 softmax_us=168.9 ns_per_element=13.74; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=relu e=4: sweep_us=413.9 softmax_us=411.8 ns_per_element=33.51; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=relu e=4: sweep_us=152.6 softmax_us=150.5 ns_per_element=12.24; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=relu e=4: sweep_us=495.9 softmax_us=493.7 ns_per_element=40.18; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=uniform e=4: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=uniform e=4: sweep_us=524.5 softmax_us=522.3 ns_per_element=42.51; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=uniform e=4: sweep_us=190.4 softmax_us=188.3 ns_per_element=15.33; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=uniform e=4: sweep_us=455.9 softmax_us=453.7 ns_per_element=36.93; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=uniform e=4: sweep_us=166.9 softmax_us=164.7 ns_per_element=13.41; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=uniform e=4: sweep_us=552.8 softmax_us=550.7 ns_per_element=44.82; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=neg e=4: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=neg e=4: sweep_us=484.0 softmax_us=481.9 ns_per_element=39.22; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=neg e=4: sweep_us=176.8 softmax_us=174.7 ns_per_element=14.22; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=neg e=4: sweep_us=431.4 softmax_us=429.3 ns_per_element=34.93; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=neg e=4: sweep_us=158.6 softmax_us=156.4 ns_per_element=12.73; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=neg e=4: sweep_us=513.1 softmax_us=511.0 ns_per_element=41.59; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=flat e=4: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=flat e=4: sweep_us=466.7 softmax_us=464.6 ns_per_element=37.81; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=flat e=4: sweep_us=171.0 softmax_us=168.9 ns_per_element=13.74; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=flat e=4: sweep_us=413.9 softmax_us=411.8 ns_per_element=33.51; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=flat e=4: sweep_us=152.6 softmax_us=150.5 ns_per_element=12.24; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=flat e=4: sweep_us=495.9 softmax_us=493.7 ns_per_element=40.18; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=128 dist=gauss e=4: sweep_us=2.8 softmax_us=0.0 ns_per_element=0.00; 0 of 16384 bytes differ from the requantized values
+softmax_trisc pack M=128 N=128 dist=gauss e=4: sweep_us=808.5 softmax_us=805.6 ns_per_element=49.17; 0 of 16384 bytes differ from the definition
+softmax_trisc split3 M=128 N=128 dist=gauss e=4: sweep_us=271.3 softmax_us=268.5 ns_per_element=16.39; 0 of 16384 bytes differ from the definition
+softmax_trisc vmax M=128 N=128 dist=gauss e=4: sweep_us=774.7 softmax_us=771.9 ns_per_element=47.11; 0 of 16384 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=128 dist=gauss e=4: sweep_us=270.4 softmax_us=267.6 ns_per_element=16.33; 0 of 16384 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=128 dist=gauss e=4: sweep_us=779.3 softmax_us=776.5 ns_per_element=47.39; 0 of 16384 bytes differ from the definition
+softmax_trisc none M=128 N=128 dist=relu e=4: sweep_us=2.8 softmax_us=0.0 ns_per_element=0.00; 0 of 16384 bytes differ from the requantized values
+softmax_trisc pack M=128 N=128 dist=relu e=4: sweep_us=666.9 softmax_us=664.1 ns_per_element=40.54; 0 of 16384 bytes differ from the definition
+softmax_trisc split3 M=128 N=128 dist=relu e=4: sweep_us=220.8 softmax_us=218.0 ns_per_element=13.31; 0 of 16384 bytes differ from the definition
+softmax_trisc vmax M=128 N=128 dist=relu e=4: sweep_us=629.3 softmax_us=626.4 ns_per_element=38.23; 0 of 16384 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=128 dist=relu e=4: sweep_us=220.0 softmax_us=217.2 ns_per_element=13.26; 0 of 16384 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=128 dist=relu e=4: sweep_us=634.4 softmax_us=631.6 ns_per_element=38.55; 0 of 16384 bytes differ from the definition
+softmax_trisc none M=128 N=128 dist=uniform e=4: sweep_us=2.8 softmax_us=0.0 ns_per_element=0.00; 0 of 16384 bytes differ from the requantized values
+softmax_trisc pack M=128 N=128 dist=uniform e=4: sweep_us=879.9 softmax_us=877.1 ns_per_element=53.53; 0 of 16384 bytes differ from the definition
+softmax_trisc split3 M=128 N=128 dist=uniform e=4: sweep_us=295.4 softmax_us=292.6 ns_per_element=17.86; 0 of 16384 bytes differ from the definition
+softmax_trisc vmax M=128 N=128 dist=uniform e=4: sweep_us=863.9 softmax_us=861.1 ns_per_element=52.56; 0 of 16384 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=128 dist=uniform e=4: sweep_us=300.4 softmax_us=297.6 ns_per_element=18.16; 0 of 16384 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=128 dist=uniform e=4: sweep_us=852.5 softmax_us=849.7 ns_per_element=51.86; 0 of 16384 bytes differ from the definition
+softmax_trisc none M=128 N=128 dist=neg e=4: sweep_us=2.8 softmax_us=0.0 ns_per_element=0.00; 0 of 16384 bytes differ from the requantized values
+softmax_trisc pack M=128 N=128 dist=neg e=4: sweep_us=850.1 softmax_us=847.2 ns_per_element=51.71; 0 of 16384 bytes differ from the definition
+softmax_trisc split3 M=128 N=128 dist=neg e=4: sweep_us=284.1 softmax_us=281.3 ns_per_element=17.17; 0 of 16384 bytes differ from the definition
+softmax_trisc vmax M=128 N=128 dist=neg e=4: sweep_us=770.6 softmax_us=767.8 ns_per_element=46.86; 0 of 16384 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=128 dist=neg e=4: sweep_us=268.1 softmax_us=265.2 ns_per_element=16.19; 0 of 16384 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=128 dist=neg e=4: sweep_us=820.7 softmax_us=817.9 ns_per_element=49.92; 0 of 16384 bytes differ from the definition
+softmax_trisc none M=128 N=128 dist=flat e=4: sweep_us=2.8 softmax_us=0.0 ns_per_element=0.00; 0 of 16384 bytes differ from the requantized values
+softmax_trisc pack M=128 N=128 dist=flat e=4: sweep_us=592.0 softmax_us=589.1 ns_per_element=35.96; 0 of 16384 bytes differ from the definition
+softmax_trisc split3 M=128 N=128 dist=flat e=4: sweep_us=192.0 softmax_us=189.2 ns_per_element=11.55; 0 of 16384 bytes differ from the definition
+softmax_trisc vmax M=128 N=128 dist=flat e=4: sweep_us=509.8 softmax_us=506.9 ns_per_element=30.94; 0 of 16384 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=128 dist=flat e=4: sweep_us=176.0 softmax_us=173.1 ns_per_element=10.57; 0 of 16384 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=128 dist=flat e=4: sweep_us=556.8 softmax_us=554.0 ns_per_element=33.81; 0 of 16384 bytes differ from the definition
+softmax_trisc none M=128 N=256 dist=gauss e=4: sweep_us=5.6 softmax_us=0.0 ns_per_element=0.00; 0 of 32768 bytes differ from the requantized values
+softmax_trisc pack M=128 N=256 dist=gauss e=4: sweep_us=1065.2 softmax_us=1059.5 ns_per_element=32.33; 0 of 32768 bytes differ from the definition
+softmax_trisc split3 M=128 N=256 dist=gauss e=4: sweep_us=363.4 softmax_us=357.8 ns_per_element=10.92; 0 of 32768 bytes differ from the definition
+softmax_trisc vmax M=128 N=256 dist=gauss e=4: sweep_us=1047.0 softmax_us=1041.3 ns_per_element=31.78; 0 of 32768 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=256 dist=gauss e=4: sweep_us=368.4 softmax_us=362.8 ns_per_element=11.07; 0 of 32768 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=256 dist=gauss e=4: sweep_us=1041.4 softmax_us=1035.8 ns_per_element=31.61; 0 of 32768 bytes differ from the definition
+softmax_trisc none M=128 N=256 dist=relu e=4: sweep_us=5.6 softmax_us=0.0 ns_per_element=0.00; 0 of 32768 bytes differ from the requantized values
+softmax_trisc pack M=128 N=256 dist=relu e=4: sweep_us=879.0 softmax_us=873.4 ns_per_element=26.65; 0 of 32768 bytes differ from the definition
+softmax_trisc split3 M=128 N=256 dist=relu e=4: sweep_us=296.5 softmax_us=290.8 ns_per_element=8.88; 0 of 32768 bytes differ from the definition
+softmax_trisc vmax M=128 N=256 dist=relu e=4: sweep_us=855.7 softmax_us=850.0 ns_per_element=25.94; 0 of 32768 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=256 dist=relu e=4: sweep_us=301.0 softmax_us=295.3 ns_per_element=9.01; 0 of 32768 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=256 dist=relu e=4: sweep_us=850.1 softmax_us=844.4 ns_per_element=25.77; 0 of 32768 bytes differ from the definition
+softmax_trisc none M=128 N=256 dist=uniform e=4: sweep_us=5.6 softmax_us=0.0 ns_per_element=0.00; 0 of 32768 bytes differ from the requantized values
+softmax_trisc pack M=128 N=256 dist=uniform e=4: sweep_us=1213.4 softmax_us=1207.7 ns_per_element=36.86; 0 of 32768 bytes differ from the definition
+softmax_trisc split3 M=128 N=256 dist=uniform e=4: sweep_us=415.8 softmax_us=410.2 ns_per_element=12.52; 0 of 32768 bytes differ from the definition
+softmax_trisc vmax M=128 N=256 dist=uniform e=4: sweep_us=1211.6 softmax_us=1205.9 ns_per_element=36.80; 0 of 32768 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=256 dist=uniform e=4: sweep_us=425.0 softmax_us=419.4 ns_per_element=12.80; 0 of 32768 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=256 dist=uniform e=4: sweep_us=1193.8 softmax_us=1188.1 ns_per_element=36.26; 0 of 32768 bytes differ from the definition
+softmax_trisc none M=128 N=256 dist=neg e=4: sweep_us=5.6 softmax_us=0.0 ns_per_element=0.00; 0 of 32768 bytes differ from the requantized values
+softmax_trisc pack M=128 N=256 dist=neg e=4: sweep_us=1082.4 softmax_us=1076.8 ns_per_element=32.86; 0 of 32768 bytes differ from the definition
+softmax_trisc split3 M=128 N=256 dist=neg e=4: sweep_us=368.9 softmax_us=363.3 ns_per_element=11.09; 0 of 32768 bytes differ from the definition
+softmax_trisc vmax M=128 N=256 dist=neg e=4: sweep_us=1014.6 softmax_us=1009.0 ns_per_element=30.79; 0 of 32768 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=256 dist=neg e=4: sweep_us=357.1 softmax_us=351.5 ns_per_element=10.73; 0 of 32768 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=256 dist=neg e=4: sweep_us=1057.9 softmax_us=1052.2 ns_per_element=32.11; 0 of 32768 bytes differ from the definition
+softmax_trisc none M=128 N=256 dist=flat e=4: sweep_us=5.6 softmax_us=0.0 ns_per_element=0.00; 0 of 32768 bytes differ from the requantized values
+softmax_trisc pack M=128 N=256 dist=flat e=4: sweep_us=782.2 softmax_us=776.5 ns_per_element=23.70; 0 of 32768 bytes differ from the definition
+softmax_trisc split3 M=128 N=256 dist=flat e=4: sweep_us=258.8 softmax_us=253.1 ns_per_element=7.72; 0 of 32768 bytes differ from the definition
+softmax_trisc vmax M=128 N=256 dist=flat e=4: sweep_us=710.3 softmax_us=704.6 ns_per_element=21.50; 0 of 32768 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=256 dist=flat e=4: sweep_us=246.1 softmax_us=240.5 ns_per_element=7.34; 0 of 32768 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=256 dist=flat e=4: sweep_us=750.5 softmax_us=744.8 ns_per_element=22.73; 0 of 32768 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=gauss e=4: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=gauss e=4: sweep_us=1473.6 softmax_us=1462.3 ns_per_element=22.31; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=gauss e=4: sweep_us=511.7 softmax_us=500.5 ns_per_element=7.64; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=gauss e=4: sweep_us=1503.4 softmax_us=1492.2 ns_per_element=22.77; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=gauss e=4: sweep_us=530.0 softmax_us=518.8 ns_per_element=7.92; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=gauss e=4: sweep_us=1463.3 softmax_us=1452.1 ns_per_element=22.16; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=relu e=4: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=relu e=4: sweep_us=1254.1 softmax_us=1242.9 ns_per_element=18.96; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=relu e=4: sweep_us=432.1 softmax_us=420.9 ns_per_element=6.42; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=relu e=4: sweep_us=1277.3 softmax_us=1266.1 ns_per_element=19.32; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=relu e=4: sweep_us=449.2 softmax_us=437.9 ns_per_element=6.68; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=relu e=4: sweep_us=1238.6 softmax_us=1227.4 ns_per_element=18.73; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=uniform e=4: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=uniform e=4: sweep_us=1668.2 softmax_us=1657.0 ns_per_element=25.28; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=uniform e=4: sweep_us=581.1 softmax_us=569.9 ns_per_element=8.70; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=uniform e=4: sweep_us=1714.3 softmax_us=1703.0 ns_per_element=25.99; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=uniform e=4: sweep_us=602.7 softmax_us=591.4 ns_per_element=9.02; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=uniform e=4: sweep_us=1664.9 softmax_us=1653.6 ns_per_element=25.23; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=neg e=4: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=neg e=4: sweep_us=1444.0 softmax_us=1432.8 ns_per_element=21.86; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=neg e=4: sweep_us=500.9 softmax_us=489.6 ns_per_element=7.47; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=neg e=4: sweep_us=1414.8 softmax_us=1403.5 ns_per_element=21.42; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=neg e=4: sweep_us=499.8 softmax_us=488.5 ns_per_element=7.45; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=neg e=4: sweep_us=1431.5 softmax_us=1420.2 ns_per_element=21.67; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=flat e=4: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=flat e=4: sweep_us=1159.0 softmax_us=1147.8 ns_per_element=17.51; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=flat e=4: sweep_us=397.0 softmax_us=385.8 ns_per_element=5.89; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=flat e=4: sweep_us=1128.9 softmax_us=1117.7 ns_per_element=17.05; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=flat e=4: sweep_us=395.8 softmax_us=384.5 ns_per_element=5.87; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=flat e=4: sweep_us=1141.0 softmax_us=1129.7 ns_per_element=17.24; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=1024 dist=gauss e=4: sweep_us=22.4 softmax_us=0.0 ns_per_element=0.00; 0 of 131072 bytes differ from the requantized values
+softmax_trisc pack M=128 N=1024 dist=gauss e=4: sweep_us=2295.0 softmax_us=2272.6 ns_per_element=17.34; 0 of 131072 bytes differ from the definition
+softmax_trisc split3 M=128 N=1024 dist=gauss e=4: sweep_us=779.2 softmax_us=756.8 ns_per_element=5.77; 0 of 131072 bytes differ from the definition
+softmax_trisc vmax M=128 N=1024 dist=gauss e=4: sweep_us=2305.3 softmax_us=2282.9 ns_per_element=17.42; 0 of 131072 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=1024 dist=gauss e=4: sweep_us=817.3 softmax_us=794.9 ns_per_element=6.06; 0 of 131072 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=1024 dist=gauss e=4: sweep_us=2220.5 softmax_us=2198.1 ns_per_element=16.77; 0 of 131072 bytes differ from the definition
+softmax_trisc none M=128 N=1024 dist=relu e=4: sweep_us=22.4 softmax_us=0.0 ns_per_element=0.00; 0 of 131072 bytes differ from the requantized values
+softmax_trisc pack M=128 N=1024 dist=relu e=4: sweep_us=2056.3 softmax_us=2033.8 ns_per_element=15.52; 0 of 131072 bytes differ from the definition
+softmax_trisc split3 M=128 N=1024 dist=relu e=4: sweep_us=691.8 softmax_us=669.3 ns_per_element=5.11; 0 of 131072 bytes differ from the definition
+softmax_trisc vmax M=128 N=1024 dist=relu e=4: sweep_us=2059.1 softmax_us=2036.7 ns_per_element=15.54; 0 of 131072 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=1024 dist=relu e=4: sweep_us=726.2 softmax_us=703.8 ns_per_element=5.37; 0 of 131072 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=1024 dist=relu e=4: sweep_us=1976.9 softmax_us=1954.4 ns_per_element=14.91; 0 of 131072 bytes differ from the definition
+softmax_trisc none M=128 N=1024 dist=uniform e=4: sweep_us=22.4 softmax_us=0.0 ns_per_element=0.00; 0 of 131072 bytes differ from the requantized values
+softmax_trisc pack M=128 N=1024 dist=uniform e=4: sweep_us=2474.9 softmax_us=2452.5 ns_per_element=18.71; 0 of 131072 bytes differ from the definition
+softmax_trisc split3 M=128 N=1024 dist=uniform e=4: sweep_us=842.6 softmax_us=820.2 ns_per_element=6.26; 0 of 131072 bytes differ from the definition
+softmax_trisc vmax M=128 N=1024 dist=uniform e=4: sweep_us=2499.1 softmax_us=2476.7 ns_per_element=18.90; 0 of 131072 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=1024 dist=uniform e=4: sweep_us=883.3 softmax_us=860.9 ns_per_element=6.57; 0 of 131072 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=1024 dist=uniform e=4: sweep_us=2407.7 softmax_us=2385.3 ns_per_element=18.20; 0 of 131072 bytes differ from the definition
+softmax_trisc none M=128 N=1024 dist=neg e=4: sweep_us=22.4 softmax_us=0.0 ns_per_element=0.00; 0 of 131072 bytes differ from the requantized values
+softmax_trisc pack M=128 N=1024 dist=neg e=4: sweep_us=2213.4 softmax_us=2191.0 ns_per_element=16.72; 0 of 131072 bytes differ from the definition
+softmax_trisc split3 M=128 N=1024 dist=neg e=4: sweep_us=752.8 softmax_us=730.4 ns_per_element=5.57; 0 of 131072 bytes differ from the definition
+softmax_trisc vmax M=128 N=1024 dist=neg e=4: sweep_us=2156.8 softmax_us=2134.3 ns_per_element=16.28; 0 of 131072 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=1024 dist=neg e=4: sweep_us=765.7 softmax_us=743.3 ns_per_element=5.67; 0 of 131072 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=1024 dist=neg e=4: sweep_us=2134.5 softmax_us=2112.1 ns_per_element=16.11; 0 of 131072 bytes differ from the definition
+softmax_trisc none M=128 N=1024 dist=flat e=4: sweep_us=22.4 softmax_us=0.0 ns_per_element=0.00; 0 of 131072 bytes differ from the requantized values
+softmax_trisc pack M=128 N=1024 dist=flat e=4: sweep_us=2001.8 softmax_us=1979.4 ns_per_element=15.10; 0 of 131072 bytes differ from the definition
+softmax_trisc split3 M=128 N=1024 dist=flat e=4: sweep_us=673.5 softmax_us=651.1 ns_per_element=4.97; 0 of 131072 bytes differ from the definition
+softmax_trisc vmax M=128 N=1024 dist=flat e=4: sweep_us=1950.0 softmax_us=1927.5 ns_per_element=14.71; 0 of 131072 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=1024 dist=flat e=4: sweep_us=689.5 softmax_us=667.1 ns_per_element=5.09; 0 of 131072 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=1024 dist=flat e=4: sweep_us=1923.1 softmax_us=1900.7 ns_per_element=14.50; 0 of 131072 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=gauss e=-4: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=gauss e=-4: sweep_us=523.5 softmax_us=521.3 ns_per_element=42.43; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=gauss e=-4: sweep_us=190.1 softmax_us=188.0 ns_per_element=15.30; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=gauss e=-4: sweep_us=455.0 softmax_us=452.9 ns_per_element=36.86; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=gauss e=-4: sweep_us=166.6 softmax_us=164.5 ns_per_element=13.39; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=gauss e=-4: sweep_us=551.8 softmax_us=549.7 ns_per_element=44.73; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=gauss e=-4: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=gauss e=-4: sweep_us=1473.6 softmax_us=1462.3 ns_per_element=22.31; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=gauss e=-4: sweep_us=511.7 softmax_us=500.5 ns_per_element=7.64; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=gauss e=-4: sweep_us=1503.4 softmax_us=1492.2 ns_per_element=22.77; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=gauss e=-4: sweep_us=530.0 softmax_us=518.8 ns_per_element=7.92; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=gauss e=-4: sweep_us=1463.3 softmax_us=1452.1 ns_per_element=22.16; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=gauss e=0: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=gauss e=0: sweep_us=523.5 softmax_us=521.3 ns_per_element=42.43; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=gauss e=0: sweep_us=190.1 softmax_us=188.0 ns_per_element=15.30; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=gauss e=0: sweep_us=455.0 softmax_us=452.9 ns_per_element=36.86; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=gauss e=0: sweep_us=166.6 softmax_us=164.5 ns_per_element=13.39; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=gauss e=0: sweep_us=551.8 softmax_us=549.7 ns_per_element=44.73; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=gauss e=0: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=gauss e=0: sweep_us=1473.6 softmax_us=1462.3 ns_per_element=22.31; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=gauss e=0: sweep_us=511.7 softmax_us=500.5 ns_per_element=7.64; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=gauss e=0: sweep_us=1503.4 softmax_us=1492.2 ns_per_element=22.77; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=gauss e=0: sweep_us=530.0 softmax_us=518.8 ns_per_element=7.92; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=gauss e=0: sweep_us=1463.3 softmax_us=1452.1 ns_per_element=22.16; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=gauss e=8: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=gauss e=8: sweep_us=523.5 softmax_us=521.3 ns_per_element=42.43; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=gauss e=8: sweep_us=190.1 softmax_us=188.0 ns_per_element=15.30; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=gauss e=8: sweep_us=455.0 softmax_us=452.9 ns_per_element=36.86; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=gauss e=8: sweep_us=166.6 softmax_us=164.5 ns_per_element=13.39; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=gauss e=8: sweep_us=551.8 softmax_us=549.7 ns_per_element=44.73; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=gauss e=8: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=gauss e=8: sweep_us=1473.6 softmax_us=1462.3 ns_per_element=22.31; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=gauss e=8: sweep_us=511.7 softmax_us=500.5 ns_per_element=7.64; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=gauss e=8: sweep_us=1503.4 softmax_us=1492.2 ns_per_element=22.77; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=gauss e=8: sweep_us=530.0 softmax_us=518.8 ns_per_element=7.92; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=gauss e=8: sweep_us=1463.3 softmax_us=1452.1 ns_per_element=22.16; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=128 N=96 dist=gauss e=21: sweep_us=2.1 softmax_us=0.0 ns_per_element=0.00; 0 of 12288 bytes differ from the requantized values
+softmax_trisc pack M=128 N=96 dist=gauss e=21: sweep_us=523.5 softmax_us=521.3 ns_per_element=42.43; 0 of 12288 bytes differ from the definition
+softmax_trisc split3 M=128 N=96 dist=gauss e=21: sweep_us=190.1 softmax_us=188.0 ns_per_element=15.30; 0 of 12288 bytes differ from the definition
+softmax_trisc vmax M=128 N=96 dist=gauss e=21: sweep_us=455.0 softmax_us=452.9 ns_per_element=36.86; 0 of 12288 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=96 dist=gauss e=21: sweep_us=166.6 softmax_us=164.5 ns_per_element=13.39; 0 of 12288 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=96 dist=gauss e=21: sweep_us=551.8 softmax_us=549.7 ns_per_element=44.73; 0 of 12288 bytes differ from the definition
+softmax_trisc none M=128 N=512 dist=gauss e=21: sweep_us=11.2 softmax_us=0.0 ns_per_element=0.00; 0 of 65536 bytes differ from the requantized values
+softmax_trisc pack M=128 N=512 dist=gauss e=21: sweep_us=1473.6 softmax_us=1462.3 ns_per_element=22.31; 0 of 65536 bytes differ from the definition
+softmax_trisc split3 M=128 N=512 dist=gauss e=21: sweep_us=511.7 softmax_us=500.5 ns_per_element=7.64; 0 of 65536 bytes differ from the definition
+softmax_trisc vmax M=128 N=512 dist=gauss e=21: sweep_us=1503.4 softmax_us=1492.2 ns_per_element=22.77; 0 of 65536 bytes differ from the definition
+softmax_trisc split3_vmax M=128 N=512 dist=gauss e=21: sweep_us=530.0 softmax_us=518.8 ns_per_element=7.92; 0 of 65536 bytes differ from the definition
+softmax_trisc pack_copy M=128 N=512 dist=gauss e=21: sweep_us=1463.3 softmax_us=1452.1 ns_per_element=22.16; 0 of 65536 bytes differ from the definition
+softmax_trisc none M=32 N=64 dist=gauss e=4: sweep_us=0.4 softmax_us=0.0 ns_per_element=0.00; 0 of 2048 bytes differ from the requantized values
+softmax_trisc pack M=32 N=64 dist=gauss e=4: sweep_us=84.3 softmax_us=83.9 ns_per_element=40.97; 0 of 2048 bytes differ from the definition
+softmax_trisc split3 M=32 N=64 dist=gauss e=4: sweep_us=29.6 softmax_us=29.2 ns_per_element=14.28; 0 of 2048 bytes differ from the definition
+softmax_trisc vmax M=32 N=64 dist=gauss e=4: sweep_us=72.9 softmax_us=72.5 ns_per_element=35.41; 0 of 2048 bytes differ from the definition
+softmax_trisc split3_vmax M=32 N=64 dist=gauss e=4: sweep_us=26.1 softmax_us=25.7 ns_per_element=12.56; 0 of 2048 bytes differ from the definition
+softmax_trisc pack_copy M=32 N=64 dist=gauss e=4: sweep_us=87.8 softmax_us=87.4 ns_per_element=42.68; 0 of 2048 bytes differ from the definition
+softmax_trisc none M=1024 N=32 dist=gauss e=4: sweep_us=8.7 softmax_us=0.0 ns_per_element=0.00; 0 of 32768 bytes differ from the requantized values
+softmax_trisc pack M=1024 N=32 dist=gauss e=4: sweep_us=1343.9 softmax_us=1335.3 ns_per_element=40.75; 0 of 32768 bytes differ from the definition
+softmax_trisc split3 M=1024 N=32 dist=gauss e=4: sweep_us=483.6 softmax_us=474.9 ns_per_element=14.49; 0 of 32768 bytes differ from the definition
+softmax_trisc vmax M=1024 N=32 dist=gauss e=4: sweep_us=1234.8 softmax_us=1226.2 ns_per_element=37.42; 0 of 32768 bytes differ from the definition
+softmax_trisc split3_vmax M=1024 N=32 dist=gauss e=4: sweep_us=436.7 softmax_us=428.0 ns_per_element=13.06; 0 of 32768 bytes differ from the definition
+softmax_trisc pack_copy M=1024 N=32 dist=gauss e=4: sweep_us=1388.8 softmax_us=1380.1 ns_per_element=42.12; 0 of 32768 bytes differ from the definition
+softmax_trisc none M=512 N=256 dist=gauss e=4: sweep_us=22.5 softmax_us=0.0 ns_per_element=0.00; 0 of 131072 bytes differ from the requantized values
+softmax_trisc pack M=512 N=256 dist=gauss e=4: sweep_us=4173.4 softmax_us=4150.9 ns_per_element=31.67; 0 of 131072 bytes differ from the definition
+softmax_trisc split3 M=512 N=256 dist=gauss e=4: sweep_us=1470.3 softmax_us=1447.8 ns_per_element=11.05; 0 of 131072 bytes differ from the definition
+softmax_trisc vmax M=512 N=256 dist=gauss e=4: sweep_us=4228.9 softmax_us=4206.4 ns_per_element=32.09; 0 of 131072 bytes differ from the definition
+softmax_trisc split3_vmax M=512 N=256 dist=gauss e=4: sweep_us=1556.2 softmax_us=1533.8 ns_per_element=11.70; 0 of 131072 bytes differ from the definition
+softmax_trisc pack_copy M=512 N=256 dist=gauss e=4: sweep_us=4312.9 softmax_us=4290.4 ns_per_element=32.73; 0 of 131072 bytes differ from the definition
