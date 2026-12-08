@@ -48,8 +48,8 @@
  *
  * **Compile-time args**: `[0]` Mt, `[1]` fp32 input (1) or bf16 (0), `[2]` pages of the output ring, `[3]` `CAP_W`, `[4]` `CAP_QW`, `[5]`
  * `CAP_ACC`, `[6]` `CAP_ACT` (tiles), `[7]` tiles of the lookup tables (0: none), `[8]` the exponent of the first table of an activation, `[9]`
- * the exponent of the softmax's first table of exp.
- * **Runtime args**: `[0]` number of layers, then two words per layer: `Kt, Nt, relu, fixed output exponent, softmax, number of tables` packed
+ * the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax.
+ * **Runtime args**: `[0]` number of layers, then one word per layer: `Kt, Nt` and the activation packed
  * into one (network_layout.hpp, `layer_arg`), and the first table (or no_lut).
  * @pre  The program enables `fp32_dest_acc_en`, HiFi4. The input buffers use `UnpackToDestFp32` for fp32. Kt <= 2080.
  */
@@ -68,6 +68,7 @@ constexpr uint32_t CAP_ACT = get_compile_time_arg_val(6);
 constexpr uint32_t LUT_TILES = get_compile_time_arg_val(7);
 constexpr int32_t LUT_E_MIN = static_cast<int32_t>(get_compile_time_arg_val(8));
 constexpr int32_t SOFTMAX_E_MIN = static_cast<int32_t>(get_compile_time_arg_val(9));
+constexpr bool HAS_SOFTMAX = get_compile_time_arg_val(10) != 0;  // without a softmax layer the kernels have no softmax code
 constexpr uint32_t ARGS_PER_LAYER = net::compute_args_per_layer;
 
 // Pushes `pad` tiles of padding (no data) to cb, so that a buffer reused for the next layer is back at its start.
@@ -134,7 +135,7 @@ ALWI void run_layer(
             // exact in fp32 (K * 127 * 127 <= 2^24): the pipelined float requantizer; the packer applies the ReLU
             pack_requant_scaler_rt<true, true>(net::c_acc, net::c_scale_out);
             PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes)));
-            if (softmax) {
+            if (HAS_SOFTMAX && softmax) {
                 requant_softmax_pass_rt<true>(net::c_acc, cb_out, Mt, Nt);
             } else if (relu) {
                 quant_pass_rt<true, true, true, true>(net::c_acc, cb_out, Mt * Nt, pages);
@@ -144,7 +145,7 @@ ALWI void run_layer(
         } else {
             pack_requant_scaler_rt<false, true>(net::c_acc, net::c_scale_out);
             PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes)));
-            if (softmax) {
+            if (HAS_SOFTMAX && softmax) {
                 requant_softmax_pass_rt<false>(net::c_acc, cb_out, Mt, Nt);
             } else if (relu) {
                 quant_pass_rt<true, true>(net::c_acc, cb_out, Mt * Nt, pages);
@@ -159,10 +160,14 @@ ALWI void run_layer(
     CircularBuffer(net::c_scale_out).push_back(1);  // the accumulator has been read: the writer may write and pop it
 }
 
+// Where the tables of the next layer are in the bank (network_layout.hpp).
+static net::LutCursor lut_cursor;
+
 void kernel_main() {
     const uint32_t L = get_arg_val<uint32_t>(0);
     const uint32_t Kt0 = net::layer_arg_kt(get_arg_val<uint32_t>(1));
     compute_kernel_hw_startup(net::c_x, net::c_out);
+    lut_cursor.reset();
     PACK((zkml::act::begin(net::c_lut, LUT_TILES)));
 
     // layer 0's input: quantize x into act_a
@@ -179,7 +184,7 @@ void kernel_main() {
         const uint32_t Kt = net::layer_arg_kt(w);
         const uint32_t Nt = net::layer_arg_nt(w);
         const bool relu = net::layer_arg_relu(w);
-        const uint32_t lut_base = get_arg_val<uint32_t>(a + 1);
+        const uint32_t lut_base = lut_cursor.next(net::layer_arg_activation(w));  // the same on the three RISC-Vs; the pack RISC-V uses it
         const uint32_t lut_count = net::layer_arg_tables(w);
         const bool lut_fixed = net::layer_arg_fixed(w);
         const bool softmax = net::layer_arg_softmax(w);

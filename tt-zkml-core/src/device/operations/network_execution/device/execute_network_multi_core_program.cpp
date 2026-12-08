@@ -163,7 +163,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
 
             std::vector<uint32_t> ra = {x.buffer()->address(), r * mt, c, lut_tiles != 0 ? tensor_args.lut->buffer()->address() : 0u};
             for (uint32_t l = 0; l < L; l++) {
-                ra.insert(ra.end(), {weights[l].buffer()->address(), plan.Kt[l], plan.Nt[l]});
+                ra.insert(ra.end(), {weights[l].buffer()->address(), plan.Kt[l] | (plan.Nt[l] << 12)});  // at most 4095 each: compute_args
             }
             SetRuntimeArgs(program, reader_id, core, ra);
 
@@ -209,7 +209,7 @@ void ExecuteNetworkOperation::MultiCore::override_runtime_arguments(
             reader_args[3] = tensor_args.lut->buffer()->address();
         }
         for (uint32_t l = 0; l < shared.layers; l++) {
-            reader_args[reader_args_fixed + 3 * l] = tensor_args.weights[l].buffer()->address();
+            reader_args[reader_args_fixed + 2 * l] = tensor_args.weights[l].buffer()->address();
         }
         auto& writer_args = GetRuntimeArgs(program, shared.writer_id, core);
         writer_args[0] = outputs[ExecuteNetworkOperation::out_index()].buffer()->address();

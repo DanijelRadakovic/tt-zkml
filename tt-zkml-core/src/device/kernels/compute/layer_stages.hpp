@@ -197,7 +197,8 @@ ALWI void quant_pass(uint32_t tiles, uint32_t out_pages) {
 }
 
 // The requantization of a softmax layer: as `quant_pass_rt` with `acc_in` and no ReLU, but a band of the batch (the `Nt` tiles of 32 rows) is packed
-// completely before anything is pushed, the pack RISC-V computes the softmax of its 32 rows in place (act_lut.hpp), and the band is pushed as one.
+// completely before anything is pushed, the three RISC-Vs compute the softmax of its 32 rows in place (act_lut.hpp: the pack RISC-V leads, the
+// other two take a third of the rows each), and the band is pushed as one.
 // `cb_out` must hold a whole number of bands from its current position (an activation buffer at its start, or an output ring sized for it).
 template <bool acc_float>
 ALWI void requant_softmax_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t Mt, uint32_t Nt) {
@@ -213,6 +214,10 @@ ALWI void requant_softmax_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t Mt, 
     if constexpr (acc_float) {
         pack_reconfig_int8_view(cb_out);
     }
+    // the rows of every band are divided among the three RISC-Vs (act_lut.hpp): the other two get the table of the layer
+    PACK((zkml::act::softmax_layer_begin()));
+    UNPACK((zkml::act::softmax_peer_layer()));
+    MATH((zkml::act::softmax_peer_layer()));
     for (uint32_t mt = 0; mt < Mt; mt++) {
         out.reserve_back(Nt);
         for (uint32_t done = 0; done < Nt;) {
@@ -241,6 +246,8 @@ ALWI void requant_softmax_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t Mt, 
         {
             ZKML_FZONE("QP_SOFTMAX");
             PACK((zkml::act::softmax(cb_out, Nt)));
+            UNPACK((zkml::act::softmax_peer_band(Nt, 1)));
+            MATH((zkml::act::softmax_peer_band(Nt, 2)));
         }
         out.push_back(Nt);
     }

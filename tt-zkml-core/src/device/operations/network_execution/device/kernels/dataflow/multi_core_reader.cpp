@@ -18,7 +18,7 @@
  * **Compile-time args**: `[0]` tiles per barrier, `[1]` layers, `[2]` CAP_W, `[3]` C, `[4]` mt, `[5]` tiles of the lookup tables, then
  * `TensorAccessorArgs` of x, of a weight tensor (the same for all) and of the lookup tables (a placeholder when there are none).
  * **Runtime args**: `[0]` x address, `[1]` the first tile row of the core, `[2]` the grid column of the core, `[3]` address of the lookup
- * tables, then per layer `(weight address, Kt, Nt)`.
+ * tables, then per layer `(weight address, Kt | Nt << 12)` (two words: the arguments of a deep network fill the kernel-config buffer).
  */
 // clang-format on
 
@@ -55,7 +55,7 @@ void kernel_main() {
     }
 
     const auto x = TensorAccessor(x_args, x_addr, tile_bytes);
-    const uint32_t Kt0 = get_arg_val<uint32_t>(ARGS + 1);
+    const uint32_t Kt0 = get_arg_val<uint32_t>(ARGS + 1) & 0xfff;
     const uint32_t x_tiles = mt * Kt0;
     uint32_t xi = 0, xk = 0;
     for (uint32_t done = 0; done < x_tiles; done += BATCH) {
@@ -74,9 +74,9 @@ void kernel_main() {
     }
 
     for (uint32_t l = 0; l < LAYERS; l++) {
-        const auto w = TensorAccessor(w_args, get_arg_val<uint32_t>(ARGS + 3 * l), tile_bytes);
-        const uint32_t Kt = get_arg_val<uint32_t>(ARGS + 3 * l + 1);
-        const uint32_t Nt = get_arg_val<uint32_t>(ARGS + 3 * l + 2);
+        const auto w = TensorAccessor(w_args, get_arg_val<uint32_t>(ARGS + 2 * l), tile_bytes);
+        const uint32_t shape = get_arg_val<uint32_t>(ARGS + 2 * l + 1);  // Kt, and Nt from bit 12 on
+        const uint32_t Kt = shape & 0xfff, Nt = shape >> 12;
         const uint32_t nt = Nt / C, c0 = col * nt, w_tiles = Kt * nt;
         uint32_t kt = 0, j = 0;
         for (uint32_t done = 0; done < w_tiles; done += BATCH) {

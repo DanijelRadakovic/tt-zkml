@@ -195,6 +195,13 @@ target_include_directories(zkml_softmax_split_bench PRIVATE ${CMAKE_CURRENT_SOUR
 target_link_libraries(zkml_softmax_split_bench PRIVATE TT::Metalium)
 target_compile_definitions(zkml_softmax_split_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
+# The softmax inside the requantization sweep: pack RISC-V, the rows over the three TRISCs, the row maximum on the vector unit; see
+# benchmarks/softmax_trisc/
+add_executable(zkml_softmax_trisc_bench benchmarks/softmax_trisc/bench.cpp)
+target_include_directories(zkml_softmax_trisc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_softmax_trisc_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_softmax_trisc_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
 # Several cards: what the machine has (benchmarks/multi_card/)
 add_executable(zkml_cards_probe benchmarks/multi_card/probe.cpp)
 target_link_libraries(zkml_cards_probe PRIVATE TT::Metalium)

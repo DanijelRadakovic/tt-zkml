@@ -117,7 +117,9 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         plan.cap_act,
         lut_tiles,
         static_cast<uint32_t>(zkml::activation_tables::E_MIN),
-        static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN)};
+        static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN),
+        // a layer is a softmax: only then do the three kernels carry the softmax code (their text is part of the kernel-config buffer)
+        std::any_of(plan.lut.softmax.begin(), plan.lut.softmax.end(), [](uint32_t s) { return s != 0; }) ? 1u : 0u};
     const KernelHandle compute_id = CreateKernel(
         program,
         kernel_path(__FILE__, "kernels/compute/execute_network.cpp"),
@@ -133,7 +135,7 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         });
 
     // ---- runtime args ----
-    // compute: [0] number of layers, then two words per layer (NetworkPlan::compute_args). They follow from the shapes and the activations,
+    // compute: [0] number of layers, then one word per layer (NetworkPlan::compute_args). They follow from the shapes and the activations,
     // which are part of the cache key, so they are not touched on a cache hit.
     const std::vector<uint32_t> compute_args = plan.compute_args();
     SetRuntimeArgs(program, compute_id, core, compute_args);
@@ -155,8 +157,7 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         plan.Mt,
         plan.total_nt};
     for (uint32_t l = 0; l < L; l++) {
-        writer_args.push_back(plan.Nt[l]);
-        writer_args.push_back(plan.nt_off[l]);
+        writer_args.push_back(plan.Nt[l]);  // its first column tile in the packed accumulators is the sum of those before (plan.nt_off)
     }
     SetRuntimeArgs(program, writer_id, core, writer_args);
 

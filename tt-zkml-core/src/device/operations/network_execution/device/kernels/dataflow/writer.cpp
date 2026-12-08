@@ -29,7 +29,7 @@
  * **Compile-time args**: `[0]` `BATCH_SIZE`, `[1]` `RING_PAGES`, `[2]` number of layers, `[3]` `CAP_ACC`, then `TensorAccessorArgs` of out, of
  * the scalers and of the accumulators.
  * **Runtime args**: `[0]` out address, `[1]` scalers address, `[2]` acc address, `[3]` tiles of out, `[4]` Mt, `[5]` column tiles of the packed
- * accumulators, then per layer `(Nt, first column tile of its accumulator)`.
+ * accumulators, then per layer `Nt` (one word: the arguments of a deep network fill the kernel-config buffer).
  */
 // clang-format on
 
@@ -75,9 +75,11 @@ void kernel_main() {
     // tiles of the scalers tensor: scaler_x, then scaler_w of every layer, then scaler_out of every layer
     write_scaler(noc, cb_sx, scalers, 0);
 
+    uint32_t nt_before = 0;
     for (uint32_t l = 0; l < LAYERS; l++) {
-        const uint32_t nt = get_arg_val<uint32_t>(6 + 2 * l);
-        const uint32_t nt_off = get_arg_val<uint32_t>(7 + 2 * l);
+        const uint32_t nt = get_arg_val<uint32_t>(6 + l);
+        const uint32_t nt_off = nt_before;  // the first column tile of this layer's accumulator in the packed tensor: a running sum
+        nt_before += nt;
         const uint32_t acc_tiles = Mt * nt;
 
         write_scaler(noc, cb_sw, scalers, 1 + l);

@@ -27,6 +27,13 @@ namespace zkml::prim {
 
 // The limits and the numbering are written down in several places (kernel layout, host, C ABI, Python, Rust): tie the ones C++ can see.
 static_assert(zkml::network::softmax_max_n_tiles * 32 == zkml::activation::softmax_max_features, "the two limits of a softmax layer differ");
+// what the kernels derive from the activation of a layer (network_layout.hpp, `layer_arg`)
+static_assert(
+    zkml::network::lut_tables_per_activation == zkml::activation_tables::N_E && zkml::network::lut_tables_softmax == zkml::activation_tables::SOFTMAX_N_E &&
+        zkml::network::act_relu == static_cast<uint32_t>(Activation::ReLU) && zkml::network::act_sigmoid == static_cast<uint32_t>(Activation::Sigmoid) &&
+        zkml::network::act_tanh == static_cast<uint32_t>(Activation::Tanh) && zkml::network::act_leaky == static_cast<uint32_t>(Activation::LeakyReLU) &&
+        zkml::network::act_softmax == static_cast<uint32_t>(Activation::Softmax),
+    "the kernels' view of the activations differs from the host's");
 static_assert(
     static_cast<uint32_t>(Activation::None) == 0 && static_cast<uint32_t>(Activation::ReLU) == 1 && static_cast<uint32_t>(Activation::Sigmoid) == 2 &&
         static_cast<uint32_t>(Activation::Tanh) == 3 && static_cast<uint32_t>(Activation::Swish) == 4 && static_cast<uint32_t>(Activation::Gelu) == 5 &&

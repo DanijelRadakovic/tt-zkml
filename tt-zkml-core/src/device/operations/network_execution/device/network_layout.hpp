@@ -51,7 +51,7 @@ constexpr uint32_t luts_per_tile = 4;
 /// bytes per scaler).
 ///
 /// The limit is the kernel-config buffer of a core (70688 bytes on Blackhole), which the arguments of the three kernels share with the
-/// kernel text (about 42 to 43 KB): 24 bytes per layer (8 compute: two packed words, `layer_arg` below; 12 reader; 4 writer). Measured by
+/// kernel text (about 42 to 43 KB, about 8 KB more with a softmax layer): 16 bytes per layer (see `layer_arg` below; 24 when this was measured). Measured by
 /// running it (2026-12-05, bit for bit against the CPU): 1126 layers in the tightest case found (fp32 input, 11 x 10 cores, every
 /// activation; 1127 is refused by tt-metal: "Program size too large for kernel config buffer"), 1190 on one core in bf16. 1024 leaves about
 /// 2.4 KB for the kernels to grow before a network at the limit stops fitting: the limit was once set at the edge (584, when the compute
@@ -60,36 +60,75 @@ constexpr uint32_t luts_per_tile = 4;
 /// Rust crate). What else grows with the depth: the scalers tensor, the packed accumulators, and on a grid 128 bytes of L1 per layer for the
 /// stored scalers of the mailbox (140 KB per core at 1024 layers).
 constexpr uint32_t max_layers = 1024;
-/// The run-time arguments of the compute kernels: `[0]` layers, then `compute_args_per_layer` words per layer; the MultiCore kernel has
-/// `compute_tail_args` more (the nonce of the launch at `compute_nonce_arg(layers)`, then the grid column of the core).
+/// The run-time arguments of the compute kernels: `[0]` layers, then one word per layer; the MultiCore kernel has `compute_tail_args` more
+/// (the nonce of the launch at `compute_nonce_arg(layers)`, then the grid column of the core).
 ///
-/// The two words of a layer. The first is packed, because the arguments of a deep network are what fills the kernel-config buffer of a
-/// core (7 words per layer until 2026-12-05):
+/// The arguments of a deep network are what fills the kernel-config buffer of a core, so a layer costs 16 bytes in all: this word, the
+/// reader's two and the writer's one (7 words for the compute kernel alone until 2026-12-05, 24 bytes in all until 2026-12-08, when the
+/// softmax code went into all three compute kernels, about 8 KB of text, and a network with a softmax held 846 layers). At 1024 layers now:
+/// 3184 B left in the tightest case measured (128 x 512 on 4 x 16 cores, every activation), 19.5 KB without a softmax. The word of a layer:
 ///
 ///     bits  0..11   Kt, the tile columns of the layer's input      (at most 4095: `layer_arg_max_tiles`)
 ///     bits 12..23   Nt, the tile columns of its output
-///     bit  24       ReLU
-///     bit  25       the output of its table activation has the fixed exponent 7
-///     bit  26       softmax
-///     bits 27..31   the number of its tables, one per exponent      (at most 31: 19 for a table activation, 26 for the softmax)
+///     bits 24..26   its activation (the values of `zkml::prim::Activation`, which are also those of the C ABI and of the proofs)
 ///
-/// The second is the first table of the layer in the bank, or `no_lut`.
-constexpr uint32_t compute_args_per_layer = 2;
+/// What the kernels need to know about an activation follows from it (`layer_arg_relu` .. `layer_arg_fixed`), and so does the place of the
+/// layer's tables in the bank: the kernels replay the host's layout (`LutCursor`), which is checked against it when the arguments are made.
+constexpr uint32_t compute_args_per_layer = 1;
 constexpr uint32_t compute_tail_args = 2;
 constexpr uint32_t compute_nonce_arg(uint32_t layers) { return 1 + compute_args_per_layer * layers; }
 constexpr uint32_t layer_arg_max_tiles = 4095;
-constexpr uint32_t layer_arg_max_tables = 31;
-constexpr uint32_t layer_arg(uint32_t Kt, uint32_t Nt, bool relu, bool fixed, bool softmax, uint32_t tables) {
-    return Kt | (Nt << 12) | (relu ? 1u << 24 : 0u) | (fixed ? 1u << 25 : 0u) | (softmax ? 1u << 26 : 0u) | (tables << 27);
-}
+constexpr uint32_t act_relu = 1, act_sigmoid = 2, act_tanh = 3, act_leaky = 6, act_softmax = 7;
+constexpr uint32_t lut_tables_per_activation = 19;  // one per exponent (activation_tables::N_E; tied in activation_bank.hpp)
+constexpr uint32_t lut_tables_softmax = 26;         // activation_tables::SOFTMAX_N_E
+constexpr uint32_t layer_arg(uint32_t Kt, uint32_t Nt, uint32_t activation) { return Kt | (Nt << 12) | (activation << 24); }
 constexpr uint32_t layer_arg_kt(uint32_t w) { return w & 0xfff; }
 constexpr uint32_t layer_arg_nt(uint32_t w) { return (w >> 12) & 0xfff; }
-constexpr bool layer_arg_relu(uint32_t w) { return ((w >> 24) & 1) != 0; }
-constexpr bool layer_arg_fixed(uint32_t w) { return ((w >> 25) & 1) != 0; }
-constexpr bool layer_arg_softmax(uint32_t w) { return ((w >> 26) & 1) != 0; }
-constexpr uint32_t layer_arg_tables(uint32_t w) { return w >> 27; }
-static_assert(layer_arg_kt(layer_arg(4095, 1, true, false, true, 31)) == 4095 && layer_arg_nt(layer_arg(1, 4095, false, true, false, 0)) == 4095);
-static_assert(layer_arg_tables(layer_arg(4095, 4095, true, true, true, 31)) == 31 && layer_arg_softmax(layer_arg(0, 0, false, false, true, 0)));
+constexpr uint32_t layer_arg_activation(uint32_t w) { return (w >> 24) & 7; }
+constexpr bool layer_arg_relu(uint32_t w) { return layer_arg_activation(w) == act_relu; }
+constexpr bool layer_arg_softmax(uint32_t w) { return layer_arg_activation(w) == act_softmax; }
+/// The output of the layer's table activation has the fixed exponent 7.
+constexpr bool layer_arg_fixed(uint32_t w) {
+    return layer_arg_activation(w) == act_sigmoid || layer_arg_activation(w) == act_tanh || layer_arg_activation(w) == act_softmax;
+}
+/// The number of tables of the layer's activation: one per exponent, one for a leaky ReLU, none without a table.
+constexpr uint32_t activation_tables_of(uint32_t activation) {
+    return activation <= act_relu ? 0u : activation == act_leaky ? 1u : activation == act_softmax ? lut_tables_softmax : lut_tables_per_activation;
+}
+constexpr uint32_t layer_arg_tables(uint32_t w) { return activation_tables_of(layer_arg_activation(w)); }
+static_assert(layer_arg_kt(layer_arg(4095, 1, 7)) == 4095 && layer_arg_nt(layer_arg(1, 4095, 0)) == 4095 && layer_arg_activation(layer_arg(4095, 4095, 5)) == 5);
+static_assert(layer_arg_softmax(layer_arg(1, 1, 7)) && layer_arg_fixed(layer_arg(1, 1, 3)) && !layer_arg_fixed(layer_arg(1, 1, 6)) && layer_arg_tables(layer_arg(1, 1, 6)) == 1);
+
+/// Where the tables of the layers are in the bank, layer after layer: the layout of `LutLayout::make` (activation_bank.hpp), which the
+/// kernels replay so that it need not be an argument. An activation with a table per exponent has its tables once in the bank, at the place
+/// of the first layer that uses it; every leaky ReLU layer has a table of its own; a table of the softmax takes two faces. No constructor:
+/// a kernel may not have one for a global (`reset` first).
+struct LutCursor {
+    uint32_t shared[8];
+    uint32_t tables;
+    constexpr void reset() {
+        for (uint32_t i = 0; i < 8; i++) {
+            shared[i] = no_lut;
+        }
+        tables = 0;
+    }
+    /// The first table of the next layer, with this activation; `no_lut` if it has none.
+    constexpr uint32_t next(uint32_t activation) {
+        const uint32_t n = activation_tables_of(activation) * (activation == act_softmax ? 2u : 1u);  // faces
+        if (n == 0) {
+            return no_lut;
+        }
+        if (activation != act_leaky && shared[activation] != no_lut) {
+            return shared[activation];
+        }
+        const uint32_t base = tables;
+        tables += n;
+        if (activation != act_leaky) {
+            shared[activation] = base;
+        }
+        return base;
+    }
+};
 constexpr uint32_t max_kernel_args = 4094;  // tt-metal: 4096 words per Tensix kernel, 2 of them its own
 static_assert(1 + compute_args_per_layer * max_layers + compute_tail_args <= max_kernel_args, "max_layers: the arguments of the compute kernel");
 

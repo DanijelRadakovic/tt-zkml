@@ -30,6 +30,7 @@ struct NetworkPlan {
     std::vector<uint32_t> Kt, Nt;           // per layer: tiles of the input and of the output features
     std::vector<uint32_t> relu;             // per layer: 1 with ReLU
     zkml::prim::LutLayout lut;              // the tables of the table activations (per layer: first table, number of tables, fixed exponent)
+    std::vector<uint32_t> activation;       // per layer: the value of its `Activation`
     std::vector<uint32_t> nt_off;           // per layer: the first column tile of its accumulator in the packed acc output
     uint32_t total_nt = 0;                  // column tiles of the packed acc output (sum of Nt)
     uint32_t cap_w = 0;                     // tiles of the weight buffer (the largest layer)
@@ -44,20 +45,30 @@ struct NetworkPlan {
     uint32_t out_tiles(uint32_t l) const { return Mt * Nt[l]; }
     uint32_t lut_tiles() const { return lut.tiles(); }
 
-    /// The run-time arguments of a compute kernel: `[0]` layers, then the two words of every layer (network_layout.hpp, `layer_arg`).
+    /// The run-time arguments of a compute kernel: `[0]` layers, then the word of every layer (network_layout.hpp, `layer_arg`).
     std::vector<uint32_t> compute_args() const {
         namespace n = zkml::network;
         std::vector<uint32_t> args = {layers};
+        n::LutCursor cursor{};
+        cursor.reset();
         for (uint32_t l = 0; l < layers; l++) {
             TT_FATAL(
-                Kt[l] <= n::layer_arg_max_tiles && Nt[l] <= n::layer_arg_max_tiles && lut.count[l] <= n::layer_arg_max_tables,
-                "execute_network: layer {} has {} x {} tiles and {} tables, more than the arguments of the kernel can say",
+                Kt[l] <= n::layer_arg_max_tiles && Nt[l] <= n::layer_arg_max_tiles,
+                "execute_network: layer {} has {} x {} tiles, more than the arguments of the kernel can say",
                 l,
                 Kt[l],
-                Nt[l],
-                lut.count[l]);
-            args.push_back(n::layer_arg(Kt[l], Nt[l], relu[l] != 0, lut.fixed[l] != 0, lut.softmax[l] != 0, lut.count[l]));
-            args.push_back(lut.base[l]);
+                Nt[l]);
+            const uint32_t w = n::layer_arg(Kt[l], Nt[l], activation[l]);
+            // the kernels derive everything else from the word: it must be what the plan (and the bank of tables) says
+            const uint32_t base = cursor.next(activation[l]);
+            TT_FATAL(
+                base == lut.base[l] && n::layer_arg_tables(w) == lut.count[l] && n::layer_arg_fixed(w) == (lut.fixed[l] != 0) &&
+                    n::layer_arg_softmax(w) == (lut.softmax[l] != 0) && n::layer_arg_relu(w) == (relu[l] != 0),
+                "execute_network: the kernels would place the tables of layer {} at {}, the plan at {}",
+                l,
+                base,
+                lut.base[l]);
+            args.push_back(w);
         }
         return args;
     }
@@ -134,6 +145,7 @@ struct NetworkPlan {
             p.Kt.push_back(kt);
             p.Nt.push_back(nt);
             p.relu.push_back(activations[l] == zkml::prim::Activation::ReLU ? 1u : 0u);
+            p.activation.push_back(static_cast<uint32_t>(activations[l]));
             TT_FATAL(
                 activations[l] == zkml::prim::Activation::None || activations[l] == zkml::prim::Activation::ReLU ||
                     zkml::prim::lut_of(activations[l]).has_value(),
