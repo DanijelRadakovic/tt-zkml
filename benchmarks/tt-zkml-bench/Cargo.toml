@@ -1,0 +1,14 @@
+[package]
+name = "tt-zkml-bench"
+description = "tt-zkml side of the comparison with LuminAIR: run a network on the device, prove it, verify it, measure"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+tt-zkml = { path = "../../tt-zkml/lib/tt-zkml" }
+# for the run-time search paths of the shared libraries (build.rs)
+tt-zkml-sys = { path = "../../tt-zkml/lib/tt-zkml-sys" }
