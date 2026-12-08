@@ -1,2 +1,5 @@
 # vs code
 *.code-workspace
+
+# written by the tt-metal runtime into the working directory when a test or a benchmark of tt-zkml-core is started here
+generated/

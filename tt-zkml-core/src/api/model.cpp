@@ -8,8 +8,10 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include <tt-metalium/host_api.hpp>
 #include <ttnn/device.hpp>
@@ -65,9 +67,36 @@ tt::tt_metal::TensorSpec matrix_spec(uint32_t rows, uint32_t cols, DataType t) {
         tt::tt_metal::TensorLayout(to_tt(t), tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{}));
 }
 
+// The tt-metal runtime writes a directory `generated/` (fabric mapping, inspector and watcher logs) into its logs directory, which is the
+// working directory of the process unless TT_METAL_LOGS_PATH says otherwise: a program that uses this library would leave one wherever it is
+// started. Unless the user has chosen a place, it goes next to tt-metal's kernel cache: $XDG_CACHE_HOME/tt-zkml or ~/.cache/tt-zkml (the
+// system's temporary directory without a home). Called before the device is opened, which is when tt-metal reads its options.
+void default_logs_dir() {
+    const char* set = std::getenv("TT_METAL_LOGS_PATH");
+    if (set != nullptr && *set != '\0') {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::path dir;
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    if (xdg != nullptr && *xdg != '\0') {
+        dir = std::filesystem::path(xdg) / "tt-zkml";
+    } else if (home != nullptr && *home != '\0') {
+        dir = std::filesystem::path(home) / ".cache" / "tt-zkml";
+    } else {
+        dir = std::filesystem::temp_directory_path(ec) / "tt-zkml";
+    }
+    std::filesystem::create_directories(dir, ec);
+    if (!ec) {
+        setenv("TT_METAL_LOGS_PATH", dir.c_str(), 0);  // (if it cannot be made, tt-metal's default stays)
+    }
+}
+
 }  // namespace
 
 Device::Device(uint32_t id) {
+    default_logs_dir();
     // Where tt-metal finds its runtime files (kernels' headers, firmware): the environment variable if set, else the tt-metal this library was built against.
     const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
     if (root == nullptr || *root == '\0') {
@@ -86,6 +115,7 @@ Device::~Device() {
 Device::Device(std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh) : mesh_(std::move(mesh)) {}
 
 Devices::Devices(std::vector<uint32_t> ids) : ids_(std::move(ids)) {
+    default_logs_dir();
     const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
     if (root == nullptr || *root == '\0') {
         tt::tt_metal::SetRootDir(ZKML_TT_METAL_HOME);

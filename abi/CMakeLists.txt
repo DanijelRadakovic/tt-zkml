@@ -19,6 +19,8 @@ target_include_directories(
 )
 target_link_libraries(tt_zkml_abi PRIVATE zkml_api)
 target_compile_definitions(tt_zkml_abi PRIVATE TTZK_VERSION_STRING="${PROJECT_VERSION}")
+# where the tt-metal runtime writes its `generated/` directory when a device is opened through the ABI: see ttzk_device_open
+target_compile_definitions(tt_zkml_abi PRIVATE TTZK_ABI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(
     tt_zkml_abi
     PROPERTIES

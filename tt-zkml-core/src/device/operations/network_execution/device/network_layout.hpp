@@ -66,7 +66,7 @@ constexpr uint32_t max_layers = 1024;
 /// The arguments of a deep network are what fills the kernel-config buffer of a core, so a layer costs 16 bytes in all: this word, the
 /// reader's two and the writer's one (7 words for the compute kernel alone until 2026-12-05, 24 bytes in all until 2026-12-08, when the
 /// softmax code went into all three compute kernels, about 8 KB of text, and a network with a softmax held 846 layers). At 1024 layers now:
-/// 3184 B left in the tightest case measured (128 x 512 on 4 x 16 cores, every activation), 19.5 KB without a softmax. The word of a layer:
+/// 2560 B left in the tightest case measured (128 x 512 on 4 x 16 cores, every activation), 18.7 KB without a softmax. The word of a layer:
 ///
 ///     bits  0..11   Kt, the tile columns of the layer's input      (at most 4095: `layer_arg_max_tiles`)
 ///     bits 12..23   Nt, the tile columns of its output

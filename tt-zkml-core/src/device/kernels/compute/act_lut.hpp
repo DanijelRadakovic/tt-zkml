@@ -57,7 +57,7 @@ struct SoftmaxLocal {
 inline SoftmaxLocal softmax_local;
 
 // Rows [softmax_part_begin(rows, p), softmax_part_begin(rows, p + 1)) are those of part p: 0 the pack, 1 the unpack, 2 the math RISC-V.
-// `rows` is a multiple of 32.
+// `rows` is a multiple of 32 (also used for the bytes of a block of tiles: a multiple of 1024, whose parts are multiples of 4).
 inline uint32_t softmax_part_begin(uint32_t rows, uint32_t part) {
     return part == 0 ? 0 : part == 1 ? rows * 11 / 32 : part == 2 ? rows * 22 / 32 : rows;
 }
@@ -66,6 +66,21 @@ inline uint32_t softmax_part_begin(uint32_t rows, uint32_t part) {
 inline void softmax_settle(const void* last_word) {
     invalidate_l1_cache();
     [[maybe_unused]] const uint32_t settled = *reinterpret_cast<const volatile uint32_t*>(last_word);
+}
+
+// A table activation on the bytes [b0, b1) of a packed block at `p` (multiples of 4): every byte replaced by its entry of the table `t`
+// (256 bytes in L1, indexed by the sign-magnitude byte).
+ZKML_SOFTMAX_FN inline void apply_bytes(const uint8_t* t, uint8_t* p, uint32_t b0, uint32_t b1) {
+    for (uint32_t i = b0; i < b1; i += 4) {
+        const uint8_t a = t[p[i]], b = t[p[i + 1]], c = t[p[i + 2]], d = t[p[i + 3]];
+        p[i] = a;
+        p[i + 1] = b;
+        p[i + 2] = c;
+        p[i + 3] = d;
+    }
+    if (b1 > b0) {
+        softmax_settle(p + b1 - 4);
+    }
 }
 
 // The softmax of the 32 rows of the band of `nt` tiles just packed to `cb` (not yet pushed): row r of the band is the bytes r of every tile of the
@@ -389,38 +404,7 @@ inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int3
     }
 }
 
-// Replaces every byte of the `tiles` tiles just packed to `cb` (not yet pushed) by its table entry, if the layer has a table.
-inline void apply(uint32_t cb, uint32_t tiles) {
-    const uint8_t* t = state.table;
-    if (t == nullptr || state.softmax) {
-        return;
-    }
-    ckernel::tensix_sync();
-    invalidate_l1_cache();
-    uint8_t* p = reserved_bytes(cb);
-    const uint32_t n = tiles * (static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift);
-    for (uint32_t i = 0; i < n; i += 4) {
-        const uint8_t a = t[p[i]], b = t[p[i + 1]], c = t[p[i + 2]], d = t[p[i + 3]];
-        p[i] = a;
-        p[i + 1] = b;
-        p[i + 2] = c;
-        p[i + 3] = d;
-    }
-    // the stores above are in L1 before the caller issues the push: a fence (the documented ordering point), and the last word read back
-    invalidate_l1_cache();
-    if (n != 0) {
-        const volatile uint32_t* last = reinterpret_cast<const volatile uint32_t*>(p + n - 4);
-        [[maybe_unused]] const uint32_t settled = *last;
-    }
-}
-
-// ---- the softmax on the pack RISC-V, which leads the other two ----
-
-inline void softmax_local_table() {
-    if (softmax_local.of != state.table) {  // a new layer (`select` and `begin` reset `of`)
-        softmax_local_copy(state.table);
-    }
-}
+// ---- the pack RISC-V leads the other two (table activations and softmax) ----
 inline void softmax_to_peers(uint32_t word) {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, word);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, word);
@@ -430,6 +414,35 @@ inline void softmax_wait_peers() {
     [[maybe_unused]] const uint32_t b = ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
 }
 
+// A table activation, like the softmax, is divided among the three RISC-Vs: a third of the bytes of a block each (`apply_bytes`).
+// Before the first block of a requantization pass: the table of the layer to the other two (`apply_peer_begin`), 0 if the layer has none
+// (or is a softmax, whose table is not applied here).
+inline void apply_begin() {
+    softmax_to_peers(state.table != nullptr && !state.softmax ? reinterpret_cast<uint32_t>(state.table) : 0u);
+}
+// Replaces every byte of the `tiles` tiles just packed to `cb` (not yet pushed) by its table entry, if the layer has a table. The other two
+// RISC-Vs get the address of the block (`apply_peer`).
+inline void apply(uint32_t cb, uint32_t tiles) {
+    const uint8_t* t = state.table;
+    if (t == nullptr || state.softmax) {
+        return;
+    }
+    ckernel::tensix_sync();
+    invalidate_l1_cache();
+    uint8_t* p = reserved_bytes(cb);
+    const uint32_t n = tiles * (static_cast<uint32_t>(get_local_cb_interface(cb).fifo_page_size) << cb_addr_shift);
+    softmax_to_peers(reinterpret_cast<uint32_t>(p));
+    apply_bytes(t, p, 0, softmax_part_begin(n, 1));
+    softmax_wait_peers();
+}
+
+// ---- the softmax on the pack RISC-V, which leads the other two ----
+
+inline void softmax_local_table() {
+    if (softmax_local.of != state.table) {  // a new layer (`select` and `begin` reset `of`)
+        softmax_local_copy(state.table);
+    }
+}
 // One core. Before the first band of a softmax layer: the table of the layer to the other two RISC-Vs (`softmax_peer_layer`).
 inline void softmax_layer_begin() { softmax_to_peers(reinterpret_cast<uint32_t>(state.table)); }
 // The band of `nt` tiles the packer has just written to `cb` (not yet pushed): the other two get its address (`softmax_peer_band`).
@@ -584,6 +597,20 @@ inline void softmax_split(const SoftmaxSplit& a) {
 // These are called at the same place of the kernel as the pack RISC-V's function, which is where this RISC-V has issued everything the
 // layer needs from it. The first read blocks until the pack RISC-V has seen the bytes in L1. Another RISC-V (or the packer, or the writer)
 // wrote what is read here: the L1 data cache is invalidated first.
+
+// A table activation: once per requantization pass the table of the layer (0: none), then per block of `tiles` tiles its address.
+inline const uint8_t* apply_peer_table;  // (no initializer: nothing here may need a constructor; set before it is read)
+inline void apply_peer_begin() { apply_peer_table = reinterpret_cast<const uint8_t*>(ckernel::mailbox_read(ckernel::ThreadId::PackThreadId)); }
+inline void apply_peer(uint32_t tiles, uint32_t part) {
+    if (apply_peer_table == nullptr) {
+        return;
+    }
+    uint8_t* p = reinterpret_cast<uint8_t*>(ckernel::mailbox_read(ckernel::ThreadId::PackThreadId));
+    invalidate_l1_cache();
+    const uint32_t n = tiles * softmax_tile_bytes;
+    apply_bytes(apply_peer_table, p, softmax_part_begin(n, part), softmax_part_begin(n, part + 1));
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, part);
+}
 
 // One core, once per softmax layer: the table.
 inline void softmax_peer_layer() {

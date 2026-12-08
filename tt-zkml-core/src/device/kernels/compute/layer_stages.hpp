@@ -122,7 +122,7 @@ ALWI void pack_reconfig_int8_view(uint32_t cb_out) {
 // raw sign-magnitude int32 accumulator and the integer requantizer runs instead (k in LReg7, max(0, .) when `relu`);
 // its bytes go through the UInt8 packer. `int8_pack_view`: cb_out is a UInt8 buffer written with the Int8 packer (see
 // pack_reconfig_int8_view); false: cb_out is an Int8 buffer. `lut`: the table activation selected on the pack RISC-V (act_lut.hpp), if any, is
-// applied to every packed block before it is pushed.
+// applied to every packed block before it is pushed, by the three RISC-Vs, a third of the block each.
 // `out_start`: the page of the ring `cb_out` the pass starts at (its write pointer), when earlier passes have pushed to the ring and it is not
 // back at its start: a block must not run across the end of the ring, and only the caller knows where the ring is.
 template <bool acc_in = false, bool relu = false, bool int8_pack_view = false, bool acc_float = false, bool lut = false>
@@ -143,6 +143,12 @@ ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_
     }
     if constexpr (acc_in && acc_float && relu) {
         pack_relu_config(ReluConfig::zero());  // the packer zeroes negative (sign-magnitude sign bit) values: the ReLU is free
+    }
+    if constexpr (lut) {
+        // the bytes of every block are divided among the three RISC-Vs (act_lut.hpp): the other two get the table of the layer, if any
+        PACK((zkml::act::apply_begin()));
+        UNPACK((zkml::act::apply_peer_begin()));
+        MATH((zkml::act::apply_peer_begin()));
     }
     zkml::common::RingCursor in_ring(tiles), out_ring(out_pages);
     if (out_start != 0) {
@@ -183,6 +189,8 @@ ALWI void quant_pass_rt(uint32_t cb_in, uint32_t cb_out, uint32_t tiles, uint32_
         if constexpr (lut) {
             ZKML_FZONE("QP_LUT");
             PACK((zkml::act::apply(cb_out, n)));
+            UNPACK((zkml::act::apply_peer(n, 1)));
+            MATH((zkml::act::apply_peer(n, 2)));
         }
         out.push_back(n);
         blocks.commit(n);
