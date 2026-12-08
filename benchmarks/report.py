@@ -172,3 +172,89 @@ ax.spines[["top", "right"]].set_visible(False)
 ax.legend(loc="center right", frameon=False, fontsize=8)
 fig.tight_layout()
 fig.savefig("results/precision.png", dpi=200)
+
+# ---- the trained MNIST networks (mnist/run.sh -> results/mnist_raw.txt) ----
+import os
+
+if os.path.exists("results/mnist_raw.txt"):
+    ev, be, models, shapes = {}, {}, [], {}
+    for line in open("results/mnist_raw.txt"):
+        if line.startswith("#") and " dims " in line:
+            nm, rest = line[1:].strip().split(": dims ", 1)
+            w = rest.split(" float32_test_accuracy ")[0].split(",")
+            shapes[nm] = "-".join(w) if len(w) <= 6 else f"{w[0]}, {len(w) - 2} x {w[1]}, {w[-1]}"
+            continue
+        kind, _, body = line.partition(" ")
+        if kind not in ("eval", "bench"):
+            continue
+        d = json.loads(body)
+        if d["model"] not in models:
+            models.append(d["model"])
+        s = "LuminAIR" if d["system"].startswith("LuminAIR") else d["system"]
+        (ev if kind == "eval" else be)[(d["model"], s)] = d
+
+    def p2(d, f, digits=2):
+        return "-" if d is None else f"{100 * d[f]:.{digits}f} %"
+
+    mt = []
+    mt.append("#let table_mnist_accuracy = " + table(
+        ["4.3cm", "auto", "1fr", "1fr", "1fr", "1fr"],
+        ["Network (widths)", "Layers", "Float", "tt-zkml f32", "tt-zkml bf16", "LuminAIR"],
+        [[shapes[m], ev[(m, TT)]["layers"], p2(ev[(m, TT)], "accuracy_float"), "*" + p2(ev.get((m, TT)), "accuracy") + "*", p2(ev.get((m, "tt-zkml bf16")), "accuracy"),
+          p2(ev.get((m, "LuminAIR")), "accuracy")] for m in models]))
+    mt.append("#let table_mnist_error = " + table(
+        ["4.3cm", "auto", "1fr", "1fr", "1fr", "1fr", "1fr"],
+        ["Network (widths)", "Layers", "tt-zkml f32: error", "LuminAIR: error", "tt-zkml / LuminAIR", "tt-zkml: same class as float", "LuminAIR: same class as float"],
+        [[shapes[m], ev[(m, TT)]["layers"], p2(ev.get((m, TT)), "prob_rel_rms_err"), p2(ev.get((m, "LuminAIR")), "prob_rel_rms_err", 3),
+          "-" if (m, "LuminAIR") not in ev else f"*{ev[(m, TT)]['prob_rel_rms_err'] / ev[(m, 'LuminAIR')]['prob_rel_rms_err']:.0f} x*",
+          p2(ev.get((m, TT)), "same_class"), p2(ev.get((m, "LuminAIR")), "same_class")] for m in models]))
+
+    def g(m, s, f):
+        d = be.get((m, s))
+        return None if d is None else d[f]
+
+    def tm(v):
+        return "-" if v is None else t(v)
+
+    mt.append("#let table_mnist_speed = " + table(
+        ["3.6cm", "auto", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr"],
+        ["Network (widths)", "Layers", "tt-zkml: forward", "LuminAIR: forward", "LuminAIR / tt-zkml", "tt-zkml: prove", "LuminAIR: prove", "LuminAIR / tt-zkml", "tt-zkml: memory",
+         "LuminAIR: memory"],
+        [[shapes[m], ev[(m, TT)]["layers"], tm(g(m, TT, "execute_ms")), tm(g(m, "LuminAIR", "execute_ms")), ratio(g(m, TT, "execute_ms"), g(m, "LuminAIR", "execute_ms"), 0),
+          tm(g(m, TT, "prove_ms")), tm(g(m, "LuminAIR", "prove_ms")), ratio(g(m, TT, "prove_ms"), g(m, "LuminAIR", "prove_ms")),
+          "-" if g(m, TT, "peak_rss_mib") is None else mem(g(m, TT, "peak_rss_mib")), "-" if g(m, "LuminAIR", "peak_rss_mib") is None else mem(g(m, "LuminAIR", "peak_rss_mib"))]
+         for m in models]))
+    mt.append("#let table_mnist_proof = " + table(
+        ["4.3cm", "auto", "1fr", "1fr", "1fr", "1fr"],
+        ["Network (widths)", "Layers", "tt-zkml: verify", "LuminAIR: verify", "tt-zkml: proof", "LuminAIR: proof"],
+        [[shapes[m], ev[(m, TT)]["layers"], tm(g(m, TT, "verify_ms")), tm(g(m, "LuminAIR", "verify_ms")), size(g(m, TT, "proof_kib")), size(g(m, "LuminAIR", "proof_kib"))]
+         for m in models]))
+    open("results/tables.typ", "a").write("\n" + "\n\n".join(mt) + "\n")
+
+    # accuracy against depth: the networks of one width (the "deep" series)
+    deep = [m for m in models if m.startswith("deep_")]
+    fig, ax = plt.subplots(figsize=(6.2, 3.4))
+    GRAY = "#8a8a8a"
+    # (LuminAIR's two points lie on the float line and on tt-zkml's: drawn last, with larger markers, so that they show)
+    for s, color, label, field, style in [(TT, GRAY, "float (the reference)", "accuracy_float", (0, (4, 3))), (TT, BLUE, "tt-zkml", "accuracy", "-"),
+                                          ("LuminAIR", ORANGE, "LuminAIR (to 32 layers)", "accuracy", "-")]:
+        pts = [(ev[(m, s)]["layers"], 100 * ev[(m, s)][field]) for m in deep if (m, s) in ev]
+        big = s == "LuminAIR"
+        ax.plot([q[0] for q in pts], [q[1] for q in pts], color=color, linewidth=2, linestyle=style, marker="o", markersize=8 if big else 5, markeredgecolor="white",
+                markeredgewidth=1, label=label, zorder=4 if big else 3)
+    for m in deep:
+        d = ev[(m, TT)]
+        ax.annotate(f"{100 * d['accuracy']:.1f} %", (d["layers"], 100 * d["accuracy"]), xytext=(0, -13), textcoords="offset points", ha="center", fontsize=8, color=INK)
+    ax.set_xscale("log")
+    ax.set_xticks([8, 32, 128, 512, 1000])
+    ax.set_xticklabels(["8", "32", "128", "512", "1000"])
+    ax.minorticks_off()
+    ax.set_ylim(55, 101)
+    ax.set_title("Accuracy on the MNIST test set against the depth of the network", loc="left", fontsize=10, color=INK, pad=8)
+    ax.set_xlabel("layers (width 64)")
+    ax.set_ylabel("accuracy, %")
+    ax.grid(True, which="major", color="#ececec", linewidth=0.7, zorder=0)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(loc="lower left", frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig("results/mnist_depth.png", dpi=200)

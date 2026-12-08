@@ -10,6 +10,8 @@ tt-zkml-bench/       tt-zkml side (path dependency on ../tt-zkml; nightly-2026-0
 luminair-bench/      LuminAIR side (git dependency, revision 9026bd3; nightly-2025-04-06, stwo 0790eba)
 run.sh               builds both and runs the sweep -> results/raw.txt
 summarize.py         raw.txt -> results/results.md
+depth.sh             error against depth with random weights (1 to 1000 layers) -> results/depth_raw.txt
+mnist/               trained MNIST networks: train.py, run.sh, summarize.py -> results/mnist.md
 report.py            raw.txt -> the figures and the tables of benchmarks.typ (results/*.png, results/tables.typ)
 benchmarks.typ       the report: benchmarks.pdf (python3 -I report.py && typst compile benchmarks.typ benchmarks.pdf)
 ```
@@ -136,6 +138,27 @@ the device, luminal's `softmax` in LuminAIR). LuminAIR at tt-zkml's parameters:
   random weights the probabilities of a row are all about 1 / (number of classes): 4 units with 32 classes, half a unit with 256, an eighth
   with 1024, where nearly every output is 0. LuminAIR keeps 12 fractional bits (0.2 to 1.4 %). This is the worst case for an 8-bit output,
   a flat distribution over many classes; a trained classifier puts its probability on a few classes. `benchmarks.pdf` has the details.
+
+## Trained networks: MNIST
+
+`mnist/train.py` trains fully connected networks without bias on MNIST (two of 3 layers, and a series of width 64 at 8, 32, 128, 512 and
+1000 layers); `mnist/run.sh` measures their accuracy on the test set with both systems and the times of one batch -> `results/mnist.md`.
+The trained weights and the data are not in git (`train.py` makes them again).
+
+| Layers | Float | tt-zkml f32 | LuminAIR | tt-zkml: error of the probabilities | LuminAIR |
+|---|---|---|---|---|---|
+| 3 (800-128-64-32) | 97.24 % | 97.18 % | 97.23 % | 1.60 % | 0.035 % |
+| 3 (800-256-128-32) | 97.95 % | 97.92 % | 97.94 % | 1.23 % | 0.033 % |
+| 8 | 97.56 % | 97.51 % | 97.56 % | 2.47 % | 0.070 % |
+| 32 | 97.75 % | 97.73 % | 97.75 % | 4.10 % | 0.165 % |
+| 128 | 97.19 % | 96.79 % | - | 10.8 % | - |
+| 512 | 96.71 % | 80.80 % | - | 43.7 % | - |
+| 1000 | 96.00 % | 65.50 % | - | 63.0 % | - |
+
+With trained weights tt-zkml keeps the accuracy of the float network up to 32 layers and nearly to 128; at 512 and 1000 layers the
+rounding of every layer to 8 bits has added up to a wrong answer. LuminAIR is within 0.01 points wherever it ran (32 layers, for memory).
+The deep networks stay close to identity layers (that is how they train without bias, normalization or skip connections), so their
+breakdown is theirs, not a law. `benchmarks.pdf`, section 8, has the tables and the caveats.
 
 ## What the two proofs say (they are not the same statement)
 

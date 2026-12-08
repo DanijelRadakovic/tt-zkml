@@ -119,9 +119,114 @@ pub fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// `<batch> <dims, comma separated> [relu|softmax] [seed]`: `softmax` puts a softmax after the last layer.
+fn read_f32(path: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+/// A trained network (mnist/train.py): `<dir>/meta.txt` with a line `dims ...`, and `w<l>.f32`, the weights `[in, out]` row-major. Its last
+/// layer has a softmax. The input is set by the caller (`Dataset::batch`).
+pub fn trained_net(dir: &str, batch: usize) -> Net {
+    let dir = std::path::Path::new(dir);
+    let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap_or_else(|e| panic!("{}/meta.txt: {e}", dir.display()));
+    let dims: Vec<usize> =
+        meta.lines().find_map(|l| l.strip_prefix("dims ")).expect("dims").split(',').map(|d| d.trim().parse().expect("dims")).collect();
+    let weights: Vec<Vec<f32>> = (0..dims.len() - 1).map(|l| read_f32(&dir.join(format!("w{l}.f32")))).collect();
+    for (l, w) in weights.iter().enumerate() {
+        assert_eq!(w.len(), dims[l] * dims[l + 1], "the weights of layer {l}");
+    }
+    Net { batch, softmax: true, input: vec![0.0; batch * dims[0]], dims, weights }
+}
+
+/// The test set (mnist/train.py): `test_x.f32`, the samples `[n, features]` row-major, and `test_y.u8`, their classes.
+pub struct Dataset {
+    pub features: usize,
+    pub x: Vec<f32>,
+    pub y: Vec<u8>,
+}
+
+impl Dataset {
+    pub fn load(dir: &str, features: usize) -> Dataset {
+        let dir = std::path::Path::new(dir);
+        let x = read_f32(&dir.join("test_x.f32"));
+        let y = std::fs::read(dir.join("test_y.u8")).expect("test_y.u8");
+        assert_eq!(x.len(), y.len() * features, "the test set");
+        Dataset { features, x, y }
+    }
+    pub fn batches(&self, batch: usize) -> usize {
+        self.y.len() / batch
+    }
+    pub fn batch(&self, i: usize, batch: usize) -> (&[f32], &[u8]) {
+        (&self.x[i * batch * self.features..(i + 1) * batch * self.features], &self.y[i * batch..(i + 1) * batch])
+    }
+}
+
+/// What a classifier does on the test set, collected batch after batch.
+#[derive(Default)]
+pub struct Tally {
+    pub samples: usize,
+    pub right: usize,
+    pub right_float: usize,
+    pub agree: usize,
+    se: f64,
+    sr: f64,
+    max_abs: f64,
+}
+
+impl Tally {
+    /// `reference` and `got`: the outputs `[batch, n]` of the float network and of the system; `labels`: the classes.
+    pub fn add(&mut self, reference: &[f64], got: &[f32], labels: &[u8]) {
+        let n = reference.len() / labels.len();
+        // the largest output; of equal ones the first (as numpy and torch do)
+        let arg = |row: &mut dyn Iterator<Item = f64>| row.enumerate().fold((0, f64::MIN), |b, (i, v)| if v > b.1 { (i, v) } else { b }).0;
+        for (i, &label) in labels.iter().enumerate() {
+            let r = arg(&mut reference[i * n..(i + 1) * n].iter().cloned());
+            let g = arg(&mut got[i * n..(i + 1) * n].iter().map(|&v| v as f64));
+            self.samples += 1;
+            self.right_float += (r == label as usize) as usize;
+            self.right += (g == label as usize) as usize;
+            self.agree += (r == g) as usize;
+        }
+        for (r, g) in reference.iter().zip(got) {
+            let e = (*g as f64 - r).abs();
+            self.se += e * e;
+            self.sr += r * r;
+            self.max_abs = self.max_abs.max(e);
+        }
+    }
+    pub fn fields(&self) -> Vec<(&'static str, f64)> {
+        let s = self.samples.max(1) as f64;
+        vec![
+            ("samples", self.samples as f64),
+            ("accuracy_float", self.right_float as f64 / s),
+            ("accuracy", self.right as f64 / s),
+            ("same_class", self.agree as f64 / s),
+            ("prob_rel_rms_err", (self.se / self.sr.max(1e-300)).sqrt()),
+            ("prob_max_abs_err", self.max_abs),
+        ]
+    }
+}
+
+/// One line of an accuracy run: `eval {json}`.
+pub fn report_eval(system: &str, model: &str, net: &Net, fields: &[(&str, f64)]) {
+    let name = std::path::Path::new(model).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut s = format!("eval {{\"system\":\"{system}\",\"model\":\"{name}\",\"batch\":{},\"layers\":{},\"macs\":{}", net.batch, net.layers(), net.macs());
+    for (k, v) in fields {
+        s += &format!(",\"{k}\":{v:.6}");
+    }
+    println!("{s},\"peak_rss_mib\":{:.0}}}", peak_rss_mib());
+}
+
+/// `<batch> <dims, comma separated> [relu|softmax] [seed]`: `softmax` puts a softmax after the last layer; or
+/// `<batch> @<model directory> <data directory>`: a trained network with the first batch of the test set as its input.
 pub fn net_from_args(args: &[String]) -> Net {
     let batch: usize = args[0].parse().expect("batch");
+    if let Some(dir) = args[1].strip_prefix('@') {
+        let mut net = trained_net(dir, batch);
+        let data = Dataset::load(&args[2], net.dims[0]);
+        net.input = data.batch(0, batch).0.to_vec();
+        return net;
+    }
     let dims: Vec<usize> = args[1].split(',').map(|d| d.parse().expect("dims")).collect();
     let softmax = args.get(2).map(|s| s == "softmax").unwrap_or(false);
     let seed: u64 = args.get(3).map(|s| s.parse().expect("seed")).unwrap_or(7);
@@ -133,6 +238,8 @@ pub fn net_from_args(args: &[String]) -> Net {
 pub fn report(system: &str, net: &Net, fields: &[(&str, f64)], p: &Precision) {
     let dims = net.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
     let last = if net.softmax { "softmax" } else { "none" };
+    // (a deep network: the widths as "first, n x hidden, last", or the line has thousands of numbers)
+    let dims = if net.dims.len() > 12 { format!("{},{}x{},{}", net.dims[0], net.dims.len() - 2, net.dims[1], net.dims[net.dims.len() - 1]) } else { dims };
     let mut s = format!(
         "bench {{\"system\":\"{system}\",\"batch\":{},\"dims\":\"{dims}\",\"last\":\"{last}\",\"layers\":{},\"macs\":{}",
         net.batch,

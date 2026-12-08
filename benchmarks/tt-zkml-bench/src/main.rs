@@ -1,6 +1,8 @@
 // tt-zkml side of the comparison with LuminAIR (../README.md): the network of ../common/net.rs on the device, the proof on the CPU.
 //
 //     tt-zkml-bench <f32|bf16> <batch> <dims, comma separated> [relu|softmax] [seed]
+//     tt-zkml-bench <f32|bf16> <batch> @<model directory> <data directory>          a trained network, the first test batch
+//     tt-zkml-bench eval <f32|bf16> <batch> <model directory> <data directory> [batches]   its accuracy on the test set
 
 #[path = "../../common/net.rs"]
 mod net;
@@ -11,23 +13,64 @@ use tt_zkml::proof::{self, ModelCommitment, VerifyingKey};
 use tt_zkml::witness::PublicInputs;
 use tt_zkml::{device, Activation, Device, Dtype, Layer, Model};
 
+fn layers_of(n: &net::Net) -> Vec<Layer> {
+    (0..n.layers())
+        .map(|l| {
+            let act = if l + 1 < n.layers() {
+                Activation::Relu
+            } else if n.softmax {
+                Activation::Softmax
+            } else {
+                Activation::None
+            };
+            Layer::new(n.dims[l] as u32, n.dims[l + 1] as u32, act)
+        })
+        .collect()
+}
+
+/// `eval <f32|bf16> <batch> <model directory> <data directory> [batches]`: the trained network on the test set, batch after batch on the
+/// device (no proof): the accuracy, and how close the outputs are to the float network.
+fn eval(args: &[String]) {
+    let dtype = if args[0] == "bf16" { Dtype::Bf16 } else { Dtype::F32 };
+    let batch: usize = args[1].parse().expect("batch");
+    let mut n = net::trained_net(&args[2], batch);
+    let data = net::Dataset::load(&args[3], n.dims[0]);
+    let batches = args.get(4).map(|b| b.parse().expect("batches")).unwrap_or(usize::MAX).min(data.batches(batch));
+    device::check_abi().unwrap();
+    let dev = Device::open(0).unwrap();
+    let mut model = Model::new(&dev, &layers_of(&n), dtype).unwrap();
+    model.load_parameters(&n.weights).unwrap();
+    let mut tally = net::Tally::default();
+    let mut device_ms = 0.0;
+    for i in 0..batches {
+        let (x, y) = data.batch(i, batch);
+        n.input = x.to_vec();
+        let t = Instant::now();
+        let trace = model.forward(x, batch as u32).unwrap();
+        if i > 0 {
+            device_ms += net::ms(t); // (the first call compiles the kernels)
+        }
+        tally.add(&n.reference(), &trace.dequantized_output(), y);
+    }
+    let mut fields = tally.fields();
+    fields.push(("execute_ms_per_batch", device_ms / (batches.max(2) - 1) as f64));
+    net::report_eval(if dtype == Dtype::Bf16 { "tt-zkml bf16" } else { "tt-zkml f32" }, &args[2], &n, &fields);
+    drop(model);
+    drop(dev);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "eval").unwrap_or(false) && args.len() >= 5 {
+        return eval(&args[1..]);
+    }
     if args.len() < 3 {
         eprintln!("usage: tt-zkml-bench <f32|bf16> <batch> <dims> [seed]");
         std::process::exit(2);
     }
     let dtype = if args[0] == "bf16" { Dtype::Bf16 } else { Dtype::F32 };
     let n = net::net_from_args(&args[1..]);
-    let layers: Vec<Layer> = (0..n.layers())
-        .map(|l| Layer::new(n.dims[l] as u32, n.dims[l + 1] as u32, if l + 1 < n.layers() {
-            Activation::Relu
-        } else if n.softmax {
-            Activation::Softmax
-        } else {
-            Activation::None
-        }))
-        .collect();
+    let layers = layers_of(&n);
     let model_file = ModelFile { dtype, layers, weights: n.weights.clone() };
 
     device::check_abi().unwrap();

@@ -32,7 +32,8 @@ This document is the result of running both on the same networks. Every number i
   - LuminAIR needs 6 to 28 times more *memory*, which ended its range at 6 million multiply-adds on this machine; tt-zkml went to 268 million;
   - LuminAIR's output is 10 to 24 times *closer to the float network* (12 fractional bits against 8-bit integers);
   - LuminAIR's proofs are smaller and verify faster;
-  - with a *softmax* as the last layer (@softmax) the times and the memory are the same story, but tt-zkml's precision falls off with the number of classes: its probabilities are 8-bit integers in steps of 1/128, which is too coarse for hundreds of classes of similar probability.
+  - with a *softmax* as the last layer (@softmax) the times and the memory are the same story, but tt-zkml's precision falls off with the number of classes: its probabilities are 8-bit integers in steps of 1/128, which is too coarse for hundreds of classes of similar probability;
+  - on *trained* networks (MNIST, @mnist) tt-zkml keeps the accuracy of the float network up to 32 layers (within 0.06 points) and nearly to 128 (0.4 points), and loses it at 512 and 1000 layers; LuminAIR stays within 0.01 points wherever it could be run.
 ]
 
 #outline(depth: 1, indent: 1em)
@@ -149,6 +150,51 @@ The outputs are now probabilities, compared with the softmax of the float networ
 
 This is the worst case for an 8-bit output: a flat distribution over many classes. A trained classifier puts most of the probability on a few classes, which 1/128 resolves; and the class with the largest *logit* can be read from a network without the softmax (the tables of @precision), where tt-zkml agrees with the float network in 94 to 100 % of the rows. But a use that needs small probabilities over many classes is outside what 8 bits can say.]
 
+= Trained networks: MNIST <mnist>
+
+Everything above uses random weights, which say little about accuracy: they are the worst case for the softmax (@softmax), and a deep random network has no signal left to compare (its output in floats goes to zero after about 64 layers). So the same comparison was made with networks *trained* on MNIST.
+
+#tbl((auto, 1fr),
+  [*The networks*], [Fully connected, *without bias* (tt-zkml has none), ReLU, a softmax at the end; trained in floats with PyTorch (`benchmarks/mnist/train.py`), 8 epochs, one run each. The 784 pixels are padded with zeros to 800 inputs; there are 32 outputs, of which only the first 10 are ever a target. Two ordinary networks of 3 layers, and a series of one width (64) at 8, 32, 128, 512 and 1000 layers.],
+  [*The deep ones*], [A plain network of hundreds of layers without bias, normalization or skip connections does not train from a random start. Their hidden layers start as the identity plus a little noise and are trained from there; all reach 96 to 98 % in floats.],
+  [*What is measured*], [The accuracy on 9,984 test images (312 batches of 32) in floats, with tt-zkml and with LuminAIR; how often the class is the one the float network gives; the error of the output probabilities; and the times of one batch.],
+)
+
+== Accuracy
+
+#table_mnist_accuracy
+
+#figure(image("results/mnist_depth.png", width: 62%), caption: [The networks of width 64. The numbers are tt-zkml's accuracy. LuminAIR could be run to 32 layers on this machine, where it lies on the float line.])
+
+- *Up to 32 layers tt-zkml has the accuracy of the float network* (at most 0.06 points below it), with f32 and with bf16 input. At 128 layers it is 0.4 points below.
+- *At 512 and 1000 layers it does not:* 80.8 % and 65.5 % against 96.7 % and 96.0 %. The rounding of every layer to 8 bits adds up, and at that depth it changes the answer.
+- *LuminAIR is within 0.01 points of the float network* at every depth it could be run (32 layers here, for memory).
+
+== How far the outputs are from the float network
+
+The relative RMS error of the output probabilities over the whole test set, and the share of the images that get the same class as from the float network:
+
+#table_mnist_error
+
+#v(2pt)
+With trained weights the error of tt-zkml's probabilities is 1.2 to 4 % at ordinary depths, not the 42 to 87 % of the random networks of @softmax: a trained classifier puts its probability on a few classes, which steps of 1/128 resolve. It grows with the depth: 2.5 % at 8 layers, 4.1 % at 32, 10.8 % at 128, and much faster after.
+
+#warn[*The 512- and 1000-layer results are those of these networks, not a law.* Their layers stay close to the identity (that is how they could be trained at all), so every layer changes the signal only a little, and a rounding error of fixed size per layer may weigh more here than in a network trained another way. And the two input formats of tt-zkml differ by 7 points at 1000 layers (65.5 % with f32, 72.2 % with bf16), with no explanation found: at that depth the result is sensitive to small differences. One training run per network, one dataset.]
+
+== Time and memory for one batch of 32
+
+LuminAIR at tt-zkml's parameters; one run each.
+
+#table_mnist_speed
+
+#v(4pt)
+#table_mnist_proof
+
+#v(2pt)
+The same picture as with random weights: the forward pass 1,700 to 3,600 times faster on the device, proving 12 to 15 times faster, 13 to 21 times less memory; LuminAIR's proofs smaller and faster to verify. tt-zkml's 1000-layer network is run in 9 ms and proven in 32 s; its proof has 163 MiB.
+
+#note[The load of the host was high when this run started (the training had just ended), so these times are less clean than those of the sections above; the 3-layer networks of this section have layers of 800 inputs, which the earlier ones do not.]
+
 = What the two proofs say <statement>
 
 The two are not proofs of the same statement, which matters when the times are compared:
@@ -168,7 +214,7 @@ LuminAIR is the more general and the more precise framework. tt-zkml is the fast
 
 - *One machine, one card.* The host was not idle at the start of the sweep (load average 3). The three runs agree within a few percent for the proving times; the sub-millisecond verification times of LuminAIR as shipped scatter.
 - *Only fully connected layers with ReLU, and a softmax at the end.* No convolution, no bias, no other activation.
-- *Random weights.* They make the outputs of a row similar in size, which is the hard case for "the same argmax" and the worst case for an 8-bit softmax (@softmax). Trained networks were not measured.
+- *Random weights in sections 2 to 7.* They make the outputs of a row similar in size, which is the hard case for "the same argmax" and the worst case for an 8-bit softmax (@softmax). Trained networks are in @mnist: one dataset (MNIST), one training run per network.
 - *LuminAIR's range ended at the memory of this container*, see @memory.
 - *One-time costs are not in the tables:* LuminAIR's circuit settings and tt-zkml's model commitment (both in the raw file as `setup_ms`), and the kernel compilation of tt-zkml's first forward pass.
 - *What LuminAIR's verifier checks* is described here as read from its source at this revision, not tested.
