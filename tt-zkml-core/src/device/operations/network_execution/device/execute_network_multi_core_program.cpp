@@ -55,7 +55,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
     const auto& x = tensor_args.x;
     const auto& weights = tensor_args.weights;
     auto* device = x.device();
-    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations, tensor_args.lut);
+    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations, tensor_args.lut, true, attributes.activation_bits, attributes.bias, attributes.skip_from);
     const auto [R, C] = ExecuteNetworkOperation::grid_of(attributes, tensor_args);
     std::string why;
     const auto made = MultiCorePlan::make(plan, R, C, device, &why);
@@ -81,7 +81,13 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
         switch (index) {
             case mc::c_x:
             case mc::c_w: return in_format;
-            case mc::c_acc: return DataFormat::Int32;
+            case mc::c_acc:
+            case n::c_bias: return DataFormat::Int32;
+            case n::c_skip_a:
+            case n::c_skip_b: return plan.act_format();
+            case mc::c_act_a:
+            case mc::c_act_b:
+            case mc::c_out: return plan.act_format();
             case mc::c_gscale:
             case mc::c_scale_x:
             case mc::c_scale_w:
@@ -109,7 +115,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
 
     // ---- writer ----
     const uint32_t has_softmax = grid.has_softmax ? 1u : 0u;  // one predicate for the buffers (the plan) and for both kernels
-    std::vector<uint32_t> writer_ct = {L, grid.cap_acc, grid.cap_act, R, C, mt, has_softmax};
+    std::vector<uint32_t> writer_ct = {L, grid.cap_acc, grid.cap_act, R, C, mt, has_softmax | (plan.wide() ? 2u : 0u)};
     TensorAccessorArgs(*outputs[ExecuteNetworkOperation::out_index()].buffer()).append_to(writer_ct);
     TensorAccessorArgs(*outputs[ExecuteNetworkOperation::scalers_index()].buffer()).append_to(writer_ct);
     TensorAccessorArgs(*outputs[ExecuteNetworkOperation::acc_index()].buffer()).append_to(writer_ct);
@@ -122,6 +128,7 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     unpack_to_dest_mode[mc::c_acc] = UnpackToDestMode::UnpackToDestFp32;
     unpack_to_dest_mode[mc::c_gscale] = UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[n::c_bias] = UnpackToDestMode::UnpackToDestFp32;
     if (plan.fp32_in) {
         unpack_to_dest_mode[mc::c_x] = UnpackToDestMode::UnpackToDestFp32;
         unpack_to_dest_mode[mc::c_w] = UnpackToDestMode::UnpackToDestFp32;
@@ -144,9 +151,15 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
                  R,
                  C,
                  lut_tiles,
-                 static_cast<uint32_t>(zkml::activation_tables::E_MIN),
-                 static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN),
-                 has_softmax + (grid.smx_counts ? 1u : 0u)},  // 0: no softmax; 1: a softmax; 2: and `c_smx` has the counts of the rows
+                 static_cast<uint32_t>(plan.wide() ? zkml::activation_tables::wide::E_MIN : zkml::activation_tables::E_MIN),
+                 static_cast<uint32_t>(plan.wide() ? zkml::activation_tables::wide::SOFTMAX_E_MIN : zkml::activation_tables::SOFTMAX_E_MIN),
+                 has_softmax + (grid.smx_counts ? 1u : 0u),  // 0: no softmax; 1: a softmax; 2: and `c_smx` has the counts of the rows
+                 plan.act_bits,
+                 grid.cap_skip[0],
+                 grid.cap_skip[1],
+                 grid.cap_bias,
+                 grid.w_pages == 2 * grid.cap_w ? 1u : 0u,  // the weight buffer holds two layers: a layer's weights start at its start or in its middle
+                 plan.has_extras() ? 1u : 0u},
             .compiler_include_paths = {kernel_include_dir()},
         });
 
@@ -163,7 +176,8 @@ ExecuteNetworkOperation::MultiCore::cached_program_t ExecuteNetworkOperation::Mu
 
             std::vector<uint32_t> ra = {x.buffer()->address(), r * mt, c, lut_tiles != 0 ? tensor_args.lut->buffer()->address() : 0u};
             for (uint32_t l = 0; l < L; l++) {
-                ra.insert(ra.end(), {weights[l].buffer()->address(), plan.Kt[l] | (plan.Nt[l] << 12)});  // at most 4095 each: compute_args
+                // (bit 31: the layer has a bias, whose tile row the reader loads after the weights)
+                ra.insert(ra.end(), {weights[l].buffer()->address(), plan.Kt[l] | (plan.Nt[l] << 12) | (plan.bias[l] << 31)});  // at most 4095 each: compute_args
             }
             SetRuntimeArgs(program, reader_id, core, ra);
 

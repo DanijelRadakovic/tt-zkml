@@ -23,13 +23,19 @@ struct NetworkGrid {
 };
 
 /// The grid `execute_network` would choose for these tensors (the fastest by its estimate; 1 x 1 if one core is).
+/// "No skip connection" in the `skip_from` argument of `execute_network` (-1 is the input of the network, l >= 0 the output of layer l).
+constexpr int32_t no_skip = zkml::network::no_skip;
+
 NetworkGrid network_grid(const ttnn::Tensor& x, const std::vector<ttnn::Tensor>& weights, const std::vector<Activation>& activations);
 
 /// The outputs of `execute_network` for a network of L layers. Three device tensors however many layers there are (the host pays about
 /// 3.6 us per allocated output tensor), and host helpers that read one value out of them.
 struct NetworkResult {
-    /// `[M, N_last]`, UINT8: the sign-magnitude int8 bytes of the last layer (bit 7 = sign, bits 0..6 = magnitude).
+    /// `[M, N_last]`, UINT8: the sign-magnitude int8 bytes of the last layer (bit 7 = sign, bits 0..6 = magnitude). With 10-bit
+    /// activations UINT16: the FPU's integer type (bit 15 = sign, bits 0..9 = magnitude, bits 10..14 an exponent field to ignore).
     ttnn::Tensor out;
+    /// The bits of magnitude of the activations the network ran with: 7 or 10.
+    uint32_t activation_bits = 7;
     /// FLOAT32 `[32 * S, 32]`, S = 1 + 2L tiles, tile i holding the scaler `2^k` in its first element (on one core: in every element). Tile order: `scaler_x`, then
     /// `scaler_w` of layer 0 .. L-1, then `scaler_out` of layer 0 .. L-1.
     ttnn::Tensor scalers;
@@ -40,6 +46,9 @@ struct NetworkResult {
     std::vector<uint32_t> widths;
 
     uint32_t layers() const { return static_cast<uint32_t>(widths.size()); }
+
+    /// The output of the last layer as integers, `[M, N_last]` row-major, in [-127, 127] or [-1023, 1023] (reads the device).
+    std::vector<int32_t> output_values() const;
 
     /// `2^kx`, the quantization scaler of the input of layer 0 (reads the device).
     float scaler_x() const;
@@ -86,6 +95,30 @@ struct NetworkResult {
  * (`network_grid` returns the choice). `{1, 1}` forces one core; any other grid must be possible: `rows` divides the tile rows of the batch,
  * `cols` the tile columns of every layer, at most 16 each, every `K_l <= 1024`, and the grid fits on the chip (the operation throws otherwise).
  *
+ * @param activation_bits The bits of magnitude of the quantized activations (the input of layer 0 and the output of every layer): 7, the
+ * default, or 10. With 10 the activations are in [-1023, 1023] (`Q = 1023` in every place this text says 127 for an activation), kept in
+ * 16-bit tiles; `out` is then a UINT16 tensor (`NetworkResult::output_values` decodes both). The weights are quantized to 7 bits in both
+ * cases. With 10 bits: `K_l <= 2048` (also on a grid, where 7 bits allow 1024); the table activations use tables of their own (2048
+ * entries of 16 bits, 4 KB each in L1: 25 per activation that depends on the exponent, 29 for the softmax), sigmoid, tanh and softmax results
+ * are in units of 1/1024, and the softmax is `min(1023, (2048 E_j + S) / 2S)` on a table of exp of 2047 entries (always computed with three
+ * passes per row: slower than with 7 bits for wide rows). 8 times finer steps for the activations, at twice the L1 for them.
+ *
+ * @param bias `bias[l] != 0`: layer l has a bias. Its weight tensor is then `[K_l + 32, N_l]`: the weights, and one more tile row whose
+ * first row is the bias (the other 31 rows are ignored). The bias is quantized at the scale of the accumulator, `b_q = RNE(b * 2^(e_in +
+ * kw))` (`e_in` the exponent of the layer's input, `kw` of its weights), and is the start value of every accumulator of its column:
+ * `acc = b_q + x @ w`. Supported while `|b_q| < 2^23`. Empty: no layer has one.
+ * @param skip_from `skip_from[l] = s`: layer l adds the output of layer s (after its activation; `s = -1`: the quantized input of the
+ * network; `no_skip`: nothing) to its accumulator, before its own activation: `acc = b_q + a_s * 2^d + x @ w`, `d` the exponent of the
+ * accumulator minus the exponent of `a_s`. Supported while `0 <= d <= 20` (the added activations are not finer than the accumulator; with
+ * weights below 1 that is the normal case). `s` must be an earlier layer with as many output features as layer l; a layer that is added
+ * by a layer other than the next one may have ReLU or no activation only, and at most two such saved outputs are alive at a time.
+ * The accumulator output (`acc`) and the scaler of the requantization are those of the sum. Empty: no skip connections.
+ *
+ * A network with a bias or a skip connection uses the integer requantizer for every layer, and its kernels carry the code for the two
+ * (about 4 KB), which leaves less of the kernel-config buffer for the arguments of the layers: measured on 4 x 16 cores, 128 x 512, a
+ * network with a table activation, a softmax, biases and skip connections runs with 720 layers at 7 bits and 980 at 10 bits (tt-metal
+ * refuses a deeper one: "Program size too large"); with ReLU only, 1024.
+ *
  * The result does not depend on the grid: the output, the accumulators and the scalers are the same bit for bit.
  *
  * Limits of this version: the tensors of one core (`x`, one layer of weights, one accumulator, the int8 activations and the output; on a
@@ -98,12 +131,19 @@ NetworkResult execute_network(
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt,
     const std::vector<float>& leaky_slopes = {},
     const std::optional<ActivationBank>& lut_bank = std::nullopt,
-    const std::optional<NetworkGrid>& grid = std::nullopt);
+    const std::optional<NetworkGrid>& grid = std::nullopt,
+    uint32_t activation_bits = 7,
+    const std::vector<uint32_t>& bias = {},
+    const std::vector<int32_t>& skip_from = {});
 
 /// The lookup tables of the table activations of a network as a device tensor (UINT8, a few tiles), or nothing if no layer has one. The
 /// requantized bytes of a layer are replaced by `table[byte]` on the device; which table depends on the exponents of the forward pass.
+/// `activation_bits`: 7 or 10, as for `execute_network`: the tables of the 10-bit activations are others (and larger: 4 KB each).
 std::optional<ActivationBank> make_activation_bank(
-    tt::tt_metal::distributed::MeshDevice* device, const std::vector<Activation>& activations, const std::vector<float>& leaky_slopes = {});
+    tt::tt_metal::distributed::MeshDevice* device,
+    const std::vector<Activation>& activations,
+    const std::vector<float>& leaky_slopes = {},
+    uint32_t activation_bits = 7);
 
 /// As above with one activation for the network: applied to every layer except the last, which has none (the convention
 /// of ttml's `MultiLayerPerceptron`).

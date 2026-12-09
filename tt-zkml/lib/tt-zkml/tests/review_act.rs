@@ -200,7 +200,7 @@ fn r5_negative_zero_and_equal_tables() {
 #[test]
 fn r6_activation_table_constants_and_budget() {
     for act in ACTS {
-        let spec = LayerSpec { m: 3, k: 4, n: 5, act, ko: -3, kw: 0, kx: 0 };
+        let spec = LayerSpec { m: 3, k: 4, n: 5, act, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
         let kinds = tt_zkml::air::layout(&[spec]);
         let table = kinds.iter().find(|k| matches!(k, Kind::ActTable { .. })).expect("a table component");
         let cols = table.pre_cols();

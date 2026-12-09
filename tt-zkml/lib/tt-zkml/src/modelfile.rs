@@ -7,6 +7,8 @@
 //!   model.json     {"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}
 //!                  "activation": "none" (default), "relu", "sigmoid", "tanh", "swish", "gelu" or {"leaky_relu": 0.01}
 //!                  ("relu": true is still read, as "activation": "relu")
+//!                  a layer may also have "bias": "b0.f32" (its bias, `out` values) and "skip_from": 0 (the layer whose output is added
+//!                  before its activation; -1 is the input of the network)
 //!   w0.f32 ...     the W of a layer, [in, out] row-major, little-endian f32
 //! ```
 //!
@@ -32,12 +34,28 @@ pub struct LayerEntry {
     pub activation: Activation,
     /// File name of the weights, relative to the model directory.
     pub weights: String,
+    /// File name of the bias (`out` values), if the layer has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias: Option<String>,
+    /// The layer whose output is added before the activation of this layer (-1: the input of the network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_from: Option<i32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Manifest {
     pub dtype: String,
     pub layers: Vec<LayerEntry>,
+    /// The bits of magnitude of the activations: 7 (the default; not written then) or 10.
+    #[serde(default = "narrow", skip_serializing_if = "is_narrow")]
+    pub activation_bits: u32,
+}
+
+fn narrow() -> u32 {
+    crate::air::spec::BITS_NARROW
+}
+fn is_narrow(bits: &u32) -> bool {
+    *bits == crate::air::spec::BITS_NARROW
 }
 
 /// A model read from disk.
@@ -46,6 +64,20 @@ pub struct ModelFile {
     pub dtype: Dtype,
     pub layers: Vec<Layer>,
     pub weights: Vec<Vec<f32>>,
+    /// The bits of magnitude of the quantized activations (the input of the network and the output of every layer): 7, or 10 (values in
+    /// `[-1023, 1023]`: 8 times finer steps, for a slower device run and a larger proof; only ReLU and no activation, at most 2048 inputs
+    /// per layer). The weights have 7 bits in both cases. It is part of the model: of its commitment and of what a proof is about.
+    pub activation_bits: u32,
+    /// The biases: `biases[l]` for a layer with `bias` (`out_features` values), empty for the others; the whole vector may be empty if no
+    /// layer has one.
+    pub biases: Vec<Vec<f32>>,
+}
+
+impl ModelFile {
+    /// The bias of layer `l`: empty if the layer has none.
+    pub fn bias(&self, l: usize) -> &[f32] {
+        self.biases.get(l).map_or(&[], |b| b.as_slice())
+    }
 }
 
 pub fn parse_dtype(s: &str) -> Result<Dtype, String> {
@@ -87,6 +119,7 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
     let dtype = parse_dtype(&m.dtype)?;
     let mut layers = Vec::new();
     let mut weights = Vec::new();
+    let mut biases = Vec::new();
     for (i, l) in m.layers.iter().enumerate() {
         if l.in_features == 0 || l.out_features == 0 {
             return Err(format!("layer {i}: a layer needs at least one input and one output feature"));
@@ -105,13 +138,30 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
         }
         let activation = if l.relu { Activation::Relu } else { l.activation };
         activation.validate().map_err(|e| format!("layer {i}: {e}"))?;
-        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, activation });
+        let bias = match &l.bias {
+            Some(name) => {
+                if name.is_empty() || name.contains(['/', '\\']) || name == ".." {
+                    return Err(format!("layer {i}: the bias must be a file name in the model directory, not '{name}'"));
+                }
+                let b = read_f32(&dir.join(name))?;
+                if b.len() != l.out_features as usize {
+                    return Err(format!("layer {i}: {name} has {} values, expected {} (one per output feature)", b.len(), l.out_features));
+                }
+                b
+            }
+            None => Vec::new(),
+        };
+        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, activation, bias: l.bias.is_some(), skip_from: l.skip_from });
         weights.push(w);
+        biases.push(bias);
     }
     if layers.is_empty() {
         return Err("the model has no layers".into());
     }
-    Ok(ModelFile { dtype, layers, weights })
+    if m.activation_bits != crate::air::spec::BITS_NARROW && m.activation_bits != crate::air::spec::BITS_WIDE {
+        return Err(format!("activation_bits must be 7 or 10, not {}", m.activation_bits));
+    }
+    Ok(ModelFile { dtype, layers, weights, activation_bits: m.activation_bits, biases })
 }
 
 /// Writes a model directory (`model.json` and the weights).
@@ -121,9 +171,16 @@ pub fn save_model(dir: &Path, model: &ModelFile) -> Result<(), String> {
     for (i, (l, w)) in model.layers.iter().zip(&model.weights).enumerate() {
         let name = format!("w{i}.f32");
         write_f32(&dir.join(&name), w)?;
-        entries.push(LayerEntry { in_features: l.in_features, out_features: l.out_features, relu: false, activation: l.activation, weights: name });
+        let bias = if l.bias {
+            let name = format!("b{i}.f32");
+            write_f32(&dir.join(&name), model.bias(i))?;
+            Some(name)
+        } else {
+            None
+        };
+        entries.push(LayerEntry { in_features: l.in_features, out_features: l.out_features, relu: false, activation: l.activation, weights: name, bias, skip_from: l.skip_from });
     }
-    let manifest = Manifest { dtype: dtype_name(model.dtype).to_string(), layers: entries };
+    let manifest = Manifest { dtype: dtype_name(model.dtype).to_string(), layers: entries, activation_bits: model.activation_bits };
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     fs::write(dir.join("model.json"), text).map_err(|e| format!("model.json: {e}"))
 }

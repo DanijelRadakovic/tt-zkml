@@ -55,6 +55,8 @@ struct MultiCorePlan {
     uint32_t per_col = 1;      // cores of a grid row in one column of cores
     bool has_softmax = false;  // a layer is a softmax: `c_smx_out` and `c_smx` exist, and every layer goes through the writer
     bool smx_counts = false;   // `c_smx` has room for the counts of the rows (multi_core_layout.hpp): wide slices use the table of results
+    uint32_t cap_skip[2] = {0, 0};  // tiles of the two buffers of saved activations on one core (skip connections; 0: none)
+    uint32_t cap_bias = 0;          // tiles of the bias buffer on one core
     std::vector<zkml::common::CbSpec> cbs;  // in the order the program creates them
 
     tt::tt_metal::CoreCoord core(uint32_t r, uint32_t c) const { return {r * cols_per_row + c / per_col, c % per_col}; }
@@ -79,7 +81,8 @@ struct MultiCorePlan {
             if (p.Nt[l] % C != 0) {
                 return no(fmt::format("the {} tile columns of layer {} do not divide over {} grid columns", p.Nt[l], l, C));
             }
-            if (p.Kt[l] > zkml::network::max_float_requant_kt) {
+            // (7 bits: only the float requantizer, exact up to K = 1024; 10 bits: the wide integer requantizer, whose limit is the plan's)
+            if (!p.wide() && p.Kt[l] > zkml::network::max_float_requant_kt) {
                 return no(fmt::format("layer {} has K = {}; several cores support at most 1024", l, p.Kt[l] * 32));
             }
         }
@@ -94,7 +97,7 @@ struct MultiCorePlan {
             return no(fmt::format("{} x {} cores do not fit on the {} x {} worker cores", R, C, grid.x, grid.y));
         }
         for (uint32_t l = 0; l < p.layers; l++) {
-            g.cap_w = std::max(g.cap_w, p.Kt[l] * p.Nt[l] / C);
+            g.cap_w = std::max(g.cap_w, (p.Kt[l] + p.bias[l]) * p.Nt[l] / C);  // (with the tile row of the bias)
             g.cap_acc = std::max(g.cap_acc, g.mt * p.Nt[l] / C);
             g.cap_act = std::max(g.cap_act, g.mt * p.Kt[l]);
         }
@@ -104,12 +107,19 @@ struct MultiCorePlan {
         const uint32_t in_bytes = tt::tile_size(p.fp32_in ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
         const uint32_t u8 = tt::tile_size(tt::DataFormat::UInt8), i32 = tt::tile_size(tt::DataFormat::Int32);
         const uint32_t f32 = tt::tile_size(tt::DataFormat::Float32);
+        const uint32_t act = tt::tile_size(p.act_format());  // the activations: bytes, or 16-bit tiles (wide)
+        // bias and skip connections: a core saves its own column slice of a layer's output, and all the columns of the input of the network
+        g.cap_bias = p.cap_bias / C;
+        for (uint32_t slot = 0; slot < 2; slot++) {
+            g.cap_skip[slot] = g.mt * std::max(p.cap_skip_layers[slot] / C, p.save_x == slot + 1 ? p.Kt[0] : 0u);
+        }
         const bool has_softmax = std::any_of(p.lut.softmax.begin(), p.lut.softmax.end(), [](uint32_t s) { return s != 0; });
         g.has_softmax = has_softmax;
         // the counts of the rows of a softmax: wanted when a softmax layer has slices of `smx_counts_tiles` tiles or more
         bool want_counts = false;
         for (uint32_t l = 0; l < p.layers; l++) {
-            want_counts = want_counts || (C > 1 && p.lut.softmax[l] != 0 && p.Nt[l] / C >= mc::smx_counts_tiles);
+            // (not with 10-bit activations: 2047 values instead of 256, the slices are always done with three passes)
+            want_counts = want_counts || (!p.wide() && C > 1 && p.lut.softmax[l] != 0 && p.Nt[l] / C >= mc::smx_counts_tiles);
         }
         g.smx_counts = want_counts;
         auto buffers = [&](uint32_t w_pages) {
@@ -118,18 +128,26 @@ struct MultiCorePlan {
                 {mc::c_w, w_pages, in_bytes},
                 {mc::c_qw, g.cap_w, u8},
                 {mc::c_acc, g.cap_acc, i32},
-                {mc::c_act_a, g.cap_act, u8},
-                {mc::c_act_b, g.cap_act, u8},
+                {mc::c_act_a, g.cap_act, act},
+                {mc::c_act_b, g.cap_act, act},
             };
             if (p.lut.tables != 0) {
                 cbs.push_back({mc::c_lut, p.lut.tiles(), u8});
+            }
+            for (uint32_t slot = 0; slot < 2; slot++) {
+                if (g.cap_skip[slot] != 0) {
+                    cbs.push_back({slot == 0 ? zkml::network::c_skip_a : zkml::network::c_skip_b, g.cap_skip[slot], act});
+                }
+            }
+            if (g.cap_bias != 0) {
+                cbs.push_back({zkml::network::c_bias, g.cap_bias, i32});
             }
             cbs.push_back({mc::c_gscale, 1, f32});  // one page: the pack RISC-V reads the tile at the start of the buffer
             cbs.push_back({mc::c_done, 2, u8});
             if (has_softmax) {
                 cbs.push_back({mc::c_smx_out, 2, mc::smx_out_page(g.mt)});
             }
-            cbs.push_back({mc::c_out, mc::out_ring_pages, u8});
+            cbs.push_back({mc::c_out, mc::out_ring_pages, act});
             cbs.push_back({mc::c_scale_x, zkml::network::scaler_pages, f32});
             cbs.push_back({mc::c_scale_w, zkml::network::scaler_pages, f32});
             cbs.push_back({mc::c_scale_out, zkml::network::scaler_pages, f32});
@@ -182,9 +200,10 @@ inline double estimate_us(const NetworkPlan& p, uint32_t R, uint32_t C) {
             // Every core the softmax of its slice, and two rounds among the cores of the grid row: three passes per row, or, for a slice
             // of `smx_counts_tiles` tiles and more, the table of results per row from counts kept in L1 (assumed to fit). The second
             // fitted on 2026-12-05, per band: 290 us for 8 tiles (4 x 2 at 512 features, 4 x 4 at 1024), 402 us for 16 (4 x 2 at 1024).
-            us += (nt < zkml::network::mc::smx_counts_tiles ? softmax_narrow_tile * mt * nt : mt * (14.0 * nt + 178.0)) + 3.0;
+            us += (p.wide() || nt < zkml::network::mc::smx_counts_tiles ? softmax_narrow_tile * mt * nt : mt * (14.0 * nt + 178.0)) + 3.0;
         } else if (p.lut.softmax[l] != 0) {
-            us += mt * (p.Nt[l] < 4 ? softmax_narrow_tile * p.Nt[l] : softmax_wide_tile * p.Nt[l] + softmax_wide_band);
+            // (10-bit activations: always the three passes)
+            us += mt * (p.wide() || p.Nt[l] < 4 ? softmax_narrow_tile * p.Nt[l] : softmax_wide_tile * p.Nt[l] + softmax_wide_band);
         } else if (p.lut.base[l] != zkml::network::no_lut) {
             us += table_tile * mt * nt;
         }
@@ -215,7 +234,7 @@ inline std::pair<uint32_t, uint32_t> choose_grid(const NetworkPlan& p, tt::tt_me
     bool narrow = true;
     for (uint32_t l = 0; l < p.layers; l++) {
         common = std::gcd(common, p.Nt[l]);
-        narrow = narrow && p.Kt[l] <= zkml::network::max_float_requant_kt;
+        narrow = narrow && (p.wide() || p.Kt[l] <= zkml::network::max_float_requant_kt);
     }
     if (narrow) {
         for (uint32_t R = 1; R <= std::min(p.Mt, mc::max_group); R++) {

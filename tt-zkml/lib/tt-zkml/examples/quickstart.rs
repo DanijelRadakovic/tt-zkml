@@ -11,7 +11,7 @@ fn main() {
     let layers = vec![Layer::new(64, 128, Activation::Relu), Layer::new(128, 32, Activation::None)];
     let weights = vec![pseudo(1, 64 * 128), pseudo(2, 128 * 32)];
     let input = pseudo(3, 32 * 64);
-    let model_file = ModelFile { dtype: Dtype::Bf16, layers, weights };
+    let model_file = ModelFile { dtype: Dtype::Bf16, layers, weights, activation_bits: 7, biases: Vec::new() };
 
     // 1. Run it on the device. The execution trace holds, per layer, the int32 accumulators and the power-of-two scalers, and the output.
     device::check_abi().unwrap();

@@ -10,6 +10,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
+#define ZKML_ACT_WIDE (get_compile_time_arg_val(11) == 10)  // act_lut.hpp: the tables and the values of 10-bit activations
 #include "device/kernels/compute/layer_stages.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
 
@@ -48,7 +49,8 @@
  *
  * **Compile-time args**: `[0]` Mt, `[1]` fp32 input (1) or bf16 (0), `[2]` pages of the output ring, `[3]` `CAP_W`, `[4]` `CAP_QW`, `[5]`
  * `CAP_ACC`, `[6]` `CAP_ACT` (tiles), `[7]` tiles of the lookup tables (0: none), `[8]` the exponent of the first table of an activation, `[9]`
- * the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax.
+ * the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax, `[11]` the bits of magnitude of the activations (7, or 10: wide), `[12]`, `[13]` the tiles of the two buffers of saved activations
+ * (skip connections), `[14]` of the bias buffer, `[15]` 1 if a layer has a bias or a skip connection.
  * **Runtime args**: `[0]` number of layers, then one word per layer: `Kt, Nt` and the activation packed
  * into one (network_layout.hpp, `layer_arg`), and the first table (or no_lut).
  * @pre  The program enables `fp32_dest_acc_en`, HiFi4. The input buffers use `UnpackToDestFp32` for fp32. Kt <= 2080.
@@ -69,7 +71,18 @@ constexpr uint32_t LUT_TILES = get_compile_time_arg_val(7);
 constexpr int32_t LUT_E_MIN = static_cast<int32_t>(get_compile_time_arg_val(8));
 constexpr int32_t SOFTMAX_E_MIN = static_cast<int32_t>(get_compile_time_arg_val(9));
 constexpr bool HAS_SOFTMAX = get_compile_time_arg_val(10) != 0;  // without a softmax layer the kernels have no softmax code
+// Wide activations: 10 bits of magnitude in 16-bit tiles instead of 7 in bytes (layer_sfpu.hpp, "the wide requantizer"). The weights stay
+// bytes. Always the integer requantizer; the tables of the table activations are the wide ones (act_lut.hpp).
+constexpr bool WIDE = get_compile_time_arg_val(11) == net::act_bits_wide;
+constexpr uint32_t ACT_MAG = WIDE ? net::act_bits_wide : net::act_bits_narrow;
+// Bias and skip connections: the tiles of the two buffers of saved activations and of the bias buffer (0: the network has none).
+constexpr uint32_t CAP_SKIP[2] = {get_compile_time_arg_val(12), get_compile_time_arg_val(13)};
+constexpr uint32_t CAP_BIAS = get_compile_time_arg_val(14);
+constexpr bool EXTRAS = get_compile_time_arg_val(15) != 0;  // a layer has a bias or a skip connection: without one the kernels have no code for them
 constexpr uint32_t ARGS_PER_LAYER = net::compute_args_per_layer;
+
+// A buffer of saved activations holds a copy until the next one is saved in it (the same on the three RISC-Vs).
+static bool slot_full[2];
 
 // Pushes `pad` tiles of padding (no data) to cb, so that a buffer reused for the next layer is back at its start.
 ALWI void push_padding(uint32_t cb, uint32_t pad) {
@@ -80,11 +93,31 @@ ALWI void push_padding(uint32_t cb, uint32_t pad) {
     }
 }
 
+// Before the pass that saves the activations in `slot` (1, 2; 0: none): the buffer, emptied of the copy it held.
+ALWI uint32_t save_begin(uint32_t slot) {
+    if (slot == 0) {
+        return no_save;
+    }
+    const uint32_t cb = slot == 1 ? net::c_skip_a : net::c_skip_b;
+    if (slot_full[slot - 1]) {
+        CircularBuffer(cb).pop_front(CAP_SKIP[slot - 1]);
+    }
+    slot_full[slot - 1] = true;
+    return cb;
+}
+// After it: the buffer padded to its capacity (so that it is back at its start), and the exponent of what was saved noted.
+ALWI void save_end(uint32_t slot, uint32_t tiles) {
+    if (slot != 0) {
+        push_padding(slot == 1 ? net::c_skip_a : net::c_skip_b, CAP_SKIP[slot - 1] - tiles);
+    }
+}
+
 // One layer: Kt x Nt tiles of weights, the input activations in `cb_in` (Mt x Kt tiles), the output into `cb_out` (the next layer's
 // activation buffer, or the output ring when `last`).
 ALWI void run_layer(
     uint32_t l,
-    uint32_t cb_in, uint32_t cb_next, uint32_t Kt, uint32_t Nt, bool relu, uint32_t lut_base, uint32_t lut_count, bool lut_fixed, bool softmax, bool last) {
+    uint32_t cb_in, uint32_t cb_next, uint32_t Kt, uint32_t Nt, bool relu, uint32_t lut_base, uint32_t lut_count, bool lut_fixed, bool softmax, bool last,
+    bool bias, uint32_t skip, uint32_t save) {
 #ifdef PROFILE_KERNEL
     {  // profiling only: how long compute waits for the first tile of this layer's weights (the reader is behind)
         DeviceZoneScopedN("WAIT_W");
@@ -94,17 +127,29 @@ ALWI void run_layer(
     // 1. quantize the weights of this layer into q_w, then free the weight buffer for the reader
     {
         DeviceZoneScopedN("QUANT_W");
+        if (bias) {
+            // the tile row of the bias is there before the scaler of the weights is packed: the pack RISC-V reads it right after that
+            CircularBuffer(net::c_w).wait_front((Kt + 1) * Nt);
+        }
         {
             DeviceZoneScopedN("QW_SCALE");
             scale_pass_rt<true>(net::c_w, net::c_scale_w, Kt * Nt);
             PACK((zkml::act::state.kw = zkml::act::state.last));
+        }
+        if (bias) {
+            // the bias (the tile row after the weights) at the exponent of the accumulator, into c_bias: on the pack RISC-V
+            PACK((zkml::act::quantize_bias<fp32_in>(net::c_w, Kt * Nt, Nt, net::c_bias, CAP_BIAS)));
         }
         {
             DeviceZoneScopedN("QW_QUANT");
             quant_pass_rt<false, false, true>(net::c_w, net::c_qw, Kt * Nt, Kt * Nt);
         }
         push_padding(net::c_qw, CAP_QW - Kt * Nt);
-        CircularBuffer(net::c_w).pop_front(CAP_W);
+        if (!bias) {
+            CircularBuffer(net::c_w).pop_front(CAP_W);
+        }
+        // (With a bias the weight buffer is popped in the matmul stage, when the quantized bias is there: the pack RISC-V reads the bias
+        // out of the weight buffer, and the unpack RISC-V, which pops, runs ahead of it.)
     }
 #ifdef PROFILE_KERNEL
     {  // profiling only: how long compute waits for the writer to free the accumulator of the previous layer
@@ -115,10 +160,16 @@ ALWI void run_layer(
     // 2. matmul into the accumulator; the activation sweep folds the integer absmax into LReg7
     {
         DeviceZoneScopedN("MATMUL");
+        // the bias and the skip connection are the start value of the accumulator (the output tiles of the saved activations and of the
+        // layer's own input are in the order of the output: K = N for the latter)
+        const AccInit init{skip, skip == net::skip_input ? cb_in : (skip == net::skip_slot_a ? net::c_skip_a : net::c_skip_b), 0, bias, net::c_bias, net::c_w, CAP_W};
         if (relu) {
-            matmul_stage_rt<true, true>(cb_in, net::c_qw, net::c_acc, Mt, Kt, Nt);
+            matmul_stage_rt<true, true, WIDE>(cb_in, net::c_qw, net::c_acc, Mt, Kt, Nt, init);
         } else {
-            matmul_stage_rt<false, true>(cb_in, net::c_qw, net::c_acc, Mt, Kt, Nt);
+            matmul_stage_rt<false, true, WIDE>(cb_in, net::c_qw, net::c_acc, Mt, Kt, Nt, init);
+        }
+        if (bias) {
+            CircularBuffer(net::c_bias).pop_front(CAP_BIAS);
         }
         push_padding(net::c_acc, CAP_ACC - Mt * Nt);
         CircularBuffer(net::c_qw).pop_front(CAP_QW);
@@ -131,28 +182,34 @@ ALWI void run_layer(
         rebase_front(net::c_acc, l * CAP_ACC);  // the sweep waits for the pages of this layer, not of all layers so far
         const uint32_t cb_out = last ? net::c_out : cb_next;
         const uint32_t pages = last ? out_pages : CAP_ACT;
-        if (Kt <= net::max_float_requant_kt) {
-            // exact in fp32 (K * 127 * 127 <= 2^24): the pipelined float requantizer; the packer applies the ReLU
+        // (the output saved for a later skip connection: the layer has ReLU or no activation)
+        const uint32_t cb_save = save_begin(save);
+        if (!WIDE && !EXTRAS && Kt <= net::max_float_requant_kt) {
+            // exact in fp32 (K * 127 * 127 <= 2^24): the pipelined float requantizer; the packer applies the ReLU. Not in a network with a
+            // bias or a skip connection: their sum can be larger, and with the integer requantizer for every layer the kernels of such a
+            // network have one requantizer, not two (the text of the kernels and the arguments of the layers share one buffer).
             pack_requant_scaler_rt<true, true>(net::c_acc, net::c_scale_out);
-            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes)));
+            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE))));
             if (HAS_SOFTMAX && softmax) {
                 requant_softmax_pass_rt<true>(net::c_acc, cb_out, Mt, Nt);
             } else if (relu) {
-                quant_pass_rt<true, true, true, true>(net::c_acc, cb_out, Mt * Nt, pages);
+                quant_pass_rt<true, true, true, true>(net::c_acc, cb_out, Mt * Nt, pages, 0, cb_save);
             } else {
-                quant_pass_rt<true, false, true, true, true>(net::c_acc, cb_out, Mt * Nt, pages);
+                quant_pass_rt<true, false, true, true, true>(net::c_acc, cb_out, Mt * Nt, pages, 0, cb_save);
             }
         } else {
-            pack_requant_scaler_rt<false, true>(net::c_acc, net::c_scale_out);
-            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes)));
+            pack_requant_scaler_rt<false, true, ACT_MAG>(net::c_acc, net::c_scale_out);
+            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE))));
             if (HAS_SOFTMAX && softmax) {
-                requant_softmax_pass_rt<false>(net::c_acc, cb_out, Mt, Nt);
+                requant_softmax_pass_rt<false, WIDE>(net::c_acc, cb_out, Mt, Nt);
             } else if (relu) {
-                quant_pass_rt<true, true>(net::c_acc, cb_out, Mt * Nt, pages);
+                quant_pass_rt<true, true, false, false, false, WIDE>(net::c_acc, cb_out, Mt * Nt, pages, 0, cb_save);
             } else {
-                quant_pass_rt<true, false, false, false, true>(net::c_acc, cb_out, Mt * Nt, pages);
+                quant_pass_rt<true, false, false, false, true, WIDE>(net::c_acc, cb_out, Mt * Nt, pages, 0, cb_save);  // with the table of the layer, if any
             }
         }
+        save_end(save, Mt * Nt);
+        PACK((zkml::act::note_saved(save)));  // (`select` has moved the exponent to the output of the layer)
         if (!last) {
             push_padding(cb_next, CAP_ACT - Mt * Nt);
         }
@@ -164,7 +221,9 @@ ALWI void run_layer(
 static net::LutCursor lut_cursor;
 
 void kernel_main() {
-    const uint32_t L = get_arg_val<uint32_t>(0);
+    const uint32_t L = net::layers_arg_layers(get_arg_val<uint32_t>(0));
+    const uint32_t save_x = EXTRAS ? net::layers_arg_save_x(get_arg_val<uint32_t>(0)) : 0;  // the quantized input is saved for a skip connection
+    slot_full[0] = slot_full[1] = false;
     const uint32_t Kt0 = net::layer_arg_kt(get_arg_val<uint32_t>(1));
     compute_kernel_hw_startup(net::c_x, net::c_out);
     lut_cursor.reset();
@@ -173,9 +232,11 @@ void kernel_main() {
     // layer 0's input: quantize x into act_a
     {
         DeviceZoneScopedN("QUANT_X");
-        scale_pass_rt<true>(net::c_x, net::c_scale_x, Mt * Kt0);
+        scale_pass_rt<true, ACT_MAG>(net::c_x, net::c_scale_x, Mt * Kt0);
         PACK((zkml::act::state.e = zkml::act::state.last));
-        quant_pass_rt<false, false, true>(net::c_x, net::c_act_a, Mt * Kt0, CAP_ACT);
+        quant_pass_rt<false, false, true, false, false, WIDE>(net::c_x, net::c_act_a, Mt * Kt0, CAP_ACT, 0, save_begin(save_x));
+        save_end(save_x, Mt * Kt0);
+        PACK((zkml::act::note_saved(save_x)));
         push_padding(net::c_act_a, CAP_ACT - Mt * Kt0);
     }
     for (uint32_t l = 0; l < L; l++) {
@@ -184,11 +245,13 @@ void kernel_main() {
         const uint32_t Kt = net::layer_arg_kt(w);
         const uint32_t Nt = net::layer_arg_nt(w);
         const bool relu = net::layer_arg_relu(w);
-        const uint32_t lut_base = lut_cursor.next(net::layer_arg_activation(w));  // the same on the three RISC-Vs; the pack RISC-V uses it
-        const uint32_t lut_count = net::layer_arg_tables(w);
+        const uint32_t lut_base = lut_cursor.next(net::layer_arg_activation(w), WIDE);  // the same on the three RISC-Vs; the pack RISC-V uses it
+        const uint32_t lut_count = net::layer_arg_tables(w, WIDE);
         const bool lut_fixed = net::layer_arg_fixed(w);
         const bool softmax = net::layer_arg_softmax(w);
         const bool odd = (l & 1) != 0;
-        run_layer(l, odd ? net::c_act_b : net::c_act_a, odd ? net::c_act_a : net::c_act_b, Kt, Nt, relu, lut_base, lut_count, lut_fixed, softmax, l + 1 == L);
+        run_layer(
+            l, odd ? net::c_act_b : net::c_act_a, odd ? net::c_act_a : net::c_act_b, Kt, Nt, relu, lut_base, lut_count, lut_fixed, softmax, l + 1 == L,
+            EXTRAS && net::layer_arg_bias(w), EXTRAS ? net::layer_arg_skip(w) : net::skip_none, EXTRAS ? net::layer_arg_save(w) : 0);
     }
 }

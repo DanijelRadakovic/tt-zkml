@@ -22,7 +22,8 @@ std::pair<uint32_t, uint32_t> ExecuteNetworkOperation::grid_of(
         return {attributes.grid_rows, attributes.grid_cols};
     }
     // (the lookup tables themselves are not needed to plan: `network_grid` asks without them)
-    const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut, false);
+    const NetworkPlan plan =
+        NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut, false, attributes.activation_bits, attributes.bias, attributes.skip_from);
     // For tests and benchmarks: ZKML_NETWORK_GRID=RxC is the grid of every call that does not name one, where that grid is possible.
     if (const char* env = std::getenv("ZKML_NETWORK_GRID")) {
         uint32_t rows = 0, cols = 0;
@@ -49,7 +50,8 @@ void ExecuteNetworkOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     TT_FATAL(!attributes.output_memory_config.is_sharded(), "execute_network: sharded output is not supported");
     // Checks the tensors, the dimensions of the chain, the activations and the number of layers.
-    const NetworkPlan plan = NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut);
+    const NetworkPlan plan =
+        NetworkPlan::make(tensor_args.x, tensor_args.weights, attributes.activations, tensor_args.lut, true, attributes.activation_bits, attributes.bias, attributes.skip_from);
     // 0 x 0 lets the operation choose; anything else is 1 .. 16 rows and columns (checked each on its own: a product of two 32-bit
     // numbers can be anything)
     const uint32_t rows = attributes.grid_rows, cols = attributes.grid_cols, most = zkml::network::mc::max_group;
@@ -92,7 +94,9 @@ ExecuteNetworkOperation::spec_return_value_t ExecuteNetworkOperation::compute_ou
     }
     spec_return_value_t specs;
     specs.reserve(3);
-    specs.push_back(spec(ttnn::Shape({m, weights.back().logical_shape()[1]}), DataType::UINT8));  // out
+    specs.push_back(spec(
+        ttnn::Shape({m, weights.back().logical_shape()[1]}),
+        attributes.activation_bits == zkml::network::act_bits_wide ? DataType::UINT16 : DataType::UINT8));  // out
     specs.push_back(spec(
         ttnn::Shape({tt::constants::TILE_HEIGHT * scaler_tiles(layers), tt::constants::TILE_WIDTH}),
         DataType::FLOAT32));                                                                       // scalers

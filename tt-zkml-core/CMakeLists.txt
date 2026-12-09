@@ -202,6 +202,24 @@ target_include_directories(zkml_softmax_trisc_bench PRIVATE ${CMAKE_CURRENT_SOUR
 target_link_libraries(zkml_softmax_trisc_bench PRIVATE TT::Metalium)
 target_compile_definitions(zkml_softmax_trisc_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
 
+# Does the FPU multiply integers of more than 8 bits exactly? See benchmarks/fpu_int10/bench.cpp
+add_executable(zkml_fpu_int10_bench benchmarks/fpu_int10/bench.cpp)
+target_include_directories(zkml_fpu_int10_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_fpu_int10_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_fpu_int10_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# One layer with 10-bit activations made, multiplied and requantized on the device; see benchmarks/act10_layer/bench.cpp
+add_executable(zkml_act10_layer_bench benchmarks/act10_layer/bench.cpp)
+target_include_directories(zkml_act10_layer_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_act10_layer_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_act10_layer_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# Can the FPU's int8 matmul accumulate on a preloaded accumulator tile (for bias and skip connections)? see benchmarks/acc_init/bench.cpp
+add_executable(zkml_acc_init_bench benchmarks/acc_init/bench.cpp)
+target_include_directories(zkml_acc_init_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_acc_init_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_acc_init_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
 # Several cards: what the machine has (benchmarks/multi_card/)
 add_executable(zkml_cards_probe benchmarks/multi_card/probe.cpp)
 target_link_libraries(zkml_cards_probe PRIVATE TT::Metalium)

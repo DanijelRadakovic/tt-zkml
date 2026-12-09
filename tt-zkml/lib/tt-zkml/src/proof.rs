@@ -110,6 +110,7 @@ fn pcs_config(max_log_size: u32, model_log_size: u32) -> PcsConfig {
 
 /// log2 of the rows of the largest weight tensor of `layers`.
 fn model_log_size(layers: &[Layer]) -> u32 {
+    // (the weights; the bias of a layer has out_features rows, never more than its weights)
     layers.iter().map(|l| log_rows(l.in_features as usize * l.out_features as usize)).max().unwrap_or(4)
 }
 
@@ -131,13 +132,25 @@ pub struct ModelCommitment {
     pub dtype: Dtype,
     pub layers: Vec<Layer>,
     pub root: [u8; 32],
+    /// The bits of magnitude of the quantized activations: 7 (the default, not written then), or 10. Part of the model: it decides the
+    /// arithmetic that is proven (`[-127, 127]` or `[-1023, 1023]` for the input of the network and the output of every layer).
+    #[serde(default = "bits_narrow", skip_serializing_if = "is_bits_narrow")]
+    pub activation_bits: u32,
+}
+
+fn bits_narrow() -> u32 {
+    spec::BITS_NARROW
+}
+fn is_bits_narrow(bits: &u32) -> bool {
+    *bits == spec::BITS_NARROW
 }
 
 impl ModelCommitment {
     /// Commits to a model. Needs the weights; the cost is that of committing them once (an FFT and a Merkle tree over the weight tensors).
     pub fn new(model: &ModelFile) -> Result<Self, ProveError> {
         let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
-        Self::from_floats(model.dtype, model.layers.clone(), &weights)
+        let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
+        Self::from_floats_full(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits)
     }
 
     /// One 32-byte identifier of the model: a hash of the proof-system parameters, the dtype, the architecture and the root. Two commitments are the
@@ -154,6 +167,19 @@ impl ModelCommitment {
             }
         }
         hasher.update(&self.root);
+        // (a model without a bias or a skip connection has the id it always had)
+        if self.layers.iter().any(|l| l.bias || l.skip_from.is_some()) {
+            hasher.update(b"bias and skip connections");
+            for l in &self.layers {
+                hasher.update(&(l.bias as u32).to_le_bytes());
+                hasher.update(&l.skip_from.map_or(i32::MIN, |s| s).to_le_bytes());
+            }
+        }
+        // (a model with the default width has the id it always had)
+        if self.activation_bits != spec::BITS_NARROW {
+            hasher.update(b"activation bits");
+            hasher.update(&self.activation_bits.to_le_bytes());
+        }
         hasher.finalize().0
     }
 
@@ -168,7 +194,25 @@ impl ModelCommitment {
 
     /// Commits to weights that are already the floats the device sees.
     pub fn from_floats(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>]) -> Result<Self, ProveError> {
+        Self::from_floats_with(dtype, layers, weights, spec::BITS_NARROW)
+    }
+
+    /// [`ModelCommitment::from_floats`] for a model whose activations have `activation_bits` bits of magnitude (7 or 10).
+    pub fn from_floats_with(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], activation_bits: u32) -> Result<Self, ProveError> {
+        Self::from_floats_full(dtype, layers, weights, &[], activation_bits)
+    }
+
+    /// [`ModelCommitment::from_floats_with`] with the biases (as the device sees them): `biases[l]` for a layer with a bias, empty for
+    /// the others (the slice may be shorter than the layers). The bias of a layer is committed right after its weights.
+    pub fn from_floats_full(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32) -> Result<Self, ProveError> {
         let bad = |s: &str| Err(ProveError::Witness(s.to_string()));
+        let bias_of = |l: usize| biases.get(l).map_or(&[][..], |b| b.as_slice());
+        if layers.iter().enumerate().any(|(l, y)| bias_of(l).len() != if y.bias { y.out_features as usize } else { 0 }) || biases.len() > layers.len() {
+            return bad("the biases do not have the shapes of the layers (one value per output feature of a layer with a bias, none for the others)");
+        }
+        if biases.iter().flatten().any(|v| !v.is_finite()) {
+            return bad("the biases must be finite");
+        }
         if layers.is_empty() || layers.len() != weights.len() {
             return bad("a model needs at least one layer, and one weight tensor per layer");
         }
@@ -180,7 +224,7 @@ impl ModelCommitment {
         }
         // A model that no proof can exist for is refused here, not at the first proof: the layers must chain and respect the limits, and every weight
         // tensor must be quantizable (not made of only tiny non-zero values, and with a quantization shift of at least 1 for every element).
-        spec::validate(&shape_specs(&layers, 1)).map_err(|e| ProveError::Witness(e.to_string()))?;
+        spec::validate(&shape_specs(&layers, 1, activation_bits)).map_err(|e| ProveError::Witness(e.to_string()))?;
         for (l, w) in weights.iter().enumerate() {
             let k = spec::pot_exponent(w.iter().fold(0.0f32, |a, v| a.max(v.abs())));
             let unquantizable = w.iter().any(|&v| {
@@ -195,13 +239,21 @@ impl ModelCommitment {
         let twiddles = twiddles(model_log);
         let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(pcs_config(model_log, model_log), &twiddles);
         let mut tree = scheme.tree_builder();
-        tree.extend_evals(layers.iter().zip(weights).flat_map(|(l, w)| {
-            let log = log_rows(l.in_features as usize * l.out_features as usize);
+        // per layer: the columns of its weights, then (a layer with a bias) the columns of its bias: the order in which the components of
+        // the proofs read them (`Kind::model_ids` over `layout`)
+        tree.extend_evals(layers.iter().zip(weights).enumerate().flat_map(|(l, (y, w))| {
+            let log = log_rows(y.in_features as usize * y.out_features as usize);
             let domain = CanonicCoset::new(log).circle_domain();
-            model_columns(w, 1 << log).into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c))
+            let mut columns = model_columns(w, 1 << log).into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c)).collect_vec();
+            if y.bias {
+                let log = log_rows(y.out_features as usize);
+                let domain = CanonicCoset::new(log).circle_domain();
+                columns.extend(model_columns(bias_of(l), 1 << log).into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c)));
+            }
+            columns
         }).collect_vec());
         tree.commit(&mut Blake2sChannel::default());
-        Ok(Self { dtype, layers, root: scheme.roots()[0].0 })
+        Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits })
     }
 }
 
@@ -218,13 +270,16 @@ pub struct VerifyingKey {
 }
 
 /// The statement's layers with placeholder exponents: the constants and the shapes of the columns do not depend on the exponents.
-fn shape_specs(layers: &[Layer], batch: usize) -> Vec<LayerSpec> {
-    layers.iter().map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko: -1, kw: 0, kx: 0 }).collect()
+fn shape_specs(layers: &[Layer], batch: usize, bits: u32) -> Vec<LayerSpec> {
+    layers
+        .iter()
+        .map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko: -1, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from })
+        .collect()
 }
 
 impl VerifyingKey {
     pub fn new(model: &ModelCommitment, batch: usize) -> Result<Self, ProveError> {
-        let specs = shape_specs(&model.layers, batch);
+        let specs = shape_specs(&model.layers, batch, model.activation_bits);
         spec::validate(&specs).map_err(|e| ProveError::Verification(e.to_string()))?;
         let kinds = layout(&specs);
         check_lookup_budget(&kinds).map_err(ProveError::Verification)?;
@@ -265,12 +320,25 @@ fn components(kinds: &[Kind], lookups: &Lookups, claimed_sums: &[SecureField]) -
 /// float input as the device sees it. The model's weights enter right after, as the root of the first committed tree; the constants follow from the
 /// shapes mixed here.
 fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[i32], input: &[f32]) {
-    let mut words: Vec<u32> = b"tt-zkml proof v5".chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    // (a statement with wide activations has a header of its own: the transcript of the default width is what it always was)
+    let wide = specs.first().is_some_and(|s| s.wide());
+    let header: &[u8; 16] = if wide { b"tt-zkml proof W1" } else { b"tt-zkml proof v5" };
+    let mut words: Vec<u32> = header.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if wide {
+        words.push(specs[0].bits);
+    }
     // the parameters of the proof system are part of what is proven with
     words.extend([POW_BITS, LOG_LAST_LAYER_DEGREE_BOUND, LOG_BLOWUP_FACTOR, N_QUERIES as u32, FOLD_STEP]);
     words.push(specs.len() as u32);
     for s in specs {
         words.extend([s.m as u32, s.k as u32, s.n as u32, s.act.id(), s.act.slope().to_bits(), s.ko as u32, s.kw as u32, s.kx as u32]);
+    }
+    // (a statement without a bias or a skip connection has the transcript it always had)
+    if specs.iter().any(|s| s.bias || s.skip_from.is_some()) {
+        words.extend(b"bias+skip v1    ".chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        for s in specs {
+            words.extend([s.bias as u32, s.skip_from.map_or(i32::MIN, |v| v) as u32]);
+        }
     }
     words.push(output.len() as u32);
     words.extend(output.iter().map(|&v| v as u32));
@@ -401,6 +469,8 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     let fail = |s: &str| Err(ProveError::Verification(s.to_string()));
     // ---- cheap checks first: the statement against the verifier's model ----
     spec::validate(&proof.specs).map_err(|e| ProveError::Verification(e.to_string()))?;
+    // (the exponents of the proof decide the shift of a skip connection, a constant of the constraints: it must be in its range)
+    spec::validate_exponents(&proof.specs).map_err(|e| ProveError::Verification(e.to_string()))?;
     // The statement is about the verifier's model, not the proof's claim: layers, activations and shapes come from the commitment and the key; only
     // the exponents (which the constraints prove to be the largest ones) are taken from the proof.
     let first = &proof.specs[0];
@@ -408,7 +478,11 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     if layers.len() != proof.specs.len()
         || first.m != batch
         || input.len() != first.m * first.k
-        || layers.iter().zip(&proof.specs).any(|(l, s)| l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act)
+        || layers.iter().zip(&proof.specs).any(|(l, s)| {
+            l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act || l.bias != s.bias || l.skip_from != s.skip_from
+        })
+        // the width of the activations is the model's (every layer states it; `validate` made them agree)
+        || first.bits != model.activation_bits
     {
         return fail("the statement is not about this model: the layers, their activations, the batch size or the shapes differ");
     }
@@ -419,7 +493,7 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     }
     let last = proof.specs.last().unwrap();
     // (not `v.abs()`: i32::MIN.abs() overflows, and i32::MIN is -1 in M31)
-    if proof.output.len() != last.m * last.n || proof.output.iter().any(|v| !(-spec::QMAX..=spec::QMAX).contains(v)) {
+    if proof.output.len() != last.m * last.n || proof.output.iter().any(|v| !(-last.qmax()..=last.qmax()).contains(v)) {
         return fail("the public output has the wrong size or values out of range");
     }
     let kinds = layout(&proof.specs);
@@ -815,7 +889,7 @@ mod tests {
             }
         }
         // a softmax over more features than the constraints allow is refused when the model is committed and when a statement names it
-        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax }];
+        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax, bias: false, skip_from: Option::None }];
         assert!(ModelCommitment::from_floats(Dtype::F32, wide, &[vec![0.5; 2 * 1025]]).is_err());
     }
 

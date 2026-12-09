@@ -75,33 +75,55 @@ enum class Activation : uint32_t {
     Gelu = 5,   ///< the tanh approximation
     LeakyReLU = 6,
     /// `exp(x_j) / sum_k exp(x_k)` over the output features of every row of the batch: a table of exp, an integer sum and a division per row.
-    /// At most 1024 output features; the result is in units of 1/128.
+    /// At most 1024 output features; the result is in units of 1/128 (1/1024 with 10-bit activations).
     Softmax = 7,
 };
 
-/// One fully connected layer `y = activation(x @ W)`, `W` of shape `[in_features, out_features]`.
+/// `LayerSpec::skip_from` of a layer without a skip connection.
+constexpr int32_t no_skip = -2;
+
+/// One fully connected layer `y = activation(x @ W + b + skip)`, `W` of shape `[in_features, out_features]`.
 struct LayerSpec {
     uint32_t in_features = 0;
     uint32_t out_features = 0;
     Activation activation = Activation::None;
     /// The slope of a leaky ReLU, in [0, 1]; ignored for the other activations.
     float leaky_slope = 0.01f;
+    /// The layer has a bias `b` of `out_features` values (`Model::load_parameters`). It is quantized at the scale of the accumulator and
+    /// added before the requantization and the activation. Supported while it is below 2^23 at that scale (a bias far larger than
+    /// anything `x @ W` can be is not; `forward` throws then).
+    bool bias = false;
+    /// A skip connection: the output of layer `skip_from` (after its activation; -1: the input of the network) is added to `x @ W + b`,
+    /// before this layer's activation. `no_skip`: none. The layer must be an earlier one with as many output features as this layer.
+    /// A residual block `y = relu(F(x) + x)` is a ReLU layer with the skip; `y = F(x) + x` a layer without activation. Limits: a layer
+    /// that is added by a layer other than the next one may have ReLU or no activation only; at most two such outputs are kept at a
+    /// time; and the added values must not be finer than the accumulator (with weights below 1 they are not; `forward` throws
+    /// otherwise).
+    int32_t skip_from = no_skip;
 };
 
 /// A chain of quantized fully connected layers executed as one device program (`zkml::prim::execute_network`).
 class Model {
 public:
     /// The layers must chain (`in_features` of a layer is `out_features` of the previous one); all sizes are multiples of 32.
-    Model(Device& device, std::vector<LayerSpec> layers, DataType dtype = DataType::BFloat16);
+    ///
+    /// `activation_bits`: the bits of magnitude of the quantized activations, 7 (the default) or 10. With 10 the input of the network and
+    /// the output of every layer are quantized to [-1023, 1023] instead of [-127, 127] (the weights stay at [-127, 127]): 8 times finer
+    /// steps, which deep networks and networks with a wide range of values need; at the price of twice the device memory for the
+    /// activations and 4 KB per table of a table activation (16 times the 7-bit tables), and a softmax that is not as fast. At most 2048
+    /// inputs per layer. Sigmoid, tanh and softmax results are then in units of 1/1024. `Trace::output16` holds the output.
+    Model(Device& device, std::vector<LayerSpec> layers, DataType dtype = DataType::BFloat16, uint32_t activation_bits = 7);
     ~Model();
     Model(Model&&) noexcept;
     Model& operator=(Model&&) noexcept;
 
     const std::vector<LayerSpec>& layers() const { return layers_; }
     DataType dtype() const { return dtype_; }
+    uint32_t activation_bits() const { return activation_bits_; }
 
-    /// Copies the weights to the device: `weights[l]` is `[in_features, out_features]` row-major, for every layer.
-    void load_parameters(const std::vector<std::vector<float>>& weights);
+    /// Copies the weights to the device: `weights[l]` is `[in_features, out_features]` row-major, for every layer. `biases[l]` is the
+    /// bias of layer l (`out_features` values) if the layer has one and empty otherwise; `biases` may be left out if no layer has one.
+    void load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases = {});
 
     /// Runs the network on `x` (`[batch, in_features]` row-major, `batch` a multiple of 32) and returns the trace. The exponent of the output
     /// (`Trace::output_exponent`) follows from the scalers and the activations.
@@ -125,6 +147,7 @@ public:
     /// for `[batch, N_last]` bytes, `acc[l]` for `[batch, N_l]` words, `scaler_w` and `scaler_out` for one float per layer.
     struct TraceDest {
         uint8_t* output = nullptr;
+        uint16_t* output16 = nullptr;  ///< with 10-bit activations instead of `output`: room for `[batch, N_last]` 16-bit values
         std::vector<uint32_t*> acc;
         float* scaler_w = nullptr;
         float* scaler_out = nullptr;
@@ -137,7 +160,9 @@ private:
     std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
     std::vector<LayerSpec> layers_;
     DataType dtype_;
-    std::vector<ttnn::Tensor> weights_;
+    uint32_t activation_bits_ = 7;
+    std::vector<ttnn::Tensor> weights_;      // a layer with a bias: [in + 32, out], the bias in the row after the weights
+    std::vector<std::vector<uint32_t>> bias_bits_;  // per layer: the bits of its bias as the device sees it (for the range check of a run)
     std::vector<ttnn::Tensor> lut_;  // the lookup tables of the table activations: empty, or one tensor
 };
 
@@ -157,7 +182,7 @@ public:
     const std::vector<LayerSpec>& layers() const { return models_.front().layers(); }
 
     /// Copies the weights to every device.
-    void load_parameters(const std::vector<std::vector<float>>& weights);
+    void load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases = {});
 
     /// One forward pass per input (`[batch, in_features]` row-major each, the same `batch` for all): input i runs on device
     /// `i % devices()`, `devices()` inputs at a time. Returns the traces in the order of the inputs.

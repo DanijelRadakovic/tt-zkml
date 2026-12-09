@@ -191,10 +191,10 @@ fn example(a: ExampleArgs) -> Result<(), String> {
     let mut weights = Vec::new();
     for l in 0..n_layers {
         let (i, o) = (a.dims[l], a.dims[l + 1]);
-        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)? });
+        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)?, bias: false, skip_from: Option::None });
         weights.push((0..i as usize * o as usize).map(|_| rng.next(-1.0, 1.0)).collect());
     }
-    modelfile::save_model(&a.out, &ModelFile { dtype, layers, weights })?;
+    modelfile::save_model(&a.out, &ModelFile { dtype, layers, weights, activation_bits: 7, biases: Vec::new() })?;
     let x: Vec<f32> = (0..a.batch as usize * a.dims[0] as usize).map(|_| rng.next(-2.0, 2.0)).collect();
     modelfile::write_f32(&a.out.join("input.f32"), &x)?;
     println!("wrote {} ({} layers, dims {:?}, {}) and input.f32 ({} x {})", a.out.display(), n_layers, a.dims, a.dtype, a.batch, a.dims[0]);

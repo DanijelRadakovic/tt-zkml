@@ -771,3 +771,56 @@ Changes of 2026-12-05, after the rounds above, checked as described but not by a
 * A verifier's bound on a hostile statement is 16 times the 64 layers the audits of the circuit assumed (the rows are bounded by the
   lookup budget, each tensor by `2^24` elements). The dequantized output of the 1024-layer test network is inf (its float values leave the
   range of an f32); the test compares it bit for bit.
+
+## 17. Round 9: bias, skip connections and 10-bit activations
+
+The three additions after round 8 (the bias of a layer, `Kind::Bias`; skip connections, `Kind::Matmul { skip }`; activations of 10 bits,
+`QWide`, `SmWide`, the wide tables) were reviewed on 2026-12-09 by three independent reviewers, one per addition, with the rule of the
+earlier rounds: a finding counts only with a running test. The reviewers could not edit `src/`, so no mutation testing was done in this
+round. Their tests are `tests/r9_bias.rs` (12), `tests/r9_skip.rs` (10) and `tests/r9_wide.rs` (7).
+
+### 17.1 Result
+
+**No soundness finding and no verifier panic.** One completeness bug of the prover, fixed; five limits that are narrower than documented,
+left as they are (every one is refused by prover and verifier, nothing false is accepted).
+
+| Id | Severity | What | State |
+|---|---|---|---|
+| R9W-1 (= C3 of the skip review) | medium, completeness | An honest layer with 10-bit activations and the largest right shift, 18, had no proof: the bound check `1023 * 2^18 -+ acc` needs limbs up to about `2^29`, which the constraints allow (digits up to 254) and `spec.rs` counts on, but the witness generator wrote base-128 digits only (below `2^28`). Reached by K > 1032 at full scale, or by a skip connection with a shift of 17 or 18 at any K. Found by two reviewers independently. | Fixed: `limbs` in `air/trace.rs` writes digits up to 254. `r9w1_*` in `r9_wide.rs`, `c3_*` in `r9_skip.rs` (they failed before the fix). |
+| C1, R9W-2 | low, completeness | A skip shift inside the documented `0..=20` can need a requantization shift above the maximum: with 10-bit activations a source at full scale and `d >= 19` (the largest right shift is 18), with 7 bits `d = 20` with `|a| = 127` and a dot product of the same sign. | Open. Refused. The usable shift is 18 (wide) and 19 to 20 (narrow). |
+| R9-B2 | info, completeness | The margin "no honest layer needs a larger shift" does not count the bias: K at its maximum, everything saturated and a bias of `2^22` units needs shift 21 (7 bits) or 19 (10 bits). | Open. Refused. |
+| C2, R9-B3 | info, completeness | An all-zero input (`kx = 127`) has no proof when the first layer has a bias (even a zero one) or when a skip connection spans two layers: the derived exponent leaves its range. | Open. Refused. |
+| R9-B1 | low | A bias that rounds to exactly `±2^23` (a tie) is proven; the documented limit and the device's host check are `< 2^23`. The rounding is correct. | Open: the proof system accepts one value more than the device runs. |
+
+### 17.2 What the reviewers established
+
+* **Bias.** Every column of a bias row is pinned (sign bit, limbs, the shift by the power-of-two lookup, `n2 - 1 - qa >= 0` keeps the
+  rounding in the integers); the row equals the committed float of its row; padding rows yield nothing; `tag_b` is disjoint from the
+  other tags; eight forgeries of what a matmul row reads (the next column's bias, another layer's, none, doubled, negated, off by one, one
+  batch row different) are each rejected by the lookup alone; a layer without a bias cannot add one; the flag is in the model's id and the
+  transcript. The `clamp(-1000, 1000)` of `layout` is never active on a proof: `validate` and `validate_exponents` run first, and about
+  80 hostile rewrites of the exponents are refused without a panic.
+* **Skip connections.** The added activation is element `(i, j)` of the right tensor: forgeries with consistent later layers (zeros, the
+  next column, the next batch row, negated, off by one, another layer's output, the layer's own input, the value in front of a table
+  activation or of a softmax, a fractional field element) are all rejected, for the sources tanh, softmax, ReLU and the input, with two
+  readers of one source, at 7 and at 10 bits. The multiplicities are exactly the next layer's `n` plus the readers. The shift comes from
+  the verifier's side: a proof built with the clamped shift for `d = -2` or `d = 27` is refused. Hostile sources (`s < -1`, `s >= l`, a
+  width that does not match) are refused. Wrap-around: the worst sum of dot product, bias limbs and `1023 * 2^20` plus the bound on
+  `|acc|` stays below p (about 3.7 million of margin).
+* **10-bit activations.** `QWide` keeps the quantization of the input in the integers; the requantization bounds `out`, and in the left
+  shifts `acc`, to 1023 by limb pairs; `K <= 2048` is enforced by the verifier before anything else; a wide layer cannot read a narrow
+  table (one table per activation, built with the one width of the network); every entry of the wide tables is within 1023; in the wide
+  softmax the sum is bounded by the constraints (at most 1024 looked-up entries of at most 4096) and the division stays in the integers.
+  Other widths than 7 and 10, mixed widths and proofs for the other width are refused without a panic.
+
+### 17.3 Test gaps found, and left open
+
+* The bias and skip forgeries of `tests/residual.rs` break a row constraint, so they stop in the prover; before this round no whole-proof
+  test had the bias lookup or the skip lookup as the only reason for a rejection (the `r9` files add those).
+* `tests/forgery_fuzz.rs` generates no network with a bias, a skip connection or 10-bit activations.
+* `tests/row_exhaustive.rs` has its own limb helper (digits up to 254), which is why it accepted the honest rows that the prover could
+  not build (R9W-1). Its bias rows use one exponent.
+* The flag `bias` in the transcript is redundant with the comparison against the model: no test notices its removal.
+* Not reviewed: the device side (that its exponents after sigmoid, tanh and softmax and for zero layers are those of `exponents()`, the
+  bf16 rounding of the bias), `gen_activation_tables.py`, `modelfile.rs`; no mutation testing of the three additions beyond that of the
+  row tests; the cost of a verifier for 1024 layers with many skip connections (quadratic in the layers by reading, not measured).

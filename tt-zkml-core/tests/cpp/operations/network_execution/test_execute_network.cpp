@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -415,6 +416,551 @@ TEST_F(ExecuteNetwork, TooManyLayers) {
         ws.push_back(to_device(uniform(K * K, 10 + l, -1.f, 1.f), K, K));
     }
     EXPECT_ANY_THROW(zkml::prim::execute_network(tx, ws, Activation::ReLU));
+}
+
+// The 10-bit option: activations in [-1023, 1023] (16-bit tiles on the device), weights in [-127, 127] as always. A reference of its own,
+// the same arithmetic in 64-bit integers: quantize x to Q = 1023 and every weight tensor to Q = 127 with the largest power-of-two scale,
+// acc = qx @ qw exactly, then (ReLU and) requantize with the largest k with max |raw acc| * 2^k <= 1023, round half to even. Compared:
+// every scaler, every accumulator of every layer, every output.
+// `bits`: 7 or 10, the bits of magnitude of the activations. `bias`: per layer, 1 for a bias (uniform in +-`bias_range`; the other 31 rows
+// of its tile row are filled with other numbers, which must be ignored); `skip_from`: per layer, the layer whose output is added.
+// Returns the number of differences; `unsupported` (if given) is set when a bias or a skip connection is outside the supported range
+// (then nothing is compared).
+struct NetExtras {
+    std::vector<uint32_t> bias;
+    std::vector<int32_t> skip_from;
+    float bias_range = 1.0f;
+    bool* unsupported = nullptr;
+};
+static size_t run_net(
+    uint32_t bits, MeshDevice* dev, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
+    float lo = -1.f, float hi = 1.f, std::optional<zkml::prim::NetworkGrid> grid = std::nullopt, const std::vector<float>& slopes = {}, const NetExtras& extras = {});
+static size_t run_wide(
+    MeshDevice* dev, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed, float lo = -1.f,
+    float hi = 1.f, std::optional<zkml::prim::NetworkGrid> grid = std::nullopt, const std::vector<float>& slopes = {}) {
+    return run_net(10, dev, dtype, M, K0, Ns, acts, seed, lo, hi, grid, slopes);
+}
+static size_t run_net(
+    uint32_t bits, MeshDevice* dev, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
+    float lo, float hi, std::optional<zkml::prim::NetworkGrid> grid, const std::vector<float>& slopes, const NetExtras& extras) {
+    const bool wide = bits == 10;
+    const int64_t Q = (int64_t{1} << bits) - 1;
+    auto has_bias = [&](size_t l) { return l < extras.bias.size() && extras.bias[l] != 0; };
+    auto skip_of = [&](size_t l) { return l < extras.skip_from.size() ? extras.skip_from[l] : zkml::prim::no_skip; };
+    std::vector<std::vector<float>> biases(Ns.size());
+    auto to_dev = [&](const std::vector<float>& v, uint32_t h, uint32_t w) {
+        return Tensor::from_vector(v, tt::tt_metal::TensorSpec(Shape({h, w}), tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{})), dev);
+    };
+    auto fmt = [&](std::vector<float> v) { return dtype == DataType::BFLOAT16 ? round_bf16(v) : v; };
+    const std::vector<float> x = fmt(uniform(static_cast<size_t>(M) * K0, seed, lo, hi));
+    std::vector<std::vector<float>> ws;
+    std::vector<Tensor> tws;
+    uint32_t K = K0;
+    for (size_t l = 0; l < Ns.size(); l++) {
+        ws.push_back(fmt(uniform(static_cast<size_t>(K) * Ns[l], seed + 11 * static_cast<uint32_t>(l + 1), -1.f, 1.f)));
+        if (has_bias(l)) {
+            // [K + 32, N]: the weights, the bias, and 31 rows the operation must not read
+            biases[l] = fmt(uniform(Ns[l], seed + 1000 + static_cast<uint32_t>(l), -extras.bias_range, extras.bias_range));
+            std::vector<float> with = ws.back();
+            with.insert(with.end(), biases[l].begin(), biases[l].end());
+            const auto junk = fmt(uniform(31 * static_cast<size_t>(Ns[l]), seed + 2000 + static_cast<uint32_t>(l), -100.f, 100.f));
+            with.insert(with.end(), junk.begin(), junk.end());
+            tws.push_back(to_dev(with, K + 32, Ns[l]));
+        } else {
+            tws.push_back(to_dev(ws.back(), K, Ns[l]));
+        }
+        K = Ns[l];
+    }
+    const auto r = zkml::prim::execute_network(
+        to_dev(x, M, K0), tws, acts, std::nullopt, slopes, std::nullopt, grid.value_or(zkml::prim::NetworkGrid{1, 1}), bits, extras.bias, extras.skip_from);
+    EXPECT_EQ(r.activation_bits, bits);
+    EXPECT_EQ(r.out.dtype(), wide ? DataType::UINT16 : DataType::UINT8);
+
+    size_t bad = 0;
+    const std::vector<float> scalers = r.scaler_values();
+    const auto accs = r.acc_raw_all();
+    const int32_t kx = zkml::reference::pot_k(zkml::reference::absmax(x), bits + 1);
+    bad += scalers[0] != std::ldexp(1.0f, kx);
+    std::vector<int32_t> q = zkml::reference::pot_quantize(x, kx, bits + 1);
+    int64_t e = kx;  // the exponent of the activations: selects the table of a table activation
+    // the outputs of the layers and their exponents, for the skip connections (index 0: the input of the network)
+    std::vector<std::vector<int32_t>> outs = {q};
+    std::vector<int64_t> out_e = {e};
+    if (extras.unsupported != nullptr) {
+        *extras.unsupported = false;
+    }
+    K = K0;
+    for (size_t l = 0; l < Ns.size(); l++) {
+        const uint32_t N = Ns[l];
+        const int32_t kw = zkml::reference::pot_k(zkml::reference::absmax(ws[l]), 8);
+        const auto qw = zkml::reference::pot_quantize(ws[l], kw, 8);
+        bad += scalers[1 + l] != std::ldexp(1.0f, kw);
+        std::vector<int64_t> acc(static_cast<size_t>(M) * N, 0);
+        for (uint32_t i = 0; i < M; i++) {
+            for (uint32_t k = 0; k < K; k++) {
+                const int64_t a = q[i * K + k];
+                for (uint32_t j = 0; j < N; j++) {
+                    acc[i * N + j] += a * qw[k * N + j];
+                }
+            }
+        }
+        // the bias and the skip connection: the start value of the accumulator, at its exponent e + kw
+        if (has_bias(l)) {
+            for (uint32_t j = 0; j < N; j++) {
+                uint32_t fbits;
+                std::memcpy(&fbits, &biases[l][j], 4);
+                const int64_t bq = zkml::network::quantize_float_bits(fbits, static_cast<int32_t>(e + kw));
+                if (std::llabs(bq) >= (int64_t{1} << zkml::network::bias_magnitude_bits) && extras.unsupported != nullptr) {
+                    *extras.unsupported = true;
+                }
+                for (uint32_t i = 0; i < M; i++) {
+                    acc[i * N + j] += bq;
+                }
+            }
+        }
+        if (skip_of(l) != zkml::prim::no_skip) {
+            const auto& src = outs[skip_of(l) + 1];
+            const int64_t d = e + kw - out_e[skip_of(l) + 1];
+            if ((d < 0 || d > zkml::network::max_skip_shift) && extras.unsupported != nullptr) {
+                *extras.unsupported = true;
+            }
+            for (size_t i = 0; i < acc.size(); i++) {
+                acc[i] += static_cast<int64_t>(src[i]) * (int64_t{1} << std::clamp<int64_t>(d, 0, zkml::network::max_skip_shift));
+            }
+        }
+        if (extras.unsupported != nullptr && *extras.unsupported) {
+            return 0;
+        }
+        int64_t A = 0;
+        size_t bad_acc = 0;
+        for (size_t i = 0; i < acc.size(); i++) {
+            A = std::max<int64_t>(A, std::llabs(acc[i]));
+            const uint32_t w = accs[l][i];
+            const int64_t got = (w >> 31) ? -static_cast<int64_t>(w & 0x7FFFFFFFu) : static_cast<int64_t>(w);
+            if (got != acc[i] && bad_acc++ < 4 && std::getenv("NET_DEBUG") != nullptr) {
+                std::printf("DBG layer %zu acc[%zu] (row %zu col %zu): device %lld, reference %lld, difference %lld, e %lld kw %d, added value %d, d %lld\n", l, i, i / N, i % N, (long long)got,
+                            (long long)acc[i], (long long)(got - acc[i]), (long long)e, kw, skip_of(l) != zkml::prim::no_skip ? outs[skip_of(l) + 1][i] : 0,
+                            skip_of(l) != zkml::prim::no_skip ? (long long)(e + kw - out_e[skip_of(l) + 1]) : -1ll);
+            }
+        }
+        if (std::getenv("NET_DEBUG") != nullptr) {
+            std::printf("DBG layer %zu: %zu of %zu accumulators differ\n", l, bad_acc, acc.size());
+            if (bad_acc != 0 && has_bias(l) && l == 0) {
+                // the bias the device used (row 0) against the quantized biases: which column's bias is it?
+                for (uint32_t j = 0; j < N; j++) {
+                    const uint32_t w = accs[l][j];
+                    const int64_t got = (w >> 31) ? -static_cast<int64_t>(w & 0x7FFFFFFFu) : static_cast<int64_t>(w);
+                    uint32_t fb;
+                    std::memcpy(&fb, &biases[l][j], 4);
+                    const int64_t bq = zkml::network::quantize_float_bits(fb, static_cast<int32_t>(e + kw));
+                    const int64_t used = got - (acc[j] - bq);
+                    int match = -1;
+                    for (uint32_t c = 0; c < N; c++) {
+                        std::memcpy(&fb, &biases[l][c], 4);
+                        if (zkml::network::quantize_float_bits(fb, static_cast<int32_t>(e + kw)) == used) {
+                            match = static_cast<int>(c);
+                        }
+                    }
+                    std::printf("DBGB col %u: bias %lld (float %g), device used %lld = the bias of column %d\n", j, (long long)bq, biases[l][j], (long long)used, match);
+                }
+            }
+        }
+        bad += bad_acc;
+        int32_t ko = 127;
+        if (A != 0) {
+            ko = 0;
+            while (ko > -40 && (A >> -ko) > Q) {  // floor(A * 2^ko) <= Q ...
+                ko--;
+            }
+            while (ko < 0 && ((A >> -ko) == Q) && (A & ((int64_t{1} << -ko) - 1)) != 0) {  // ... and not a fraction above it
+                ko--;
+            }
+            while (ko >= 0 && (A << (ko + 1)) <= Q) {
+                ko++;
+            }
+        }
+        bad += scalers[1 + Ns.size() + l] != std::ldexp(1.0f, ko);
+        q.assign(acc.size(), 0);
+        for (size_t i = 0; i < acc.size(); i++) {
+            const int64_t v = acts[l] == Activation::ReLU ? std::max<int64_t>(acc[i], 0) : acc[i];
+            const int64_t mag = std::llabs(v);
+            int64_t m;
+            if (ko >= 0) {
+                m = mag << ko;
+            } else {
+                const int s = -ko;
+                m = (mag + (int64_t{1} << (s - 1)) - 1 + ((mag >> s) & 1)) >> s;
+            }
+            q[i] = static_cast<int32_t>(v < 0 ? -m : m);
+        }
+        e += kw + ko;
+        if (const auto lut = zkml::prim::lut_of(acts[l]); lut && *lut != zkml::activation::Lut::Softmax) {
+            const float slope = l < slopes.size() ? slopes[l] : 0.f;
+            if (wide) {
+                const auto t = zkml::activation::table_wide(*lut, zkml::activation::exponent_index_wide(e), slope);
+                for (auto& v : q) {
+                    v = t[v + 1023];
+                }
+            } else {
+                const auto t = zkml::activation::table(*lut, zkml::activation::exponent_index(e), slope);
+                for (auto& v : q) {
+                    v = t[v + 127];
+                }
+            }
+            if (zkml::activation::has_fixed_exponent(*lut)) {
+                e = bits;
+            }
+        } else if (acts[l] == Activation::Softmax) {
+            for (uint32_t i = 0; i < M; i++) {
+                const auto o = wide ? zkml::activation::softmax_row_wide(&q[i * N], N, zkml::activation::softmax_exponent_index_wide(e))
+                                    : zkml::activation::softmax_row(&q[i * N], N, zkml::activation::softmax_exponent_index(e));
+                std::copy(o.begin(), o.end(), q.begin() + i * N);
+            }
+            e = bits;
+        }
+        outs.push_back(q);
+        out_e.push_back(e);
+        K = N;
+    }
+    const auto out = r.output_values();
+    EXPECT_EQ(out.size(), q.size());
+    int32_t largest = 0;
+    size_t bad_out = 0;
+    for (size_t i = 0; i < out.size() && i < q.size(); i++) {
+        if (out[i] != q[i] && bad_out++ < 12 && std::getenv("NET_DEBUG") != nullptr) {
+            std::printf("DBGO out[%zu] (row %zu col %zu): device %d, reference %d\n", i, i / Ns.back(), i % Ns.back(), out[i], q[i]);
+        }
+        largest = std::max(largest, std::abs(q[i]));
+    }
+    if (std::getenv("NET_DEBUG") != nullptr && bad_out != 0) {
+        std::set<size_t> rows;
+        for (size_t i = 0; i < out.size() && i < q.size(); i++) {
+            if (out[i] != q[i]) {
+                rows.insert(i / Ns.back());
+            }
+        }
+        std::printf("DBGO %zu outputs differ, in rows:", bad_out);
+        for (const size_t r : rows) {
+            std::printf(" %zu", r);
+        }
+        std::printf("\n");
+    }
+    bad += bad_out;
+    EXPECT_LE(largest, Q);
+    return bad;
+}
+
+TEST_F(ExecuteNetwork, WideActivations) {
+    using A = Activation;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32}, {A::None}, 1), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {64}, {A::ReLU}, 2), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {128, 64, 32}, {A::ReLU, A::ReLU, A::None}, 3), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 96, {160, 32, 64, 96}, {A::None, A::ReLU, A::None, A::ReLU}, 4), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 128, 256, {256, 32}, {A::ReLU, A::None}, 5), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 2048, {32, 32}, {A::ReLU, A::None}, 6), 0u);     // a wide layer
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32, 32}, {A::ReLU, A::None}, 7, 0.f, 1e-3f), 0u);  // small values: large scales
+    std::vector<Activation> deep(40, A::ReLU);
+    deep.back() = A::None;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, std::vector<uint32_t>(40, 64), deep, 8), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 64, 64, {128, 64, 32}, {A::ReLU, A::ReLU, A::None}, 9), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 32, 512, {64, 32}, {A::None, A::ReLU}, 10), 0u);
+}
+
+// Bias: a layer's accumulator starts at its bias, quantized at the accumulator's exponent. One and several layers, both widths of the
+// activations, fp32 and bf16, with ReLU, without, with table activations and a softmax, layers wider than one tile, small and large biases.
+TEST_F(ExecuteNetwork, Bias) {
+    using A = Activation;
+    for (const uint32_t bits : {7u, 10u}) {
+        SCOPED_TRACE("bits " + std::to_string(bits));
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 32, 32, {32}, {A::None}, 301, -1.f, 1.f, std::nullopt, {}, {{1}, {}}), 0u);
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 64, 64, {96, 64, 32}, {A::ReLU, A::ReLU, A::None}, 302, -1.f, 1.f, std::nullopt, {}, {{1, 1, 1}, {}}), 0u);
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 32, 64, {160, 32, 64}, {A::None, A::ReLU, A::None}, 303, -1.f, 1.f, std::nullopt, {}, {{0, 1, 0}, {}}), 0u);
+        EXPECT_EQ(run_net(bits, dev(), DataType::BFLOAT16, 96, 128, {256, 128}, {A::ReLU, A::None}, 304, -2.f, 2.f, std::nullopt, {}, {{1, 1}, {}, 4.0f}), 0u);
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 32, 64, {64, 64}, {A::ReLU, A::None}, 305, -1.f, 1.f, std::nullopt, {}, {{1, 1}, {}, 1e-4f}), 0u);
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 32, 64, {64, 64}, {A::ReLU, A::None}, 306, -1.f, 1.f, std::nullopt, {}, {{1, 1}, {}, 30.0f}), 0u);
+        EXPECT_EQ(
+            run_net(bits, dev(), DataType::FLOAT32, 32, 64, {64, 96, 32, 64}, {A::Gelu, A::Tanh, A::LeakyReLU, A::Softmax}, 307, -1.f, 1.f, std::nullopt, {0, 0, 0.2f},
+                    {{1, 1, 1, 1}, {}}),
+            0u);
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 32, 1088, {64, 32}, {A::ReLU, A::None}, 308, -1.f, 1.f, std::nullopt, {}, {{1, 1}, {}}), 0u);
+        std::vector<Activation> deep(24, A::ReLU);
+        deep.back() = A::None;
+        EXPECT_EQ(run_net(bits, dev(), DataType::FLOAT32, 32, 64, std::vector<uint32_t>(24, 64), deep, 309, -1.f, 1.f, std::nullopt, {}, {std::vector<uint32_t>(24, 1), {}}), 0u);
+    }
+}
+
+// Skip connections: a layer adds the output of an earlier layer (or the input of the network) to its accumulator, shifted to the
+// accumulator's exponent. The layer's own input (no saved copy), an earlier layer (a saved copy, two alive at a time), the input of the
+// network; with and without a bias; residual blocks in the style of ResNet (the sum goes through a ReLU) and of ResMLP (it does not).
+static size_t run_skip(
+    uint32_t bits, MeshDevice* dev, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
+    const std::vector<uint32_t>& bias, const std::vector<int32_t>& skip, std::optional<zkml::prim::NetworkGrid> grid = std::nullopt, const std::vector<float>& slopes = {}) {
+    bool unsupported = false;
+    const size_t bad = run_net(bits, dev, dtype, M, K0, Ns, acts, seed, -1.f, 1.f, grid, slopes, {bias, skip, 1.0f, &unsupported});
+    EXPECT_FALSE(unsupported) << "the test data is outside the supported range: nothing was compared";
+    return bad;
+}
+
+TEST_F(ExecuteNetwork, SkipConnections) {
+    using A = Activation;
+    const int32_t no = zkml::prim::no_skip;
+    for (const uint32_t bits : {7u, 10u}) {
+        SCOPED_TRACE("bits " + std::to_string(bits));
+        // a layer adds its own input (layer 0: the input of the network)
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 32, 64, {64}, {A::None}, 401, {}, {-1}), 0u);
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 64, 96, {96, 96, 32}, {A::ReLU, A::ReLU, A::None}, 402, {}, {no, 0, no}), 0u);
+        // two residual blocks, ReLU after the sum (ResNet): layers 2 and 4 add the outputs of layers 0 and 2
+        EXPECT_EQ(
+            run_skip(bits, dev(), DataType::FLOAT32, 32, 64, {64, 64, 64, 64, 64, 32}, {A::ReLU, A::ReLU, A::ReLU, A::ReLU, A::ReLU, A::None}, 403, {},
+                     {no, no, 0, no, 2, no}),
+            0u);
+        // the same with a bias on every layer, bf16, three tile rows
+        EXPECT_EQ(
+            run_skip(bits, dev(), DataType::BFLOAT16, 96, 64, {128, 128, 128, 128, 128, 32}, {A::ReLU, A::ReLU, A::ReLU, A::ReLU, A::ReLU, A::None}, 404,
+                     {1, 1, 1, 1, 1, 1}, {no, no, 0, no, 2, no}),
+            0u);
+        // no activation after the sum (ResMLP), a gelu inside the block, the input of the network as a source, a softmax at the end
+        EXPECT_EQ(
+            run_skip(bits, dev(), DataType::FLOAT32, 32, 64, {64, 64, 128, 64, 64}, {A::None, A::None, A::Gelu, A::None, A::Softmax}, 405, {1, 1, 1, 1, 1},
+                     {no, -1, no, 1, no}),
+            0u);
+        // a source that two layers add, and two saved copies alive at once
+        EXPECT_EQ(
+            run_skip(bits, dev(), DataType::FLOAT32, 32, 32, {32, 32, 32, 32, 32}, {A::ReLU, A::None, A::ReLU, A::None, A::None}, 406, {0, 1, 0, 1, 0},
+                     {no, no, 0, 1, 0}),
+            0u);
+        // a layer wider than one DST block, more tile rows
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 128, 256, {256, 256, 256}, {A::ReLU, A::None, A::ReLU}, 407, {1, 0, 1}, {-1, no, 0}), 0u);
+    }
+}
+
+// Bias and skip connections on grids of cores: the same results as the reference (which is what one core gives).
+TEST_F(ExecuteNetwork, BiasAndSkipConnectionsOnAGrid) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    const int32_t no = zkml::prim::no_skip;
+    for (const uint32_t bits : {7u, 10u}) {
+        SCOPED_TRACE("bits " + std::to_string(bits));
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 64, 64, {64}, {A::None}, 501, {1}, {}, G{2, 1}), 0u);
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 32, 64, {64}, {A::ReLU}, 502, {1}, {-1}, G{1, 2}), 0u);
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 64, 128, {128, 64, 128}, {A::ReLU, A::ReLU, A::None}, 503, {1, 1, 1}, {}, G{2, 2}), 0u);
+        // residual blocks: batch split, column split, both
+        const std::vector<uint32_t> Ns = {128, 128, 128, 128, 128, 64};
+        const std::vector<A> acts = {A::ReLU, A::ReLU, A::ReLU, A::ReLU, A::ReLU, A::None};
+        const std::vector<int32_t> skip = {no, no, 0, no, 2, no};
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 128, 128, Ns, acts, 504, {}, skip, G{4, 1}), 0u);
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 32, 128, Ns, acts, 505, {1, 1, 1, 1, 1, 1}, skip, G{1, 2}), 0u);
+        EXPECT_EQ(run_skip(bits, dev(), DataType::BFLOAT16, 128, 128, Ns, acts, 506, {1, 1, 1, 1, 1, 1}, skip, G{4, 2}), 0u);
+        // the input of the network as a source, a layer's own input, a gelu inside, a softmax at the end; three tiles per slice
+        EXPECT_EQ(
+            run_skip(bits, dev(), DataType::FLOAT32, 96, 96, {96, 96, 192, 96, 96}, {A::None, A::None, A::Gelu, A::None, A::Softmax}, 507, {1, 1, 1, 1, 1},
+                     {no, -1, no, 1, 3}, G{3, 1}),
+            0u);
+        EXPECT_EQ(
+            run_skip(bits, dev(), DataType::FLOAT32, 64, 128, {128, 128, 256, 128, 128}, {A::None, A::None, A::Gelu, A::None, A::None}, 508, {1, 0, 1, 1, 0},
+                     {no, -1, no, 1, 3}, G{2, 4}),
+            0u);
+        // a deep chain of residual blocks with biases
+        std::vector<uint32_t> deepN(24, 64);
+        std::vector<A> deepA(24, A::ReLU);
+        std::vector<int32_t> deepS(24, no);
+        for (int l = 2; l < 24; l += 2) {
+            deepS[l] = l - 2;
+        }
+        deepA.back() = A::None;
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 64, 64, deepN, deepA, 509, std::vector<uint32_t>(24, 1), deepS, G{2, 2}), 0u);
+        EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 64, 64, deepN, deepA, 509, std::vector<uint32_t>(24, 1), deepS, G{1, 1}), 0u);
+    }
+}
+
+// What a skip connection cannot be is refused.
+TEST_F(ExecuteNetwork, SkipConnectionLimits) {
+    using A = Activation;
+    const int32_t no = zkml::prim::no_skip;
+    const uint32_t M = 32;
+    Tensor tx = to_device(uniform(M * 64, 9, -1.f, 1.f), M, 64);
+    auto w = [&](uint32_t k, uint32_t n, uint32_t seed) { return to_device(uniform(k * n, seed, -1.f, 1.f), k, n); };
+    auto run = [&](const std::vector<Tensor>& ws, const std::vector<A>& acts, const std::vector<int32_t>& skip) {
+        return zkml::prim::execute_network(tx, ws, acts, std::nullopt, {}, std::nullopt, zkml::prim::NetworkGrid{1, 1}, 7, {}, skip);
+    };
+    const std::vector<Tensor> same = {w(64, 64, 1), w(64, 64, 2), w(64, 64, 3), w(64, 64, 4)};
+    EXPECT_NO_THROW(run(same, {A::ReLU, A::ReLU, A::ReLU, A::None}, {no, no, 0, 1}));
+    EXPECT_ANY_THROW(run(same, {A::ReLU, A::ReLU, A::ReLU, A::None}, {no, 1, no, no}));    // itself
+    EXPECT_ANY_THROW(run(same, {A::ReLU, A::ReLU, A::ReLU, A::None}, {no, 2, no, no}));    // a later layer
+    EXPECT_ANY_THROW(run(same, {A::ReLU, A::ReLU, A::ReLU, A::None}, {no, -3, no, no}));   // not a layer
+    EXPECT_ANY_THROW(run(same, {A::ReLU, A::ReLU, A::ReLU, A::None}, {no, no, 0}));        // one entry per layer
+    EXPECT_ANY_THROW(run(same, {A::Gelu, A::ReLU, A::ReLU, A::None}, {no, no, 0, no}));    // a saved source with a table activation
+    EXPECT_NO_THROW(run(same, {A::Gelu, A::ReLU, A::ReLU, A::None}, {no, 0, no, no}));     // (the layer's own input may have one)
+    const std::vector<Tensor> widths = {w(64, 32, 5), w(32, 64, 6)};
+    EXPECT_ANY_THROW(run(widths, {A::ReLU, A::None}, {no, 0}));                            // 32 features added to 64
+    EXPECT_NO_THROW(run(widths, {A::ReLU, A::None}, {no, -1}));                            // the input has 64
+    // three saved copies alive at once
+    const std::vector<Tensor> deep = {w(64, 64, 1), w(64, 64, 2), w(64, 64, 3), w(64, 64, 4), w(64, 64, 5), w(64, 64, 6)};
+    EXPECT_ANY_THROW(run(deep, std::vector<A>(6, A::None), {no, no, no, 0, 1, -1}));
+    // a bias: the weight tensor has its tile row
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, {w(64, 64, 1)}, {A::None}, std::nullopt, {}, std::nullopt, zkml::prim::NetworkGrid{1, 1}, 7, {1}, {}));
+    EXPECT_NO_THROW(zkml::prim::execute_network(tx, {w(96, 64, 1)}, {A::None}, std::nullopt, {}, std::nullopt, zkml::prim::NetworkGrid{1, 1}, 7, {1}, {}));
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, {w(96, 64, 1)}, {A::None}, std::nullopt, {}, std::nullopt, zkml::prim::NetworkGrid{1, 1}, 7, {1, 0}, {}));
+}
+
+// The same on grids of cores: batch splits, column splits, both, layers of different widths, a layer wider than 1024 (which a grid of 7-bit
+// activations cannot run: there only the float requantizer), fp32 and bf16.
+TEST_F(ExecuteNetwork, WideActivationsOnAGrid) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64}, {A::None}, 21, -1.f, 1.f, G{2, 1}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {64}, {A::ReLU}, 22, -1.f, 1.f, G{1, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {128, 64, 64}, {A::ReLU, A::ReLU, A::None}, 23, -1.f, 1.f, G{2, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 128, 256, {256, 128, 384, 128}, {A::None, A::ReLU, A::None, A::ReLU}, 24, -1.f, 1.f, G{4, 4}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 96, 96, {96, 192, 96}, {A::ReLU, A::None, A::ReLU}, 25, -1.f, 1.f, G{3, 3}), 0u);  // 3 tiles per slice: the ring wraps
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 2048, {64, 64}, {A::ReLU, A::None}, 26, -1.f, 1.f, G{2, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64, 64}, {A::ReLU, A::None}, 27, 0.f, 1e-3f, G{2, 2}), 0u);
+    std::vector<Activation> deep(40, A::ReLU);
+    deep.back() = A::None;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, std::vector<uint32_t>(40, 64), deep, 28, -1.f, 1.f, G{2, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 128, 512, {512, 256, 64}, {A::ReLU, A::ReLU, A::None}, 29, -1.f, 1.f, G{4, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 256, 128, {128, 128}, {A::None, A::ReLU}, 30, -1.f, 1.f, G{8, 4}), 0u);
+}
+
+// The table activations with 10-bit activations: every one, alone and between layers, over the exponents, on one core and on grids.
+TEST(ActivationTables, WideChecksumsAndShape) {
+    EXPECT_EQ(zkml::activation::checksum_wide(), zkml::activation_tables::wide::CHECKSUM);
+    EXPECT_EQ(zkml::activation::softmax_checksum_wide(), zkml::activation_tables::wide::SOFTMAX_CHECKSUM);
+    // the definitions in double precision (the tables are exact: a difference of one is a rounding of the double near a tie)
+    using zkml::activation::Lut;
+    size_t far = 0;
+    for (int32_t e = zkml::activation_tables::wide::E_MIN; e <= zkml::activation_tables::wide::E_MAX; e++) {
+        const uint32_t idx = zkml::activation::exponent_index_wide(e);
+        const auto sg = zkml::activation::table_wide(Lut::Sigmoid, idx, 0), th = zkml::activation::table_wide(Lut::Tanh, idx, 0);
+        const auto sw = zkml::activation::table_wide(Lut::Swish, idx, 0), ge = zkml::activation::table_wide(Lut::Gelu, idx, 0);
+        for (int32_t r = -1023; r <= 1023; r++) {
+            const double x = std::ldexp(static_cast<double>(r), -e), s = 1.0 / (1.0 + std::exp(-x));
+            far += std::abs(sg[r + 1023] - std::min(1023.0, std::nearbyint(1024.0 * s))) > 1.0;
+            far += std::abs(th[r + 1023] - std::clamp(std::nearbyint(1024.0 * std::tanh(x)), -1023.0, 1023.0)) > 1.0;
+            far += std::abs(sw[r + 1023] - std::nearbyint(r * s)) > 1.0;
+            far += std::abs(ge[r + 1023] - std::nearbyint(r * (1.0 + std::tanh(0.7978845608 * x * (1.0 + 0.044715 * x * x))) / 2.0)) > 1.0;
+        }
+    }
+    EXPECT_EQ(far, 0u);
+    const auto leaky = zkml::activation::table_wide(Lut::Leaky, 0, 0.25f);
+    EXPECT_EQ(leaky[1023 + 1000], 1000);
+    EXPECT_EQ(leaky[1023 - 1000], -250);
+    EXPECT_EQ(leaky[1023 - 2], 0);   // 0.5 rounds to even
+    EXPECT_EQ(leaky[1023 - 6], -2);  // 1.5 rounds to even
+    const auto dev_table = zkml::activation::device_table_wide(leaky);
+    EXPECT_EQ(dev_table[zkml::activation::wide_index(zkml::activation::wide_datum(-1000))], zkml::activation::wide_datum(-250));
+    EXPECT_EQ(zkml::activation::wide_datum(0), 0u);
+    EXPECT_EQ(zkml::activation::wide_datum(-1023), 0xC3FFu);
+}
+
+TEST_F(ExecuteNetwork, WideTableActivations) {
+    using A = Activation;
+    for (const A a : {A::Sigmoid, A::Tanh, A::Swish, A::Gelu, A::LeakyReLU}) {
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {32}, {a}, 31, -1.f, 1.f, std::nullopt, {0.1f}), 0u) << "activation " << static_cast<int>(a);
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {96, 64, 32}, {a, a, a}, 32, -1.f, 1.f, std::nullopt, {0.3f, 0.01f, 1.0f}), 0u) << "activation " << static_cast<int>(a);
+        EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 32, 96, {64, 160}, {a, A::None}, 33, -2.f, 2.f, std::nullopt, {0.2f}), 0u) << "activation " << static_cast<int>(a);
+    }
+    EXPECT_EQ(
+        run_wide(dev(), DataType::FLOAT32, 64, 64, {64, 96, 32, 64, 64, 32, 32}, {A::Gelu, A::ReLU, A::Sigmoid, A::LeakyReLU, A::Tanh, A::Swish, A::None}, 34, -1.f, 1.f,
+                 std::nullopt, {0, 0, 0, 0.125f}),
+        0u);
+    // over the exponents: inputs from tiny to large move the exponent of the first layer through the range of the tables and past both ends
+    for (int p = -24; p <= 10; p += 2) {
+        const float s = std::ldexp(1.0f, p);
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32, 32}, {A::Gelu, A::Tanh}, 40 + p, -s, s), 0u) << "scale 2^" << p;
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32, 32}, {A::Sigmoid, A::Swish}, 80 + p, -s, s), 0u) << "scale 2^" << p;
+    }
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32, 32}, {A::Tanh, A::Gelu}, 35, 0.f, 0.f), 0u);  // zeros
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 2048, {64, 32}, {A::Gelu, A::Sigmoid}, 36), 0u);         // a wide layer
+}
+
+TEST_F(ExecuteNetwork, WideTableActivationsOnAGrid) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64, 64}, {A::Gelu, A::None}, 51, -1.f, 1.f, G{2, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 128, 128, {256, 128, 128, 64}, {A::Tanh, A::Swish, A::LeakyReLU, A::Sigmoid}, 52, -1.f, 1.f, G{4, 2}, {0, 0, 0.2f}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 96, 96, {96, 192, 96}, {A::Gelu, A::ReLU, A::Gelu}, 53, -1.f, 1.f, G{3, 3}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 128, {128, 128}, {A::Sigmoid, A::Gelu}, 54, -1.f, 1.f, G{1, 4}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 128, 64, {64, 64}, {A::Swish, A::Tanh}, 55, -1.f, 1.f, G{4, 1}), 0u);
+}
+
+// The softmax with 10-bit activations: as an output and between layers, narrow and wide rows (up to the 1024 features), over the exponents,
+// on one core and on grids (where a row is spread over the cores of a grid row).
+TEST(ActivationTables, WideSoftmaxRows) {
+    const std::vector<int32_t> lone = {-1023, 1023, -1023, 0};
+    EXPECT_EQ(zkml::activation::softmax_row_wide(lone.data(), 4, zkml::activation::softmax_exponent_index_wide(0)), (std::vector<int32_t>{0, 1023, 0, 0}));
+    const std::vector<int32_t> flat = {5, 5, 5, 5};
+    EXPECT_EQ(zkml::activation::softmax_row_wide(flat.data(), 4, 3), (std::vector<int32_t>{256, 256, 256, 256}));
+    // against the definition in double precision, on random rows at every exponent (the table is exact, the division is in integers)
+    std::vector<int32_t> r(96);
+    uint32_t s = 12345;
+    size_t far = 0;
+    for (int32_t e = zkml::activation_tables::wide::SOFTMAX_E_MIN - 1; e <= zkml::activation_tables::wide::SOFTMAX_E_MAX + 1; e++) {
+        for (auto& v : r) {
+            s = s * 1664525u + 1013904223u;
+            v = static_cast<int32_t>((s >> 8) % 2047) - 1023;
+        }
+        const auto out = zkml::activation::softmax_row_wide(r.data(), r.size(), zkml::activation::softmax_exponent_index_wide(e));
+        const int32_t m = *std::max_element(r.begin(), r.end());
+        double sum = 0;
+        for (const int32_t v : r) {
+            sum += std::exp(std::ldexp(static_cast<double>(v - m), -e));
+        }
+        for (size_t j = 0; j < r.size(); j++) {
+            far += std::abs(out[j] - std::min(1023.0, 1024.0 * std::exp(std::ldexp(static_cast<double>(r[j] - m), -e)) / sum)) > 1.0;
+        }
+    }
+    EXPECT_EQ(far, 0u);
+}
+
+TEST_F(ExecuteNetwork, WideSoftmax) {
+    using A = Activation;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {32}, {A::Softmax}, 61), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64, 96}, {A::ReLU, A::Softmax}, 62), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64, 32, 64}, {A::Softmax, A::ReLU, A::Softmax}, 63), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 32, 128, {128, 256, 32}, {A::Gelu, A::Softmax, A::None}, 64), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {1024}, {A::Softmax}, 65), 0u);  // the widest
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {160}, {A::Softmax}, 66), 0u);
+    for (int p = -26; p <= 8; p += 2) {
+        const float s = std::ldexp(1.0f, p);
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {64}, {A::Softmax}, 100 + p, -s, s), 0u) << "scale 2^" << p;
+    }
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32, 32}, {A::Softmax, A::Softmax}, 67, 0.f, 0.f), 0u);  // zeros: a flat row
+    EXPECT_ANY_THROW(run_wide(dev(), DataType::FLOAT32, 32, 32, {1056}, {A::Softmax}, 68));  // more than 1024 features
+}
+
+TEST_F(ExecuteNetwork, WideSoftmaxOnAGrid) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64}, {A::Softmax}, 71, -1.f, 1.f, G{2, 1}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {64}, {A::Softmax}, 72, -1.f, 1.f, G{1, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {128, 64, 64}, {A::ReLU, A::Softmax, A::Softmax}, 73, -1.f, 1.f, G{2, 2}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 128, 128, {256, 512, 128}, {A::Softmax, A::Gelu, A::Softmax}, 74, -1.f, 1.f, G{4, 4}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 96, 96, {96, 192}, {A::Softmax, A::Softmax}, 75, -1.f, 1.f, G{3, 3}), 0u);
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {1024}, {A::Softmax}, 76, -1.f, 1.f, G{2, 4}), 0u);  // slices of 8 tiles
+    EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {512, 512}, {A::Softmax, A::None}, 77, -1.f, 1.f, G{1, 16}), 0u);
+}
+
+// What the 10-bit option does not do is refused, with an error, not computed wrongly.
+TEST_F(ExecuteNetwork, WideActivationsLimits) {
+    const uint32_t M = 32, K = 32;
+    Tensor tx = to_device(uniform(M * K, 9, -1.f, 1.f), M, K);
+    std::vector<Tensor> ws = {to_device(uniform(K * K, 10, -1.f, 1.f), K, K)};
+    using A = Activation;
+    // a bank of tables made for the other width is refused
+    const auto narrow_bank = zkml::prim::make_activation_bank(dev(), {A::Gelu});
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, ws, std::vector<A>{A::Gelu}, std::nullopt, {}, narrow_bank, std::nullopt, 10));
+    const auto wide_bank = zkml::prim::make_activation_bank(dev(), {A::Gelu}, {}, 10);
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, ws, std::vector<A>{A::Gelu}, std::nullopt, {}, wide_bank, std::nullopt, 7));
+    EXPECT_NO_THROW(zkml::prim::execute_network(tx, ws, std::vector<A>{A::Gelu}, std::nullopt, {}, wide_bank, std::nullopt, 10));
+    EXPECT_ANY_THROW(zkml::prim::execute_network(tx, ws, std::vector<A>{A::ReLU}, std::nullopt, {}, std::nullopt, std::nullopt, 9));  // 7 or 10
+    EXPECT_NO_THROW(zkml::prim::execute_network(tx, ws, std::vector<A>{A::ReLU}, std::nullopt, {}, std::nullopt, std::nullopt, 10));
+    // K above 2048, the limit of the proof (fine with 7 bits)
+    const uint32_t big = 2080;
+    Tensor bx = to_device(uniform(M * big, 11, -1.f, 1.f), M, big);
+    std::vector<Tensor> bw = {to_device(uniform(big * 32, 12, -1.f, 1.f), big, 32)};
+    EXPECT_ANY_THROW(zkml::prim::execute_network(bx, bw, std::vector<A>{A::ReLU}, std::nullopt, {}, std::nullopt, std::nullopt, 10));
+    EXPECT_NO_THROW(zkml::prim::execute_network(bx, bw, std::vector<A>{A::ReLU}, std::nullopt, {}, std::nullopt, std::nullopt, 7));
 }
 
 TEST_F(ExecuteNetwork, ProgramCache) {

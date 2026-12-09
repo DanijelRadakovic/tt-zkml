@@ -33,7 +33,7 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args, tensor_return_value_t& outputs) {
     const auto& x = tensor_args.x;
     const auto& weights = tensor_args.weights;
-    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations, tensor_args.lut);
+    const NetworkPlan plan = NetworkPlan::make(x, weights, attributes.activations, tensor_args.lut, true, attributes.activation_bits, attributes.bias, attributes.skip_from);
     const uint32_t lut_tiles = plan.lut_tiles();
     const uint32_t L = plan.layers;
 
@@ -62,12 +62,21 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
     create_cb(n::c_w, plan.cap_w, in_format);
     create_cb(n::c_qw, plan.cap_qw, DataFormat::UInt8);
     create_cb(n::c_acc, plan.cap_acc, DataFormat::Int32);
-    create_cb(n::c_act_a, plan.cap_act, DataFormat::UInt8);
-    create_cb(n::c_act_b, plan.cap_act, DataFormat::UInt8);
+    create_cb(n::c_act_a, plan.cap_act, plan.act_format());
+    create_cb(n::c_act_b, plan.cap_act, plan.act_format());
     if (lut_tiles != 0) {
         create_cb(n::c_lut, lut_tiles, DataFormat::UInt8);
     }
-    create_cb(n::c_out, plan.out_ring_pages, DataFormat::UInt8);
+    // bias and skip connections: the saved activations, the quantized bias of the layer being run
+    for (uint32_t slot = 0; slot < 2; slot++) {
+        if (plan.cap_skip[slot] != 0) {
+            create_cb(slot == 0 ? n::c_skip_a : n::c_skip_b, plan.Mt * plan.cap_skip[slot], plan.act_format());
+        }
+    }
+    if (plan.has_bias()) {
+        create_cb(n::c_bias, plan.cap_bias, DataFormat::Int32);
+    }
+    create_cb(n::c_out, plan.out_ring_pages, plan.act_format());
     create_cb(n::c_scale_x, n::scaler_pages, DataFormat::Float32);
     create_cb(n::c_scale_w, n::scaler_pages, DataFormat::Float32);
     create_cb(n::c_scale_out, n::scaler_pages, DataFormat::Float32);
@@ -100,6 +109,7 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
     // fp32 DST: the int32 accumulator of the FPU and the fp32 SFPU work. Float32 buffers go to DST at full precision.
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     unpack_to_dest_mode[n::c_acc] = UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[n::c_bias] = UnpackToDestMode::UnpackToDestFp32;
     if (plan.fp32_in) {
         unpack_to_dest_mode[n::c_x] = UnpackToDestMode::UnpackToDestFp32;
         unpack_to_dest_mode[n::c_w] = UnpackToDestMode::UnpackToDestFp32;
@@ -116,10 +126,15 @@ ExecuteNetworkOperation::SingleCore::cached_program_t ExecuteNetworkOperation::S
         plan.cap_acc,
         plan.cap_act,
         lut_tiles,
-        static_cast<uint32_t>(zkml::activation_tables::E_MIN),
-        static_cast<uint32_t>(zkml::activation_tables::SOFTMAX_E_MIN),
+        static_cast<uint32_t>(plan.wide() ? zkml::activation_tables::wide::E_MIN : zkml::activation_tables::E_MIN),
+        static_cast<uint32_t>(plan.wide() ? zkml::activation_tables::wide::SOFTMAX_E_MIN : zkml::activation_tables::SOFTMAX_E_MIN),
         // a layer is a softmax: only then do the three kernels carry the softmax code (their text is part of the kernel-config buffer)
-        std::any_of(plan.lut.softmax.begin(), plan.lut.softmax.end(), [](uint32_t s) { return s != 0; }) ? 1u : 0u};
+        std::any_of(plan.lut.softmax.begin(), plan.lut.softmax.end(), [](uint32_t s) { return s != 0; }) ? 1u : 0u,
+        plan.act_bits,
+        plan.Mt * plan.cap_skip[0],
+        plan.Mt * plan.cap_skip[1],
+        plan.cap_bias,
+        plan.has_extras() ? 1u : 0u};
     const KernelHandle compute_id = CreateKernel(
         program,
         kernel_path(__FILE__, "kernels/compute/execute_network.cpp"),

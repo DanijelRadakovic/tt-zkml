@@ -75,8 +75,9 @@ void kernel_main() {
 
     for (uint32_t l = 0; l < LAYERS; l++) {
         const auto w = TensorAccessor(w_args, get_arg_val<uint32_t>(ARGS + 2 * l), tile_bytes);
-        const uint32_t shape = get_arg_val<uint32_t>(ARGS + 2 * l + 1);  // Kt, and Nt from bit 12 on
-        const uint32_t Kt = shape & 0xfff, Nt = shape >> 12;
+        const uint32_t shape = get_arg_val<uint32_t>(ARGS + 2 * l + 1);  // Kt, Nt from bit 12 on, bit 31: a bias
+        // (a layer with a bias has one more tile row in its weight tensor, whose first row is the bias: read like the rows of weights)
+        const uint32_t Kt = (shape & 0xfff) + (shape >> 31), Nt = (shape >> 12) & 0xfff;
         const uint32_t nt = Nt / C, c0 = col * nt, w_tiles = Kt * nt;
         uint32_t kt = 0, j = 0;
         for (uint32_t done = 0; done < w_tiles; done += BATCH) {

@@ -31,7 +31,7 @@ use stwo::core::fields::qm31::SecureField;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, Relation};
 
 use tt_zkml::air::kind::{ActUse, QCols, RqCols, SmCols, act_table_id, tag_acc, tag_fhit, tag_hit, tag_pre, tag_w, tag_x};
-use tt_zkml::air::spec::{Activation, LayerSpec, Mode, activate};
+use tt_zkml::air::spec::{Activation, BITS_NARROW, BITS_WIDE, LayerSpec, Mode, activate};
 use tt_zkml::air::{Kind, Lookups, NetEval, Which};
 
 const P: i64 = (1 << 31) - 1;
@@ -190,6 +190,8 @@ enum Dev {
     Shift(i64),
     P2(i64),
     Ginv(i64),
+    /// wide input rows: the exponent of the bound on `qa` (with its power of two from the table, and the limbs of the bound it gives)
+    Sh2(i64),
     /// the committed model's sign / significand / exponent differs from the row's
     ModelS(i64),
     ModelM(i64),
@@ -212,6 +214,15 @@ fn requant_row(spec: &LayerSpec, c: &RqCols, acc: i64, out: i64, p: u32, e: u32,
     if spec.mode() == Mode::Zero {
         return Some(cols);
     }
+    let qmax = spec.qmax() as i64;
+    // wide activations: the limbs of the range checks (written from what the row holds; a value without a decomposition leaves them zero)
+    let signed = |cols: &mut Vec<BaseField>, s: &tt_zkml::air::kind::Signed, v: BaseField| {
+        put(cols, &s.lo, v + f(qmax));
+        put(cols, &s.hi, f(qmax) - v);
+    };
+    if let Some(w) = &c.wide {
+        signed(&mut cols, &w.out, f(out));
+    }
     let mut a = f(acc);
     if let Some(r) = &c.relu {
         cols[r.p] = BaseField::from(p);
@@ -222,7 +233,14 @@ fn requant_row(spec: &LayerSpec, c: &RqCols, acc: i64, out: i64, p: u32, e: u32,
         a = ap;
     }
     match spec.mode() {
-        Mode::Left(ko) => cols[c.left_scaled.unwrap()] = if let Dev::Sa(v) = dev { f(v) } else { f(acc) * f(1 << ko) },
+        Mode::Left(ko) => {
+            let sa = if let Dev::Sa(v) = dev { f(v) } else { f(acc) * f(1 << ko) };
+            cols[c.left_scaled.unwrap()] = sa;
+            if let Some((wa, ws)) = c.wide.as_ref().and_then(|w| w.left.as_ref()) {
+                signed(&mut cols, wa, f(acc));
+                signed(&mut cols, ws, sa);
+            }
+        }
         Mode::Right(s) => {
             let r = c.right.as_ref().unwrap();
             let h = f(1 << (s - 1));
@@ -239,8 +257,12 @@ fn requant_row(spec: &LayerSpec, c: &RqCols, acc: i64, out: i64, p: u32, e: u32,
                 put(&mut cols, &r.v1_limbs, h - f(1) + rem);
                 put(&mut cols, &r.v2_limbs, h - f(1) - rem);
             }
-            put(&mut cols, &r.u1_limbs, f(127 << s) - f(acc));
-            put(&mut cols, &r.u2_limbs, f(127 << s) + f(acc));
+            put(&mut cols, &r.u1_limbs, f(qmax << s) - f(acc));
+            put(&mut cols, &r.u2_limbs, f(qmax << s) + f(acc));
+            if let Some(hl) = c.wide.as_ref().and_then(|w| w.half.as_ref()) {
+                let half = cols[r.half];
+                put(&mut cols, hl, half + f(qmax / 2));
+            }
         }
         Mode::Zero => unreachable!(),
     }
@@ -262,10 +284,11 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
     let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: None };
     let c = RqCols::new(&spec);
     let (i, j) = (1u32, 2u32);
+    let qmax = spec.qmax() as i64;
     let bound_ok = |acc: i64| match spec.mode() {
         Mode::Zero => acc == 0,
-        Mode::Left(ko) => acc.abs() << ko <= 127,
-        Mode::Right(s) => acc.abs() <= 127 << s,
+        Mode::Left(ko) => acc.abs() << ko <= qmax,
+        Mode::Right(s) => acc.abs() <= qmax << s,
     };
     let t = spec.hit_threshold() as i64;
     // An accumulator is a field element; the integer it stands for is its signed representative (the matmul pins it to an integer below 2^28 in
@@ -337,7 +360,7 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
 }
 
 fn spec(relu: bool, ko: i32) -> LayerSpec {
-    LayerSpec { m: 2, k: 2, n: 4, act: relu.into(), ko, kw: 0, kx: 0 }
+    LayerSpec { m: 2, k: 2, n: 4, act: relu.into(), ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None }
 }
 
 #[test]
@@ -381,6 +404,58 @@ fn requantization_rows_exhaustive() {
     assert!(count.accepted > 100);
 }
 
+/// The same for the 10-bit activations (`bits: 10`: outputs in `[-1023, 1023]`, the range checks by limbs). The outputs tried are the ones around
+/// zero, around the ends of the range, around every quotient used, and the values a wrap-around would use (an output plus a multiple of
+/// `2^(31 - s)`, where `out * 2^s` passes the modulus).
+#[test]
+fn wide_requantization_rows_exhaustive() {
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let wide = |relu: bool, ko: i32| LayerSpec { bits: BITS_WIDE, ..spec(relu, ko) };
+    let odd: Vec<i64> = vec![1 << 25, -(1 << 25), 1 << 30, (1 << 30) - 1, P - 1, P / 2, (P + 1) / 2, 1 << 24, 33554431];
+    let quotients = [0i64, 1, 2, 3, 127, 128, 510, 511, 512, 513, 1021, 1022, 1023, 1024, 1025];
+    let mut base_outs: Vec<i64> = (-6..=6).chain(-1030..=-1016).chain(1016..=1030).chain([127, 128, 254, 255, 256, 2046, 2047, 2048, -2046, -2047, 16383, 16384, 32766, 32767]).collect();
+    for q in quotients {
+        base_outs.extend([q - 1, q, q + 1, -q - 1, -q, -q + 1]);
+    }
+    for relu in [false, true] {
+        check_requant(&oracle, wide(relu, 127), &(-3..=3).chain([1023, -1023, 1 << 20]).collect::<Vec<_>>(), &base_outs, false, &mut count);
+        // left shifts
+        for ko in if full() { vec![0, 1, 2, 5, 8, 9] } else { vec![0, 1, 9] } {
+            let accs: Vec<i64> = (-1040..=1040).chain([2046, -2046, 2047, 2048, -2048, 4096]).chain(odd.iter().copied()).collect();
+            check_requant(&oracle, wide(relu, ko), &accs, &base_outs, false, &mut count);
+        }
+        // right shifts: accumulators around every rounding boundary of the quotients and around the bound, with the largest shift, 18, where
+        // the bound check fills its limbs and `out * 2^s` can pass the modulus
+        for s in if full() { vec![1u32, 2, 7, 8, 14, 15, 17, 18] } else { vec![1, 7, 18] } {
+            let (unit, half) = (1i64 << s, 1i64 << (s - 1));
+            let mut accs: Vec<i64> = Vec::new();
+            for q in quotients {
+                for d in [-half - 1, -half, -half + 1, -1, 0, 1, half - 1, half, half + 1] {
+                    accs.extend([q * unit + d, -(q * unit + d)]);
+                }
+            }
+            accs.extend(odd.iter().copied());
+            accs.sort();
+            accs.dedup();
+            let mut outs = base_outs.clone();
+            let wrap = 1i64 << (31 - s);
+            for q in [0i64, 1, 2, 511, 512, 1022, 1023] {
+                for t in 1..=4 {
+                    outs.extend([q + t * wrap, -q - t * wrap, q - t * wrap]);
+                }
+            }
+            // (one field element per candidate: beyond half the modulus an integer is another candidate's element)
+            outs.retain(|o| o.abs() <= (P - 1) / 2);
+            outs.sort();
+            outs.dedup();
+            check_requant(&oracle, wide(relu, -(s as i32)), &accs, &outs, true, &mut count);
+        }
+    }
+    println!("wide requantization rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 100);
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------------------
 // Tensor rows (the quantization of a public float)
 
@@ -418,8 +493,20 @@ fn tensor_row(kexp: i32, c: &QCols, sign: u32, m: i64, ep: i64, q: i64, cl: u32,
         put(&mut cols, &n.v1, half - one + r);
         put(&mut cols, &n.v2, half - one - r);
     }
-    let g = if let Dev::G(v) = dev { f(v) } else { f(127) - qa };
+    let qmax: i64 = if n.wide.is_some() { 1023 } else { 127 };
+    let g = if let Dev::G(v) = dev { f(v) } else { f(qmax) - qa };
     cols[n.g] = g;
+    if let Some(w) = &n.wide {
+        // the limbs of the wide range checks, and the bound that keeps qa * 2^sh below the modulus (sh is in 1 ..= 25 here)
+        let half = cols[n.half];
+        put(&mut cols, &w.qa, qa);
+        put(&mut cols, &w.g, g);
+        put(&mut cols, &w.half, half);
+        let sh2 = if let Dev::Sh2(v) = dev { v } else { 26 - sh };
+        cols[w.sh2] = f(sh2);
+        cols[w.n2] = f(1 << sh2);
+        put(&mut cols, &w.nowrap, f(32) * f(1 << sh2) - one - qa);
+    }
     cols[n.z] = BaseField::from(z);
     if z == 1 {
         put(&mut cols, &n.rn, -r);
@@ -432,32 +519,44 @@ fn tensor_row(kexp: i32, c: &QCols, sign: u32, m: i64, ep: i64, q: i64, cl: u32,
     cols[n.h] = BaseField::from(h);
     cols[n.hs] = if let Dev::Hs(v) = dev { f(v) } else { BaseField::from(h) * f(20 - sh) };
     if h == 1 {
-        put(&mut cols, &n.hv, f(2 * m) - f(127) * p2 - one);
+        put(&mut cols, &n.hv, f(2 * m) - f(qmax) * p2 - one);
     }
     Some(cols)
 }
 
-/// `round_half_even(m / 2^raw)` and whether `m / 2^raw <= 127`, exactly.
-fn reference(m: i64, raw: i64) -> (i64, bool) {
+/// `round_half_even(m / 2^raw)` and whether `m / 2^raw <= qmax`, exactly.
+fn reference(m: i64, raw: i64, qmax: i64) -> (i64, bool) {
     if raw >= 40 {
         return (0, true);
     }
     let (m, unit) = (m as i128, 1i128 << raw);
     let (q, rem) = (m / unit, m % unit);
     let rounded = if 2 * rem > unit || (2 * rem == unit && q % 2 == 1) { q + 1 } else { q };
-    (rounded as i64, m <= 127 * unit)
+    (rounded as i64, m <= qmax as i128 * unit)
 }
 
 /// Checks every tensor row over the given raw shifts. `dense`: many significands around every rounding boundary; `deviations`: also rows in which one
 /// derived column is written with another value.
 fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviations: bool, count: &mut Count) {
+    check_tensor_bits(oracle, which, raws, dense, deviations, BITS_NARROW, count)
+}
+
+/// `bits`: 10 checks the input of a network with wide activations (`which` must be X): values up to 1023, the range checks by limbs, and the
+/// bound that keeps `qa * 2^sh` below the modulus. The values tried for `q` then include, for every float, its true value plus multiples of
+/// `2^(31 - raw)`: what a prover could write if `qa * 2^sh` were allowed to wrap.
+fn check_tensor_bits(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviations: bool, bits: u32, count: &mut Count) {
     let kexp = 3;
     let tid = if which == Which::W { 1 } else { 0 };
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0 };
-    let kind = Kind::Tensor { layer: 0, which, spec: layer_spec, kexp, tid };
-    let c = QCols::new(kexp);
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits, bias: false, skip_from: Option::None };
+    let wide = bits == BITS_WIDE;
+    assert!(!wide || which == Which::X);
+    let qmax: i64 = if wide { 1023 } else { 127 };
+    let kind = Kind::Tensor { layer: 0, which, spec: layer_spec, kexp, tid, skips: 0 };
+    let c = kind.qcols(kexp);
+    assert_eq!(c.nz.as_ref().unwrap().wide.is_some(), wide);
     let (i, j) = (1u32, 3u32);
-    let qs: Vec<i64> = (-130..=130).collect();
+    let base_qs: Vec<i64> =
+        if wide { (-6..=6).chain(-1030..=-1016).chain(1016..=1030).chain([-513, -512, -511, -129, -128, -127, 127, 128, 129, 255, 256, 257, 511, 512, 513]).collect() } else { (-130..=130).collect() };
     let value_tag = if which == Which::W { tag_w(0) } else { tag_x(0) };
     for real in [1u32, 0] {
         let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(2 * real), BaseField::from(real)];
@@ -468,7 +567,13 @@ fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviat
             let mut ms: Vec<i64> = vec![0, 1, 2, 3, (1 << 23) - 1, 1 << 23, (1 << 23) + 1, (1 << 24) - 1];
             if (1..=24).contains(&raw) {
                 let (unit, half) = (1i64 << raw, 1i64 << (raw - 1));
-                let quotients: &[i64] = if dense { &[0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 126, 127, 128, 129, 191, 192, 254, 255] } else { &[0, 1, 2, 63, 64, 126, 127, 128] };
+                let quotients: &[i64] = if wide {
+                    &[0, 1, 2, 3, 127, 128, 511, 512, 1022, 1023, 1024, 1025]
+                } else if dense {
+                    &[0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 126, 127, 128, 129, 191, 192, 254, 255]
+                } else {
+                    &[0, 1, 2, 63, 64, 126, 127, 128]
+                };
                 for &q in quotients {
                     for d in [-half - 1, -half, -half + 1, -1, 0, 1, half - 1, half, half + 1] {
                         ms.push(q * unit + d);
@@ -479,10 +584,25 @@ fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviat
             ms.sort();
             ms.dedup();
             for &m in &ms {
-                let (true_qa, fits) = if raw >= 1 { reference(m, raw) } else { (0, false) };
+                let (true_qa, fits) = if raw >= 1 { reference(m, raw, qmax) } else { (0, false) };
+                // the values tried for q: the fixed ones, and for a wide tensor the true value and what a wrap-around of qa * 2^sh would allow
+                let mut qs = base_qs.clone();
+                if wide {
+                    let wrap = 1i64 << (31 - raw.clamp(1, 25));
+                    for t in 0..=8 {
+                        for d in [-1, 0, 1] {
+                            qs.extend([true_qa + t * wrap + d, -(true_qa + t * wrap + d)]);
+                        }
+                    }
+                    qs.retain(|q| q.abs() <= 1040);
+                    qs.sort();
+                    qs.dedup();
+                }
                 for sign in [0u32, 1] {
                     let honest_q = if sign == 1 { -true_qa } else { true_qa };
-                    let supported = raw >= 1 && fits;
+                    // (a wide row needs a shift of at least 3, or its bound 2^(31 - sh) - 1 - qa does not fit the limbs: an honest row has at
+                    // least 14, see QWide)
+                    let supported = raw >= if wide { 3 } else { 1 } && fits;
                     let mut honest_accepted = false;
                     for &q in &qs {
                         for flags in 0..16u32 {
@@ -492,18 +612,23 @@ fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviat
                                 let true_r = m - true_qa * (1i64 << sh.min(24));
                                 vec![
                                     Dev::None,
-                                    Dev::Qa(true_qa), Dev::Qa(0), Dev::Qa(q.abs()), Dev::Qa(64), Dev::Qa(127),
+                                    Dev::Qa(true_qa), Dev::Qa(0), Dev::Qa(q.abs()), Dev::Qa(64), Dev::Qa(qmax),
                                     Dev::R(0), Dev::R(true_r), Dev::R(1 << (sh - 1)), Dev::R(-1),
-                                    Dev::G(0), Dev::G(1), Dev::G(127 - q.abs()),
+                                    Dev::G(0), Dev::G(1), Dev::G(qmax - q.abs()),
                                     Dev::Diff(0), Dev::Hs(0), Dev::Half(0), Dev::Half(q.abs() / 2), Dev::Ginv(0), Dev::Ginv(1),
                                     Dev::Shift(1), Dev::Shift(17), Dev::Shift(24), Dev::Shift(25), Dev::P2(1), Dev::P2(1 << 24),
                                     // the committed model says something else than the row (weights only)
                                     Dev::ModelS(1 - sign as i64), Dev::ModelM(m + 1), Dev::ModelM(0), Dev::ModelE(ep + 1), Dev::ModelE(1),
+                                    // a looser (or tighter) bound on qa than the shift gives (wide rows only)
+                                    Dev::Sh2(1), Dev::Sh2(27 - sh), Dev::Sh2(28 - sh), Dev::Sh2(8), Dev::Sh2(12), Dev::Sh2(22),
                                 ]
                             } else {
                                 vec![Dev::None]
                             };
                             for dev in devs {
+                                if matches!(dev, Dev::Sh2(v) if !wide || !(1..=25).contains(&v)) {
+                                    continue;
+                                }
                                 let Some(cols) = tensor_row(kexp, &c, sign, m, ep, q, cl, e, z, h, dev) else { continue };
                                 count.candidates += 1;
                                 // the weights are pinned by the committed model (tree 0), the input by the verifier's public float (a lookup)
@@ -540,12 +665,12 @@ fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviat
                                     continue;
                                 }
                                 assert!(raw >= 1, "SOUNDNESS: a float with a shift below 1 is accepted: {ctx}");
-                                assert!(fits, "SOUNDNESS: a float above 127 after scaling is accepted: {ctx}");
+                                assert!(fits, "SOUNDNESS: a float above the largest value after scaling is accepted: {ctx}");
                                 assert_eq!(q, honest_q, "SOUNDNESS: a value that is not the quantization of the float is accepted: {ctx}");
                                 assert!(hit == 0 || hit == 1, "SOUNDNESS: one row counts {hit} times: {ctx}");
                                 if hit == 1 {
                                     // the scaler would not fit one step larger: 2 * |v| * 2^k > 127
-                                    assert!(raw <= 20 && 2 * (m as i128) > 127 * (1i128 << raw), "SOUNDNESS: a small float counts as the largest: {ctx}");
+                                    assert!(raw <= 20 && 2 * (m as i128) > qmax as i128 * (1i128 << raw), "SOUNDNESS: a small float counts as the largest: {ctx}");
                                 } else {
                                     honest_accepted = true;
                                 }
@@ -561,6 +686,18 @@ fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviat
     }
 }
 
+/// The input of a network with 10-bit activations: every shift from 3 up, with the deviations of the derived columns.
+#[test]
+fn wide_tensor_rows_exhaustive() {
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let raws: &[i64] = if full() { &[0, 1, 2, 3, 7, 13, 14, 15, 17, 20, 21, 22, 23, 24, 25, 26, 40, 146] } else { &[1, 3, 14, 20, 21, 22, 23, 24, 25, 40] };
+    check_tensor_bits(&oracle, Which::X, raws, false, false, BITS_WIDE, &mut count);
+    check_tensor_bits(&oracle, Which::X, if full() { raws } else { &[14, 22, 24, 25] }, false, true, BITS_WIDE, &mut count);
+    println!("wide tensor rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 100);
+}
+
 #[test]
 fn tensor_rows_exhaustive() {
     let oracle = Oracle::new();
@@ -573,10 +710,10 @@ fn tensor_rows_exhaustive() {
 
     let kexp = 3;
     let tid = 1;
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0 };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None };
     let (i, j) = (1u32, 3u32);
     // the all-zero mode: only a zero float with q = 0
-    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: LayerSpec { kw: 127, ..layer_spec }, kexp: 127, tid };
+    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: LayerSpec { kw: 127, ..layer_spec }, kexp: 127, tid, skips: 0 };
     let c = QCols::new(127);
     let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(2u32), BaseField::from(1u32)];
     for m in [0i64, 1, 5, 1 << 23, (1 << 24) - 1, P - 1] {
@@ -626,8 +763,8 @@ fn rows_with_one_deviating_column() {
 fn malformed_committed_floats_have_no_accepted_row() {
     let oracle = Oracle::new();
     let kexp = 3;
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0 };
-    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: layer_spec, kexp, tid: 1 };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None };
+    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: layer_spec, kexp, tid: 1, skips: 0 };
     let c = QCols::new(kexp);
     let n = c.nz.as_ref().unwrap();
     let (i, j) = (1u32, 3u32);
@@ -660,6 +797,271 @@ fn malformed_committed_floats_have_no_accepted_row() {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------
+// Bias rows and matmul rows with a bias and a skip connection
+
+/// One row of a bias component: the committed float `(s, m, e')` of a bias and its quantization `q` at the exponent of the accumulator.
+/// For shifts from below 1 (not supported: no row may be accepted) to far above 25 (the float rounds to 0), significands around every
+/// rounding boundary of small and large quotients (and malformed ones, up to 2^29), both signs, every flag pattern, candidates for `q`
+/// around the true value and the values a wrap-around of `qa * 2^sh` would allow, and deviations of every derived column: an accepted
+/// real row has `q = RNE(float * 2^k)`, of the committed float, and yields it once per row of the batch.
+#[test]
+fn bias_rows_exhaustive() {
+    use tt_zkml::air::kind::{BCols, tag_b};
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let b = BCols::new();
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum BDev {
+        None,
+        Qa(i64),
+        R(i64),
+        Shift(i64),
+        P2(i64),
+        Diff(i64),
+        Sh2(i64),
+        N2(i64),
+        /// a value in ONE limb of its group (scaled so that the limbs sum to it): only the range check of that limb can refuse it
+        RawM(usize),
+        RawQa(usize),
+        RawNowrap(usize),
+        RawHalf(usize),
+        RawV1(usize),
+        RawV2(usize),
+        /// the limbs of the group left zero
+        ZeroNowrap,
+        ModelS(i64),
+        ModelM(i64),
+        ModelE(i64),
+    }
+    let scaled = |v: BaseField, k: usize| v * f(128i64.pow(k as u32)).inverse();
+    let group = |cols: &mut Vec<BaseField>, idx: &[usize], v: BaseField, raw: Option<usize>| match raw {
+        Some(k) => cols[idx[k]] = scaled(v, k),
+        Option::None => put(cols, idx, v),
+    };
+    let kexp = 9i32;
+    let spec = LayerSpec { m: 3, k: 2, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 7, bias: true, skip_from: Option::None };
+    let kind = Kind::Bias { layer: 1, spec, kexp };
+    let j = 2u32;
+    let raws: Vec<i64> = if full() { vec![-3, 0, 1, 2, 3, 7, 12, 20, 23, 24, 25, 26, 40, 200, 279, 280] } else { vec![0, 1, 2, 7, 23, 24, 25, 26, 279, 280] };
+    for &raw in &raws {
+        let ep = 150 - kexp as i64 - raw;
+        if !(0..=300).contains(&ep) {
+            continue;
+        }
+        let sh = raw.clamp(1, 25);
+        let (unit, half) = (1i64 << sh.min(28), 1i64 << (sh.min(28) - 1));
+        let mut ms: Vec<i64> = vec![0, 1, 5, (1 << 23) + 1, (1 << 24) - 1, 1 << 24, (1 << 24) + 1, (1 << 26) - 1, 1 << 26, (1 << 29) - 2, 1 << 29];
+        for quotient in [0i64, 1, 2, 3, 127, 128, (1 << 22) - 1, 1 << 22, (1 << 23) - 1] {
+            for d in [-half - 1, -half, -half + 1, -1, 0, 1, half - 1, half, half + 1] {
+                ms.push(quotient * unit + d);
+            }
+        }
+        ms.retain(|m| (0..=1 << 29).contains(m));
+        ms.sort();
+        ms.dedup();
+        for &m in &ms {
+            // the true quantization (exact)
+            let truth = if raw >= 1 {
+                let (num, den) = (m as i128, 1i128 << raw.min(100));
+                let (fl, rem) = (num / den, num % den);
+                Some((fl + (2 * rem > den || (2 * rem == den && fl % 2 == 1)) as i128) as i64)
+            } else {
+                Option::None
+            };
+            // (signs that are not bits: a malformed committed float, for which no row may be accepted)
+            for sign in [0i64, 1, 2, P - 1] {
+                let bit = sign <= 1;
+                let honest_q = truth.filter(|_| bit).map(|t| if sign == 1 { -t } else { t });
+                let mut qs: Vec<i64> = vec![-2, -1, 0, 1, 2, 127, 1 << 23, (1 << 24) - 1];
+                if !bit {
+                    // q = qa * (1 - 2 s) for the true magnitude and its neighbours
+                    let factor = 1 - 2 * if sign == 2 { 2 } else { -1 };
+                    qs.extend(truth.iter().flat_map(|t| [t * factor, (t + 1) * factor, -t * factor]));
+                }
+                if let Some(t) = truth {
+                    let wrap = 1i64 << (31 - sh);
+                    for k in 0..=3 {
+                        for d in [-1, 0, 1] {
+                            qs.extend([t + k * wrap + d, -(t + k * wrap + d)]);
+                        }
+                    }
+                }
+                qs.retain(|q| q.abs() < 1 << 30);
+                qs.sort();
+                qs.dedup();
+                let mut honest_accepted = false;
+                for &q in &qs {
+                    // (the flags c and e, also with values that are not bits)
+                    for (cl, e) in [(0i64, 0i64), (1, 0), (0, 1), (1, 1), (2, 0), (P - 1, 0), (0, 2), (0, P - 1), (2, 2)] {
+                        let near = Some(q) == honest_q || truth.is_some_and(|t| (q.abs() - t).abs() <= 1) || !bit;
+                        let devs: Vec<BDev> = if near {
+                            vec![
+                                BDev::None, BDev::Qa(q.abs()), BDev::Qa(0), BDev::Qa(truth.unwrap_or(0)), BDev::R(0), BDev::R(half), BDev::R(-1),
+                                BDev::Shift(1), BDev::Shift(sh + 1), BDev::Shift(24), BDev::Shift(25), BDev::P2(1), BDev::P2(1 << 24), BDev::Diff(0), BDev::Diff(254),
+                                BDev::Sh2(1), BDev::Sh2(27 - sh), BDev::Sh2(25), BDev::N2(1 << 25), BDev::N2(0),
+                                BDev::RawM(0), BDev::RawM(3), BDev::RawQa(0), BDev::RawQa(3), BDev::RawNowrap(0), BDev::RawNowrap(3), BDev::ZeroNowrap,
+                                BDev::RawHalf(0), BDev::RawHalf(3), BDev::RawV1(0), BDev::RawV1(3), BDev::RawV2(0), BDev::RawV2(3),
+                                BDev::ModelS(1 - sign), BDev::ModelM(m + 1), BDev::ModelM(0), BDev::ModelE(ep + 1), BDev::ModelE(1),
+                            ]
+                        } else {
+                            // (N2: a bound on qa that is not a row of the power-of-two table, with the honest exponent next to it)
+                            vec![
+                                BDev::None, BDev::RawQa(3), BDev::RawNowrap(0), BDev::RawNowrap(3), BDev::ZeroNowrap, BDev::Sh2(25), BDev::N2(1 << 27), BDev::N2(1 << 30),
+                                BDev::RawV1(3), BDev::RawV2(3), BDev::RawHalf(3),
+                            ]
+                        };
+                        for dev in devs {
+                            let shift = if let BDev::Shift(v) = dev { v } else if cl == 1 { 25 } else { raw };
+                            if !(1..=25).contains(&shift) {
+                                continue; // (no row of the power-of-two table: the lookup of (sh, p2) cannot hold)
+                            }
+                            let p2 = if let BDev::P2(v) = dev { f(v) } else { f(1 << shift) };
+                            let qa = if let BDev::Qa(v) = dev {
+                                f(v)
+                            } else if bit {
+                                f(q.abs())
+                            } else {
+                                f(q) * (f(1) - f(2) * f(sign)).inverse()
+                            };
+                            let r = if let BDev::R(v) = dev { f(v) } else { f(m) - qa * p2 };
+                            let sh2 = if let BDev::Sh2(v) = dev { v } else { 26 - shift };
+                            if !(1..=25).contains(&sh2) {
+                                continue;
+                            }
+                            let n2 = if let BDev::N2(v) = dev { f(v) } else { f(1 << sh2) };
+                            let h = p2 * f(1 << 30);
+                            let mut cols = vec![BaseField::from(0u32); b.total];
+                            cols[b.q] = f(q);
+                            cols[b.s] = f(sign);
+                            cols[b.m] = f(m);
+                            cols[b.ep] = f(ep);
+                            cols[b.qa] = qa;
+                            cols[b.p2] = p2;
+                            cols[b.sh] = f(shift);
+                            cols[b.c] = f(cl);
+                            cols[b.diff] = if let BDev::Diff(v) = dev { f(v) } else { f(if cl == 1 { raw - 25 } else { 24 - raw }) };
+                            cols[b.r] = r;
+                            cols[b.e] = f(e);
+                            cols[b.sh2] = f(sh2);
+                            cols[b.n2] = n2;
+                            let raw_of = |d: BDev, want: fn(usize) -> BDev| (0..4).find(|&k| d == want(k));
+                            group(&mut cols, &b.ml, f(m), raw_of(dev, BDev::RawM));
+                            group(&mut cols, &b.qal, qa, raw_of(dev, BDev::RawQa));
+                            if dev != BDev::ZeroNowrap {
+                                group(&mut cols, &b.nowrap, n2 - f(1) - qa, raw_of(dev, BDev::RawNowrap));
+                            }
+                            if e == 1 {
+                                group(&mut cols, &b.half, qa * f(1 << 30), raw_of(dev, BDev::RawHalf));
+                            } else {
+                                group(&mut cols, &b.v1, h - f(1) + r, raw_of(dev, BDev::RawV1));
+                                group(&mut cols, &b.v2, h - f(1) - r, raw_of(dev, BDev::RawV2));
+                            }
+                            let (mut ms_, mut mm, mut me) = (sign, m, ep);
+                            match dev {
+                                BDev::ModelS(v) => ms_ = v,
+                                BDev::ModelM(v) => mm = v,
+                                BDev::ModelE(v) => me = v,
+                                _ => {}
+                            }
+                            for real in [1u32, 0] {
+                                let pre = [BaseField::from(j), BaseField::from(real), BaseField::from(3 * real)];
+                                count.candidates += 1;
+                                let interface = [oracle.tensor(tag_b(1), 0, j, f(q))];
+                                let Some(nums) = oracle.accept(&kind, &pre, &[f(ms_), f(mm), f(me)], &cols, &interface) else { continue };
+                                count.accepted += 1;
+                                let ctx = format!("raw {raw} m {m} sign {sign} q {q} flags c={cl} e={e} real {real} deviation {dev:?}");
+                                assert!(bit, "SOUNDNESS: a row of a float whose sign is not a bit is accepted: {ctx}");
+                                assert!((0..=1).contains(&cl) && (0..=1).contains(&e), "SOUNDNESS: a row with a flag that is not a bit is accepted: {ctx}");
+                                assert!((ms_, mm, me) == (sign, m, ep), "SOUNDNESS: a row that differs from the committed float is accepted: {ctx}");
+                                assert_eq!(field_int(nums[0]), Some(-(3 * real as i64)), "the bias is yielded once per row of the batch: {ctx}");
+                                assert!(raw >= 1, "SOUNDNESS: a bias that would be shifted left is accepted: {ctx}");
+                                assert_eq!(Some(q), honest_q.map(|h| if h == 0 { 0 } else { h }), "SOUNDNESS: a value that is not the quantization of the bias is accepted: {ctx}");
+                                honest_accepted |= real == 1;
+                            }
+                        }
+                    }
+                }
+                // an honest float (a significand below 2^24) with a supported shift has its row
+                if bit && raw >= 1 && raw - 25 <= 254 && m < 1 << 24 {
+                    assert!(honest_accepted, "COMPLETENESS: the honest bias row is not accepted: raw {raw} m {m} sign {sign}");
+                }
+            }
+        }
+    }
+    println!("bias rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 200);
+}
+
+/// A matmul row of a layer with a bias and a skip connection: `acc = x @ w + b + a * 2^d`. Every combination of small values, biases up to
+/// their limbs, activations up to +-1023 and shifts up to the largest, with candidate accumulators around the true one, without either
+/// term, and with the activation shifted by another amount: an accepted row has the true accumulator, and a real row reads its two values
+/// of x and of w, its bias and the added activation once, and yields its accumulator once.
+#[test]
+fn matmul_rows_with_bias_and_skip() {
+    use tt_zkml::air::kind::tag_b;
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let k = 2usize;
+    let (i, j) = (1u32, 3u32);
+    for (has_bias, skip) in [(true, Some((-1i32, 0u32))), (true, Some((-1, 7))), (true, Some((-1, 20))), (true, Option::None), (false, Some((-1, 5))), (false, Option::None)] {
+        let spec = LayerSpec { m: 2, k, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 10, bias: has_bias, skip_from: skip.map(|s| s.0) };
+        let kind = Kind::Matmul { layer: 1, spec, skip };
+        let d = skip.map_or(0, |s| s.1);
+        let xs = [[0i64, 0], [1, -1], [1023, 1023], [-1023, 77]];
+        let ws = [[0i64, 0], [127, 127], [-127, 3]];
+        let bs: Vec<i64> = if has_bias { vec![0, 1, -1, 12345, (1 << 23) - 1, -(1 << 23) + 1, (1 << 28) + 5] } else { vec![0] };
+        let adds: Vec<i64> = if skip.is_some() { vec![0, 1, -1, 127, -1023, 1023] } else { vec![0] };
+        for x in xs {
+            for w in ws {
+                for &bq in &bs {
+                    for &a in &adds {
+                        let dot = x[0] * w[0] + x[1] * w[1];
+                        let truth = dot + bq + (a << d);
+                        let mut accs = vec![truth, truth + 1, truth - 1, dot, dot + bq, dot + (a << d), dot + bq + a, dot + bq + (a << (d + 1)), dot + bq - (a << d), 0];
+                        // (the activation shifted by every other amount)
+                        accs.extend((0..=21).map(|k| dot + bq + (a << k)));
+                        accs.sort();
+                        accs.dedup();
+                        for acc in accs {
+                            for real in [1u32, 0] {
+                                let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(real)];
+                                let mut cols = vec![f(x[0]), f(x[1]), f(w[0]), f(w[1]), f(acc)];
+                                let mut interface = vec![
+                                    oracle.tensor(tag_x(1), i, 0, f(x[0])),
+                                    oracle.tensor(tag_w(1), 0, j, f(w[0])),
+                                    oracle.tensor(tag_x(1), i, 1, f(x[1])),
+                                    oracle.tensor(tag_w(1), 1, j, f(w[1])),
+                                    oracle.tensor(tag_acc(1), i, j, f(acc)),
+                                ];
+                                if has_bias {
+                                    cols.push(f(bq));
+                                    interface.push(oracle.tensor(tag_b(1), 0, j, f(bq)));
+                                }
+                                if skip.is_some() {
+                                    cols.push(f(a));
+                                    interface.push(oracle.tensor(tag_x(0), i, j, f(a)));
+                                }
+                                count.candidates += 1;
+                                let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
+                                count.accepted += 1;
+                                let ctx = format!("bias {has_bias} skip {skip:?} x {x:?} w {w:?} b {bq} a {a} acc {acc} real {real}");
+                                assert_eq!(acc, truth, "SOUNDNESS: an accumulator that is not x @ w + b + a * 2^d is accepted: {ctx}");
+                                for (n, num) in nums.iter().enumerate() {
+                                    let want = if n == 4 { -(real as i64) } else { real as i64 };
+                                    assert_eq!(field_int(*num), Some(want), "a real row uses every tuple once: {ctx}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("matmul rows with a bias and a skip connection: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 200);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------
 // Requantization rows with a table activation
 
 /// A requantization row with a table activation has one more column, `act`, and one more lookup: `(table, exponent index, out, act)` must be a row of
@@ -669,33 +1071,47 @@ fn malformed_committed_floats_have_no_accepted_row() {
 /// next layer must be `act`, not `out`. Padding rows are looked up too: they are accepted only with a table row.
 #[test]
 fn requantization_rows_with_a_table_activation() {
+    table_activation_rows(BITS_NARROW);
+}
+
+/// The same with 10-bit activations: the tables of 2047 entries, `out` in `[-1023, 1023]`. The values of `act` tried are the entries of the
+/// row's `out` in the tables of EVERY exponent, their neighbours, and the edges of the range.
+#[test]
+fn wide_requantization_rows_with_a_table_activation() {
+    table_activation_rows(BITS_WIDE);
+}
+
+fn table_activation_rows(bits: u32) {
+    let wide = bits == BITS_WIDE;
+    let q: i64 = if wide { 1023 } else { 127 };
     let oracle = Oracle::new();
     let mut count = Count::default();
     let acts = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.3)];
     for act in acts {
-        let n_tables = act.n_tables();
-        let eidxs: Vec<usize> = if n_tables == 1 { vec![0] } else if full() { (0..n_tables).collect() } else { vec![0, 5, 6, n_tables - 1] };
+        let n_tables = act.n_tables_bits(bits);
+        let eidxs: Vec<usize> = if n_tables == 1 { vec![0] } else if full() { (0..n_tables).collect() } else if wide { vec![0, 9, n_tables - 1] } else { vec![0, 5, 6, n_tables - 1] };
+        let all_tables: Vec<Vec<i32>> = (0..n_tables).map(|e| act.table_bits(e, bits).unwrap()).collect();
         for &eidx in &eidxs {
             for ko in if full() { vec![-4i32, -1, 0, 2, 127] } else { vec![-4i32, 0, 127] } {
-                let spec = LayerSpec { m: 2, k: 2, n: 4, act, ko, kw: 0, kx: 0 };
+                let spec = LayerSpec { m: 2, k: 2, n: 4, act, ko, kw: 0, kx: 0, bits, bias: false, skip_from: Option::None };
                 let aid = act_table_id(&act, 0);
                 let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: Some(ActUse { aid, eidx: eidx as u32 }) };
                 let c = RqCols::new(&spec);
                 let act_col = c.act.expect("a table activation has its column");
-                let table = act.table(eidx).unwrap();
+                let table = &all_tables[eidx];
                 // every row of the table component of this activation: all exponents
                 *oracle.act.borrow_mut() = (0..n_tables)
                     .flat_map(|e| {
-                        let t = act.table(e).unwrap();
-                        (-127i64..=127).map(move |r| (e, r, t[(r + 127) as usize] as i64)).collect::<Vec<_>>()
+                        let t = &all_tables[e];
+                        (-q..=q).map(move |r| (e, r, t[(r + q) as usize] as i64)).collect::<Vec<_>>()
                     })
                     .map(|(e, r, v)| oracle.lookups.act.combine(&[BaseField::from(aid), BaseField::from(e as u32), f(r), f(v)]))
                     .collect();
                 let (i, j) = (1u32, 2u32);
                 let bound: i64 = match spec.mode() {
                     Mode::Zero => 0,
-                    Mode::Left(k) => 127 >> k,
-                    Mode::Right(s) => 127 << s,
+                    Mode::Left(k) => q >> k,
+                    Mode::Right(s) => q << s,
                 };
                 let t = spec.hit_threshold() as i64;
                 let mut accs: Vec<i64> = vec![0, 1, -1, 2, -3, bound / 3, -bound / 2, bound - 1, bound, -bound, bound + 1, -bound - 1, t, -t, t - 1];
@@ -714,7 +1130,7 @@ fn requantization_rows_with_a_table_activation() {
                     let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(real), BaseField::from(3 * real)];
                     for &acc in &accs {
                         let honest = (acc.abs() <= bound).then(|| activate(acc as i32, &spec) as i64);
-                        let mut outs: Vec<i64> = vec![-128, -127, -126, -1, 0, 1, 126, 127, 128];
+                        let mut outs: Vec<i64> = vec![-q - 1, -q, -q + 1, -1, 0, 1, q - 1, q, q + 1];
                         if let Some(h) = honest {
                             outs.extend(h - 2..=h + 2);
                         }
@@ -722,7 +1138,20 @@ fn requantization_rows_with_a_table_activation() {
                         outs.dedup();
                         let mut honest_accepted = false;
                         for &out in &outs {
-                            for value in -130i64..=130 {
+                            let values: Vec<i64> = if wide {
+                                let mut v: Vec<i64> = vec![-q - 1, -q, -1, 0, 1, q, q + 1, out];
+                                if let Some(i) = usize::try_from(out + q).ok().filter(|&i| i < table.len()) {
+                                    for t in &all_tables {
+                                        v.extend(t[i] as i64 - 1..=t[i] as i64 + 1);
+                                    }
+                                }
+                                v.sort();
+                                v.dedup();
+                                v
+                            } else {
+                                (-130i64..=130).collect()
+                            };
+                            for value in values {
                                 for &(e, hp, hn) in &flags {
                                     let Some(mut cols) = requant_row(&spec, &c, acc, out, 0, e, hp, hn, Dev::None) else { continue };
                                     cols[act_col] = f(value);
@@ -735,8 +1164,8 @@ fn requantization_rows_with_a_table_activation() {
                                     let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
                                     count.accepted += 1;
                                     let ctx = format!("{act:?} table {eidx} ko {ko} real {real} acc {acc} out {out} act {value} flags e={e} hp={hp} hn={hn}");
-                                    assert!((-127..=127).contains(&out), "SOUNDNESS: a requantized value outside the int8 range is accepted: {ctx}");
-                                    assert_eq!(value, table[(out + 127) as usize] as i64, "SOUNDNESS: an output that is not the table entry of the layer's exponent is accepted: {ctx}");
+                                    assert!((-q..=q).contains(&out), "SOUNDNESS: a requantized value outside the range of the activations is accepted: {ctx}");
+                                    assert_eq!(value, table[(out + q) as usize] as i64, "SOUNDNESS: an output that is not the table entry of the layer's exponent is accepted: {ctx}");
                                     assert_eq!(field_int(nums[1]), Some(-(3 * real as i64)), "the output is yielded once per consumer: {ctx}");
                                     if real == 1 {
                                         assert_eq!(Some(out), honest, "SOUNDNESS: a requantized value that is not the requantization is accepted: {ctx}");
@@ -754,8 +1183,8 @@ fn requantization_rows_with_a_table_activation() {
         }
     }
     oracle.act.borrow_mut().clear();
-    println!("requantization rows with a table activation: {} candidates, {} accepted", count.candidates, count.accepted);
-    assert!(count.accepted > 1000);
+    println!("requantization rows with a table activation ({bits} bits): {} candidates, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > if wide { 500 } else { 1000 });
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------
@@ -792,7 +1221,7 @@ fn softmax_rows() {
     }
     for n in [2usize, 3] {
         for eidx in if full() { vec![0usize, 4, 6, 9, 25] } else if n == 2 { vec![4, 7] } else { vec![5] } {
-            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0 };
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
             let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
             let c = SmCols::new(n);
             let t = &SOFTMAX_TABLES[eidx];
@@ -885,6 +1314,214 @@ fn softmax_rows() {
     println!("softmax rows: {} candidates, {} accepted", count.candidates, count.accepted);
 }
 
+/// The softmax rows of the 10-bit activations (`SmCols::with(n, true)`: outputs in `[0, 1023]`, the table of exp of distances up to 2046, the
+/// limbs of the sum, of `out`, of `1023 - out` and of `t = q * S_top`). Small rows as in `softmax_rows`, with deviations of the new columns too;
+/// then rows of 256, 512 and 1024 features, where the sum is large enough for `2 S q` to pass the modulus: the outputs tried there include the
+/// quotients that satisfy the division only modulo p (a flat row of 512 features has the quotient 2, and 514 modulo p), which the bound on `t`
+/// is there to refuse. An accepted row must be the softmax of its values.
+#[test]
+fn wide_softmax_rows() {
+    use tt_zkml::air::act::{softmax_row_bits, wide_tables::SOFTMAX_TABLES};
+    let oracle = Oracle::new();
+    let aid = act_table_id(&Activation::Softmax, 0);
+    *oracle.act.borrow_mut() = (0..SOFTMAX_TABLES.len())
+        .flat_map(|e| (0..2047usize).map(move |d| (e, d)))
+        .map(|(e, d)| oracle.lookups.act.combine(&[BaseField::from(aid), BaseField::from(e as u32), f(d as i64), f(SOFTMAX_TABLES[e][d] as i64)]))
+        .collect();
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum WDev {
+        None,
+        D(i64),
+        E(i64),
+        G(i64),
+        Rem(i64),
+        Rb(i64),
+        RawRem(usize),
+        RawRb(usize),
+        /// the value in ONE limb of its pair (scaled so that the pair sums to it): only the range check of that limb can refuse it
+        RawOut(usize),
+        RawG(usize),
+        RawT(usize),
+        /// the limbs of t left zero / another value of t in its limbs
+        ZeroT,
+        T(i64),
+        /// the sum in one of its limbs / another decomposition of the sum (128 moved from the third limb into the second: S_top is one less)
+        RawS(usize),
+        BorrowS,
+        /// the limbs of the sum left zero (S_top is then 0, and so is every t)
+        ZeroS,
+    }
+    let scaled = |v: BaseField, k: usize| v * f(128i64.pow(k as u32)).inverse();
+    let (candidates, accepted) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+    // one candidate row; true if it is accepted (and then it is checked to be the softmax of its values)
+    let try_row = |kind: &Kind, c: &SmCols, t: &[u16; 2047], real: u32, r: &[i64], mx: i64, z: &[i64], sum: i64, vary: usize, out_v: i64, carry: i64, dev: WDev, honest: &[i64], top: i64, true_sum: i64| -> bool {
+        let n = r.len();
+        let e: Vec<i64> = r.iter().map(|&v| usize::try_from(mx - v).ok().and_then(|d| t.get(d)).map_or(0, |&v| v as i64)).collect();
+        let mut cols = vec![BaseField::from(0u32); c.total];
+        cols[c.mx] = f(mx);
+        cols[c.s] = f(sum);
+        let sl = c.s_limbs.expect("wide columns");
+        match dev {
+            WDev::RawS(k) => cols[sl[k]] = scaled(f(sum), k),
+            WDev::ZeroS => {}
+            WDev::BorrowS if sum >= 0 && (sum >> 14) & 127 >= 1 && (sum >> 7) & 127 <= 126 => {
+                let d = |k: u32| (sum >> (7 * k)) & 127;
+                (cols[sl[0]], cols[sl[1]], cols[sl[2]], cols[sl[3]]) = (f(d(0)), f(d(1) + 128), f(d(2) - 1), f(sum >> 21));
+            }
+            _ => put(&mut cols, &sl, f(sum)),
+        }
+        let s_top = cols[sl[2]] + cols[sl[3]] * f(128);
+        let mut outs = honest.to_vec();
+        outs[vary] = out_v;
+        for j in 0..n {
+            let ft = c.feature(j);
+            let w = ft.wide.clone().expect("wide columns");
+            let (o, cy) = if j == vary { (out_v, carry) } else { (honest[j], ((2048 * e[j] + sum) / (2 * sum.max(1)) == 1024) as i64) };
+            let mine = if j == vary { dev } else { WDev::None };
+            cols[ft.r] = f(r[j]);
+            cols[ft.d] = if let WDev::D(v) = mine { f(v) } else { f(mx - r[j]) };
+            cols[ft.z] = f(z[j]);
+            cols[ft.e] = if let WDev::E(v) = mine { f(v) } else { f(e[j]) };
+            cols[ft.c] = f(cy);
+            cols[ft.out] = f(o);
+            let g = if let WDev::G(v) = mine { f(v) } else { f(1023 - o) };
+            cols[ft.g] = g;
+            let ej = if let WDev::E(v) = mine { v } else { e[j] };
+            let rem = if let WDev::Rem(v) = mine { f(v) } else { f(2048 * ej + sum) - f(sum) * f(2 * (o + cy)) };
+            let rb = if let WDev::Rb(v) = mine { f(v) } else { f(2 * sum - 1) - rem };
+            if let WDev::RawRem(k) = mine { cols[ft.rem[k]] = scaled(rem, k) } else { put(&mut cols, &ft.rem, rem) }
+            if let WDev::RawRb(k) = mine { cols[ft.rb[k]] = scaled(rb, k) } else { put(&mut cols, &ft.rb, rb) }
+            if let WDev::RawOut(k) = mine { cols[w.out[k]] = scaled(f(o), k) } else { put(&mut cols, &w.out, f(o)) }
+            if let WDev::RawG(k) = mine { cols[w.g[k]] = scaled(g, k) } else { put(&mut cols, &w.g, g) }
+            let tv = if let WDev::T(v) = mine { f(v) } else { f(o + cy) * s_top };
+            match mine {
+                WDev::ZeroT => {}
+                WDev::RawT(k) => cols[w.t[k]] = scaled(tv, k),
+                _ => put(&mut cols, &w.t, tv),
+            }
+        }
+        candidates.set(candidates.get() + 1);
+        let pre = [BaseField::from(1u32), BaseField::from(real), BaseField::from(3 * real)];
+        let interface: Vec<SecureField> = (0..n).flat_map(|j| [oracle.tensor(tag_pre(0), 1, j as u32, f(r[j])), oracle.tensor(tag_x(1), 1, j as u32, f(outs[j]))]).collect();
+        let Some(nums) = oracle.accept(kind, &pre, &[], &cols, &interface) else { return false };
+        accepted.set(accepted.get() + 1);
+        let ctx = format!("n {n} real {real} r {:?} mx {mx} z {:?} sum {sum} out[{vary}] {out_v} carry {carry} deviation {dev:?}", &r[..n.min(4)], &z[..n.min(4)]);
+        assert_eq!(outs, honest, "SOUNDNESS: a row that is not the softmax of its values is accepted: {ctx}");
+        assert_eq!((mx, sum), (top, true_sum), "SOUNDNESS: a wrong maximum or sum is accepted: {ctx}");
+        for j in 0..n.min(8) {
+            assert_eq!(field_int(nums[2 * j]), Some(real as i64), "a real row consumes its values once: {ctx}");
+            assert_eq!(field_int(nums[2 * j + 1]), Some(-(3 * real as i64)), "and yields its outputs once per consumer: {ctx}");
+        }
+        true
+    };
+    let softmax = |eidx: usize, r: &[i64]| -> Vec<i64> { softmax_row_bits(eidx, &r.iter().map(|&v| v as i32).collect::<Vec<_>>(), BITS_WIDE).unwrap().iter().map(|&v| v as i64).collect() };
+
+    // ---- small rows ----
+    for n in [2usize, 3] {
+        for eidx in if full() { vec![0usize, 4, 9, 14, 28] } else if n == 2 { vec![4, 14] } else { vec![9] } {
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None };
+            let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
+            let c = SmCols::of(&spec);
+            assert!(c.is_wide());
+            let t = &SOFTMAX_TABLES[eidx];
+            let values: Vec<i64> = if n == 3 && !full() { vec![-1023, 0, 5] } else { vec![-1023, -3, 0, 1, 5, 1023] };
+            let mut rs: Vec<Vec<i64>> = vec![vec![]];
+            for _ in 0..n {
+                rs = rs.into_iter().flat_map(|r| values.iter().map(move |&v| [r.clone(), vec![v]].concat()).collect::<Vec<_>>()).collect();
+            }
+            for r in &rs {
+                let honest = softmax(eidx, r);
+                let top = *r.iter().max().unwrap();
+                let mut mxs: Vec<i64> = r.iter().copied().chain([top + 1, top - 1, 1023, -1023]).collect();
+                mxs.sort();
+                mxs.dedup();
+                let mut honest_accepted = false;
+                for real in [1u32, 0] {
+                    for &mx in &mxs {
+                        let e: Vec<i64> = r.iter().map(|&v| usize::try_from(mx - v).ok().and_then(|d| t.get(d)).map_or(0, |&v| v as i64)).collect();
+                        let true_sum: i64 = e.iter().sum();
+                        for z_bits in 0..1u32 << n {
+                            let z: Vec<i64> = (0..n).map(|j| ((z_bits >> j) & 1) as i64).collect();
+                            for sum in [true_sum, true_sum + 1, true_sum - 1, 4096, e[0]] {
+                                for vary in 0..n {
+                                    let mut out_values: Vec<i64> = (honest[vary] - 2..=honest[vary] + 2).chain([-1, 0, 1, 1022, 1023, 1024, 1025]).collect();
+                                    out_values.sort();
+                                    out_values.dedup();
+                                    for out_v in out_values {
+                                        for carry in [0i64, 1, 2, 1024 - out_v] {
+                                            let devs = if out_v == honest[vary] || out_v == honest[vary] + 1 {
+                                                vec![
+                                                    WDev::None, WDev::D(0), WDev::D(mx - r[vary] + 1), WDev::E(e[vary] + 1), WDev::E(4096), WDev::G(0), WDev::G(1024 - out_v),
+                                                    WDev::Rem(0), WDev::Rb(0), WDev::RawRem(0), WDev::RawRb(0), WDev::RawRem(3), WDev::RawRb(3),
+                                                    WDev::RawOut(0), WDev::RawOut(1), WDev::RawG(0), WDev::RawG(1), WDev::RawT(0), WDev::RawT(1), WDev::ZeroT, WDev::T(0), WDev::T(1),
+                                                    WDev::RawS(0), WDev::RawS(3), WDev::BorrowS, WDev::ZeroS,
+                                                ]
+                                            } else {
+                                                vec![WDev::None, WDev::RawRem(0), WDev::RawRb(3), WDev::RawOut(0), WDev::RawOut(1), WDev::RawG(0), WDev::RawG(1), WDev::ZeroT, WDev::RawT(1)]
+                                            };
+                                            for dev in devs {
+                                                honest_accepted |= try_row(&kind, &c, t, real, r, mx, &z, sum, vary, out_v, carry, dev, &honest, top, true_sum) && real == 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(honest_accepted, "COMPLETENESS: the honest wide softmax row of {r:?} is not accepted (n {n}, table {eidx})");
+            }
+        }
+    }
+    let small = (candidates.get(), accepted.get());
+    // ---- large rows: the sum is large enough for 2 S q to pass the modulus ----
+    for n in if full() { vec![256usize, 512, 992, 1024] } else { vec![256, 512, 1024] } {
+        for eidx in [28usize, 10] {
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None };
+            let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
+            let c = SmCols::of(&spec);
+            let t = &SOFTMAX_TABLES[eidx];
+            let mut dominant = vec![-1023i64; n];
+            dominant[7] = 1023;
+            let mut steps: Vec<i64> = (0..n as i64).map(|j| 5 - j % 3).collect();
+            steps[n - 1] = 5;
+            for r in [vec![7i64; n], dominant, steps] {
+                let honest = softmax(eidx, &r);
+                let top = *r.iter().max().unwrap();
+                let first = r.iter().position(|&v| v == top).unwrap();
+                let mut z = vec![0i64; n];
+                z[first] = 1;
+                let e: Vec<i64> = r.iter().map(|&v| t[(top - v) as usize] as i64).collect();
+                let sum: i64 = e.iter().sum();
+                let mut honest_ok = false;
+                for vary in [first, n - 1] {
+                    // the outputs: around the honest one, the small ones, the edges, and the quotients of the division modulo p
+                    let mut out_values: Vec<i64> = (honest[vary] - 2..=honest[vary] + 2).chain(0..=8).chain([1021, 1022, 1023, 1024, 1025]).collect();
+                    let lhs = 2048 * e[vary] + sum;
+                    for k in 1..=4i64 {
+                        let wrapped = (lhs + k * P) / (2 * sum);
+                        out_values.extend([wrapped - 1, wrapped, wrapped + 1].into_iter().filter(|q| (0..=1025).contains(q)));
+                    }
+                    out_values.sort();
+                    out_values.dedup();
+                    for out_v in out_values {
+                        for carry in [0i64, 1] {
+                            // (RawS(0): the whole sum in the lowest limb, so S_top = 0 and every t = 0; ZeroS: the same with limbs that are not the sum)
+                            for dev in [WDev::None, WDev::ZeroT, WDev::RawT(0), WDev::RawT(1), WDev::BorrowS, WDev::RawS(0), WDev::RawS(3), WDev::ZeroS] {
+                                honest_ok |= try_row(&kind, &c, t, 1, &r, top, &z, sum, vary, out_v, carry, dev, &honest, top, sum);
+                            }
+                        }
+                    }
+                }
+                assert!(honest_ok, "COMPLETENESS: the honest wide softmax row of {n} features is not accepted (table {eidx})");
+            }
+        }
+    }
+    oracle.act.borrow_mut().clear();
+    println!("wide softmax rows: {} candidates, {} accepted (small rows: {} and {})", candidates.get(), accepted.get(), small.0, small.1);
+    assert!(small.1 > 100 && accepted.get() > small.1);
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------------------
 // Independent review of the softmax (reviewer's tests; names start with `audit_`)
 
@@ -942,7 +1579,7 @@ fn audit_softmax_nonbit_selectors_and_signed_outputs() {
     };
     for n in [2usize, 3] {
         for eidx in [3usize, 5, 9] {
-            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0 };
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
             let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
             let c = SmCols::new(n);
             let t = &SOFTMAX_TABLES[eidx];
@@ -982,7 +1619,7 @@ fn audit_softmax_nonbit_selectors_and_signed_outputs() {
     // 1024 features: the largest sum, a dominant element, a tie of two
     let n = 1024;
     for eidx in [25usize, 12, 0] {
-        let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0 };
+        let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
         let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
         let c = SmCols::new(n);
         let t = &SOFTMAX_TABLES[eidx];

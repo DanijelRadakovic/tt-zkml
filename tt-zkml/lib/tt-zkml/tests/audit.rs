@@ -480,12 +480,12 @@ fn g3_malformed_proofs_are_rejected_without_panicking() {
 #[test]
 fn g4_statements_with_too_many_range_lookups_are_refused() {
     use tt_zkml::air::{check_lookup_budget, layout, range_lookups};
-    let spec = |relu| LayerSpec { m: 2048, k: 1024, n: 1024, act: Activation::from(relu), ko: -18, kw: 7, kx: 5 };
+    let spec = |relu| LayerSpec { m: 2048, k: 1024, n: 1024, act: Activation::from(relu), ko: -18, kw: 7, kx: 5, bits: 7, bias: false, skip_from: Option::None };
     let big: Vec<LayerSpec> = (0..64).map(|l| spec(l % 2 == 0)).collect();
     validate(&big).unwrap(); // every limit of a single layer is respected
     assert!(range_lookups(&layout(&big)) >= (1u128 << 31) - 1);
     assert!(check_lookup_budget(&layout(&big)).is_err());
-    let small = vec![LayerSpec { m: 32, k: 64, n: 32, act: Activation::Relu, ko: -12, kw: 7, kx: 5 }];
+    let small = vec![LayerSpec { m: 32, k: 64, n: 32, act: Activation::Relu, ko: -12, kw: 7, kx: 5, bits: 7, bias: false, skip_from: Option::None }];
     assert!(check_lookup_budget(&layout(&small)).is_ok());
 }
 

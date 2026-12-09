@@ -32,7 +32,9 @@ static_assert(
     zkml::network::lut_tables_per_activation == zkml::activation_tables::N_E && zkml::network::lut_tables_softmax == zkml::activation_tables::SOFTMAX_N_E &&
         zkml::network::act_relu == static_cast<uint32_t>(Activation::ReLU) && zkml::network::act_sigmoid == static_cast<uint32_t>(Activation::Sigmoid) &&
         zkml::network::act_tanh == static_cast<uint32_t>(Activation::Tanh) && zkml::network::act_leaky == static_cast<uint32_t>(Activation::LeakyReLU) &&
-        zkml::network::act_softmax == static_cast<uint32_t>(Activation::Softmax),
+        zkml::network::act_softmax == static_cast<uint32_t>(Activation::Softmax) &&
+        zkml::network::lut_tables_per_activation_wide == zkml::activation_tables::wide::N_E &&
+        zkml::network::lut_tables_softmax_wide == zkml::activation_tables::wide::SOFTMAX_N_E,
     "the kernels' view of the activations differs from the host's");
 static_assert(
     static_cast<uint32_t>(Activation::None) == 0 && static_cast<uint32_t>(Activation::ReLU) == 1 && static_cast<uint32_t>(Activation::Sigmoid) == 2 &&
@@ -60,12 +62,16 @@ struct LutLayout {
     std::vector<uint32_t> count;  // per layer: its number of tables (one per exponent, or 1)
     std::vector<uint32_t> fixed;  // per layer: 1 if its output has the fixed exponent 7
     std::vector<uint32_t> softmax;  // per layer: 1 for a softmax (its tables are two faces each)
-    uint32_t tables = 0;            // faces of the bank
+    uint32_t tables = 0;            // faces of the bank (wide: tables of four tiles)
+    bool wide = false;              // the tables of the 10-bit activations
 
-    uint32_t tiles() const { return (tables + zkml::network::luts_per_tile - 1) / zkml::network::luts_per_tile; }
+    uint32_t tiles() const {
+        return wide ? tables * zkml::network::lut_tiles_per_table_wide : (tables + zkml::network::luts_per_tile - 1) / zkml::network::luts_per_tile;
+    }
 
-    static LutLayout make(const std::vector<Activation>& activations) {
+    static LutLayout make(const std::vector<Activation>& activations, bool wide = false) {
         LutLayout p;
+        p.wide = wide;
         std::vector<uint32_t> shared(static_cast<uint32_t>(zkml::activation::Lut::Softmax) + 1, zkml::network::no_lut);  // by Lut value
         for (const Activation a : activations) {
             const auto lut = lut_of(a);
@@ -77,7 +83,8 @@ struct LutLayout {
                 continue;
             }
             const bool softmax = *lut == zkml::activation::Lut::Softmax;
-            const uint32_t n = zkml::activation::tables_of(*lut) * (softmax ? 2u : 1u);  // faces
+            const uint32_t count = wide ? zkml::activation::tables_of_wide(*lut) : zkml::activation::tables_of(*lut);
+            const uint32_t n = count * (softmax && !wide ? 2u : 1u);  // faces (wide: tables)
             uint32_t base = p.tables;
             if (*lut == zkml::activation::Lut::Leaky) {
                 p.tables += n;
@@ -88,7 +95,7 @@ struct LutLayout {
                 p.tables += n;
             }
             p.base.push_back(base);
-            p.count.push_back(zkml::activation::tables_of(*lut));
+            p.count.push_back(count);
             p.fixed.push_back(zkml::activation::has_fixed_exponent(*lut) ? 1u : 0u);
             p.softmax.push_back(softmax ? 1u : 0u);
         }
@@ -98,9 +105,49 @@ struct LutLayout {
 
 /// The bank as the row-major values of a UINT8 tensor `[32 * tiles, 32]` whose tiles, on the device, are the tables face by face. `slopes[l]` is
 /// used for the leaky ReLU layers only (`slopes` may be shorter than the layers if no later layer is one).
-inline std::vector<uint8_t> activation_bank_values(const std::vector<Activation>& activations, const std::vector<float>& slopes) {
-    const LutLayout layout = LutLayout::make(activations);
+/// `wide`: the bank of the 10-bit activations: table t is the tiles 4t .. 4t + 3, its 4096 bytes face after face (2048 little-endian 16-bit
+/// entries: for a table activation indexed by the sign and the magnitude of the value and holding the device's datum of the result, for
+/// the softmax the 2047 entries of the table of exp).
+inline std::vector<uint8_t> activation_bank_values(const std::vector<Activation>& activations, const std::vector<float>& slopes, bool wide = false) {
+    const LutLayout layout = LutLayout::make(activations, wide);
     std::vector<uint8_t> values(static_cast<size_t>(layout.tiles()) * 32 * 32, 0);
+    if (wide) {
+        // byte `b` of the bank as the device sees it (tile after tile, face after face) is this element of the row-major tensor
+        auto put16 = [&](uint32_t table, const std::vector<uint16_t>& entries) {
+            for (uint32_t i = 0; i < entries.size(); i++) {
+                for (uint32_t half = 0; half < 2; half++) {
+                    const uint32_t b = table * zkml::network::lut_bytes_wide + 2 * i + half;
+                    const uint32_t tile = b / 1024, face = (b / 256) % 4, in_face = b % 256;
+                    const uint32_t row = (face / 2) * 16 + in_face / 16, col = (face % 2) * 16 + in_face % 16;
+                    values[(static_cast<size_t>(tile) * 32 + row) * 32 + col] = static_cast<uint8_t>(entries[i] >> (8 * half));
+                }
+            }
+        };
+        std::vector<bool> done(layout.tables, false);
+        for (size_t l = 0; l < activations.size(); l++) {
+            const auto lut = lut_of(activations[l]);
+            if (!lut || done[layout.base[l]]) {
+                continue;
+            }
+            float slope = 0.0f;
+            if (*lut == zkml::activation::Lut::Leaky) {
+                if (l >= slopes.size()) {
+                    throw std::invalid_argument("execute_network: a leaky ReLU layer needs its slope");
+                }
+                slope = slopes[l];
+            }
+            for (uint32_t e = 0; e < layout.count[l]; e++) {
+                if (*lut == zkml::activation::Lut::Softmax) {
+                    const uint16_t* t = zkml::activation_tables::wide::SOFTMAX_TABLES[e];
+                    put16(layout.base[l] + e, std::vector<uint16_t>(t, t + zkml::activation::wide_entries));
+                } else {
+                    put16(layout.base[l] + e, zkml::activation::device_table_wide(zkml::activation::table_wide(*lut, e, slope)));
+                }
+                done[layout.base[l] + e] = true;
+            }
+        }
+        return values;
+    }
     auto put = [&](uint32_t t, const std::array<uint8_t, 256>& lut) {
         const uint32_t tile = t / 4, face = t % 4;
         for (uint32_t i = 0; i < 256; i++) {
@@ -150,6 +197,7 @@ struct ActivationBank {
     ttnn::Tensor tensor;
     std::vector<Activation> activations;
     std::vector<uint32_t> slope_bits;  // per layer: the bits of the slope of a leaky ReLU, 0 for the other layers
+    uint32_t activation_bits = 7;      // the bits of magnitude of the activations the tables are for (7 or 10)
 
     /// The slope bits `activation_bank_values` uses for these layers.
     static std::vector<uint32_t> bits_of(const std::vector<Activation>& activations, const std::vector<float>& slopes) {
@@ -162,8 +210,8 @@ struct ActivationBank {
         return bits;
     }
 
-    bool matches(const std::vector<Activation>& acts, const std::vector<float>& slopes) const {
-        return activations == acts && slope_bits == bits_of(acts, slopes);
+    bool matches(const std::vector<Activation>& acts, const std::vector<float>& slopes, uint32_t bits = 7) const {
+        return activations == acts && slope_bits == bits_of(acts, slopes) && activation_bits == bits;
     }
 };
 

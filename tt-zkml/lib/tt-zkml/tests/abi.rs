@@ -44,13 +44,13 @@ fn lcg(seed: u64, n: usize, lo: f32, hi: f32) -> Vec<f32> {
 fn forward_on_the_device() {
     assert!(device::num_devices().unwrap() >= 1);
     let dev = Device::open(0).unwrap();
-    let layers = [Layer { in_features: 64, out_features: 128, activation: Activation::Relu }, Layer { in_features: 128, out_features: 32, activation: Activation::None }];
+    let layers = [Layer { in_features: 64, out_features: 128, activation: Activation::Relu, bias: false, skip_from: Option::None }, Layer { in_features: 128, out_features: 32, activation: Activation::None, bias: false, skip_from: Option::None }];
     let mut model = Model::new(&dev, &layers, Dtype::Bf16).unwrap();
 
     // not loaded yet, a wrong batch, a wrong chain
     let x = lcg(1, 64 * 64, -2.0, 2.0);
     assert!(model.forward(&x, 64).is_err());
-    assert!(Model::new(&dev, &[Layer { in_features: 64, out_features: 128, activation: Activation::None }, Layer { in_features: 64, out_features: 32, activation: Activation::None }], Dtype::Bf16).is_err());
+    assert!(Model::new(&dev, &[Layer { in_features: 64, out_features: 128, activation: Activation::None, bias: false, skip_from: Option::None }, Layer { in_features: 64, out_features: 32, activation: Activation::None, bias: false, skip_from: Option::None }], Dtype::Bf16).is_err());
 
     model.load_parameters(&[lcg(2, 64 * 128, -1.0, 1.0), lcg(3, 128 * 32, -1.0, 1.0)]).unwrap();
     assert!(model.forward(&x, 16).is_err());

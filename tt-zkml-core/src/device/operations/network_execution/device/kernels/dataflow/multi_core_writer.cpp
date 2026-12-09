@@ -35,7 +35,7 @@
  *
  * The first core of the grid also writes the scalers: the first element of tile i of the scalers tensor.
  *
- * **Compile-time args**: `[0]` layers, `[1]` CAP_ACC, `[2]` CAP_ACT, `[3]` R, `[4]` C, `[5]` mt, `[6]` 1 if a layer is a softmax, then `TensorAccessorArgs` of out, of the
+ * **Compile-time args**: `[0]` layers, `[1]` CAP_ACC, `[2]` CAP_ACT, `[3]` R, `[4]` C, `[5]` mt, `[6]` bit 0: a layer is a softmax, bit 1: 10-bit activations (16-bit tiles), then `TensorAccessorArgs` of out, of the
  * scalers and of the accumulators.
  * **Runtime args**: `[0]` out address, `[1]` scalers address, `[2]` acc address, `[3]` grid row, `[4]` grid column, `[5]` column tiles of
  * the packed accumulators, `[6]` the nonce of the launch (multi_core_layout.hpp), then per layer one word (`Nt`, bit 31: the layer is a softmax; one word because the arguments of a deep network are what limits its depth: the first column tile of a layer's accumulator is the sum of the `Nt` before it), then the NoC `(x, y)` of the R cores of
@@ -51,12 +51,14 @@ constexpr uint32_t CAP_ACT = get_compile_time_arg_val(2);
 constexpr uint32_t R = get_compile_time_arg_val(3);
 constexpr uint32_t C = get_compile_time_arg_val(4);
 constexpr uint32_t mt = get_compile_time_arg_val(5);
-constexpr bool VIA_WRITER = C > 1 || get_compile_time_arg_val(6) == 1;  // the output of every layer goes through this kernel
+constexpr bool HAS_SOFTMAX = (get_compile_time_arg_val(6) & 1) != 0;
+constexpr bool WIDE = (get_compile_time_arg_val(6) & 2) != 0;  // the activations are 10-bit values in 16-bit tiles
+constexpr bool VIA_WRITER = C > 1 || HAS_SOFTMAX;  // the output of every layer goes through this kernel
 constexpr uint32_t ARGS = 7;
 constexpr uint32_t ARGS_PER_LAYER = 1;
 constexpr uint32_t COL_PEERS = ARGS + ARGS_PER_LAYER * LAYERS;
 constexpr uint32_t ROW_PEERS = COL_PEERS + 2 * R;
-constexpr uint32_t u8_tile = 1024, i32_tile = 4096;
+constexpr uint32_t u8_tile = WIDE ? 2048 : 1024, i32_tile = 4096;  // (`u8_tile`: a tile of activations)
 
 static volatile tt_l1_ptr uint32_t* mail;
 static uint32_t mail_addr;
@@ -355,7 +357,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < mc::mail_store_word; i += mc::mail_slot_words) {
         mail[i + 1] = 0;
     }
-    if (get_compile_time_arg_val(6) == 1) {  // the tags of the softmax: "landed" and the last word of every slot
+    if (HAS_SOFTMAX) {  // the tags of the softmax: "landed" and the last word of every slot
         const uint32_t smx = get_write_ptr(mc::c_smx);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(smx) = 0;
         for (uint32_t round = 0; round < 2; round++) {

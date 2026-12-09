@@ -169,7 +169,9 @@ inline void quant_sm8_face(const uint dst_index_in0, const uint dst_index_in1, c
 // quant_sm8_lm_init(). The macros hold the sub-unit slots, so no other SFPU code may be issued between the first and
 // last row of a tile. Needs LREG4 = magic, LREG5 = -magic, LREG7 = 2^k; LREG0 to LREG3 carry the rows. See
 // tt-isa-documentation, SFPLOADMACRO.md.
-inline void quant_sm8_lm_init() {
+// `store`: how the result is stored. INT32: the raw sign-magnitude int32 (for the Int8 packer). INT8: the FPU's integer type, a sign and
+// 10 bits of magnitude laid over FP16, in the 16-bit view of DST (for 10-bit activations, see layer_sfpu.hpp "wide").
+inline void quant_sm8_lm_init(InstrModLoadStore store = InstrModLoadStore::INT32) {
     ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
     ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG4, RNE_MAGIC_BITS);
     ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG5, 0u - RNE_MAGIC_BITS);
@@ -187,8 +189,8 @@ inline void quant_sm8_lm_init() {
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
     TTI_SFPCONFIG(0, 4 + 0, 0);
     TTI_SFPNOP;
-    // Misc: StoreMod0 = INT32 (raw), delays count issued instructions on all four sub-units.
-    TTI_SFPCONFIG(0xF00 | static_cast<uint>(InstrModLoadStore::INT32), 8, 1);
+    // Misc: StoreMod0 = `store`, delays count issued instructions on all four sub-units.
+    TT_SFPCONFIG(0xF00 | static_cast<uint>(store), 8, 1);
     TTI_SFPNOP;
 }
 

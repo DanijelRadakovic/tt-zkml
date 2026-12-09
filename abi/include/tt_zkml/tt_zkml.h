@@ -108,7 +108,8 @@ TTZK_API void ttzk_model_destroy(ttzk_model* model);
 
 /**
  * Copies the weights to the device: the `W` of every layer, row-major `[in_features, out_features]`, one after the other in layer order.
- * `count` is the number of floats and must be the sum of `in_features * out_features`.
+ * `count` is the number of floats and must be the sum of `in_features * out_features`. A layer with a bias (`ttzk_layer_options`) has
+ * its `out_features` bias values right after its weights.
  */
 TTZK_API ttzk_status ttzk_model_load_parameters(ttzk_model* model, const float* weights, size_t count);
 
@@ -140,12 +141,57 @@ TTZK_API ttzk_status ttzk_trace_get_info(const ttzk_trace* trace, ttzk_trace_inf
 TTZK_API ttzk_status ttzk_trace_get_layer(const ttzk_trace* trace, uint32_t layer, ttzk_trace_layer* out_layer);
 /** The output of the last layer: `[batch, out_features of the last layer]` sign-magnitude int8 bytes (bit 7 = sign). */
 TTZK_API ttzk_status ttzk_trace_get_output(const ttzk_trace* trace, const uint8_t** out_data, size_t* out_len);
+
+/**
+ * A model with a chosen width of the quantized activations: `activation_bits` is 7 (what `ttzk_model_create` gives: values in [-127, 127])
+ * or 10 (values in [-1023, 1023]; the weights stay at [-127, 127]). Ten bits give 8 times finer steps, which deep networks need, for more
+ * device memory (the activations, and 4 KB per table of a table activation). Every activation is supported; sigmoid, tanh and softmax
+ * results are then in units of 1/1024 (output exponent 10). At most 2048 input features per layer.
+ */
+TTZK_API ttzk_status ttzk_model_create_ex(
+    ttzk_device* device, const ttzk_layer* layers, size_t n_layers, ttzk_dtype dtype, uint32_t activation_bits, ttzk_model** out_model);
+
+/** `ttzk_layer_options::skip_from` of a layer without a skip connection. */
+#define TTZK_NO_SKIP (-2)
+/**
+ * What a layer has besides `ttzk_layer`: `y = activation(x @ W + b + skip)`.
+ *
+ * `bias != 0`: the layer has a bias of `out_features` floats, which `ttzk_model_load_parameters` then expects right after the layer's
+ * weights. It is added to the accumulator at the accumulator's scale; a run where it is not below 2^23 at that scale fails
+ * (`ttzk_model_forward` returns an error).
+ *
+ * `skip_from`: the layer whose output (after its activation) is added before this layer's activation; -1 is the input of the network,
+ * `TTZK_NO_SKIP` none. It must be an earlier layer with as many output features as this one; a layer that is added by a layer other than
+ * the next one may have TTZK_ACT_RELU or TTZK_ACT_NONE only; at most two such outputs are kept at a time. A run where the added values are
+ * finer than the accumulator fails (with weights below 1 they are not).
+ */
+typedef struct ttzk_layer_options {
+    uint32_t bias;
+    int32_t skip_from;
+} ttzk_layer_options;
+/** `ttzk_model_create_ex` with the options of every layer (`options` has `n_layers` entries; NULL: no layer has a bias or a skip connection). */
+TTZK_API ttzk_status ttzk_model_create_with(
+    ttzk_device* device,
+    const ttzk_layer* layers,
+    const ttzk_layer_options* options,
+    size_t n_layers,
+    ttzk_dtype dtype,
+    uint32_t activation_bits,
+    ttzk_model** out_model);
+/** The bits of magnitude of the activations of the model that made the trace: 7 or 10. */
+TTZK_API ttzk_status ttzk_trace_get_activation_bits(const ttzk_trace* trace, uint32_t* out_bits);
+/**
+ * The output of a trace with 10-bit activations, `[batch, out_features of the last layer]` row-major: sign-magnitude 16-bit values (bit 15
+ * = sign, bits 0..9 = magnitude). `ttzk_trace_get_output` gives an empty array for such a trace, and this one for a 7-bit trace.
+ */
+TTZK_API ttzk_status ttzk_trace_get_output16(const ttzk_trace* trace, const uint16_t** out_data, size_t* out_len);
 /** `NULL` is allowed. */
 TTZK_API void ttzk_trace_destroy(ttzk_trace* trace);
 
 /**
  * The power-of-two quantization exponent: the largest `k` with `absmax * 2^k <= Q`, `Q = 2^(bits - 1) - 1`, at most 127
- * (the same definition the device computes and the host reference uses). `bits` is 8, 16 or 32.
+ * (the same definition the device computes and the host reference uses). `bits` is 8, 11, 16 or 32 (8: the weights and the 7-bit
+ * activations; 11: the 10-bit activations, `Q = 1023`).
  */
 TTZK_API ttzk_status ttzk_pot_k(float absmax, uint32_t bits, int32_t* out_k);
 

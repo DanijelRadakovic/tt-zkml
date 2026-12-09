@@ -33,6 +33,18 @@ pub struct ttzk_trace {
     _private: [u8; 0],
 }
 
+/// `ttzk_layer_options::skip_from` of a layer without a skip connection.
+pub const TTZK_NO_SKIP: i32 = -2;
+
+/// What a layer has besides `ttzk_layer`: a bias (its values follow the layer's weights in `ttzk_model_load_parameters`), and the layer
+/// whose output is added before the activation (-1: the input of the network, `TTZK_NO_SKIP`: none).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ttzk_layer_options {
+    pub bias: u32,
+    pub skip_from: i32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ttzk_layer {
@@ -92,6 +104,25 @@ extern "C" {
     pub fn ttzk_trace_get_info(trace: *const ttzk_trace, out_info: *mut ttzk_trace_info) -> ttzk_status;
     pub fn ttzk_trace_get_layer(trace: *const ttzk_trace, layer: u32, out_layer: *mut ttzk_trace_layer) -> ttzk_status;
     pub fn ttzk_trace_get_output(trace: *const ttzk_trace, out_data: *mut *const u8, out_len: *mut usize) -> ttzk_status;
+    pub fn ttzk_model_create_ex(
+        device: *mut ttzk_device,
+        layers: *const ttzk_layer,
+        n_layers: usize,
+        dtype: ttzk_dtype,
+        activation_bits: u32,
+        out_model: *mut *mut ttzk_model,
+    ) -> ttzk_status;
+    pub fn ttzk_model_create_with(
+        device: *mut ttzk_device,
+        layers: *const ttzk_layer,
+        options: *const ttzk_layer_options,
+        n_layers: usize,
+        dtype: ttzk_dtype,
+        activation_bits: u32,
+        out_model: *mut *mut ttzk_model,
+    ) -> ttzk_status;
+    pub fn ttzk_trace_get_activation_bits(trace: *const ttzk_trace, out_bits: *mut u32) -> ttzk_status;
+    pub fn ttzk_trace_get_output16(trace: *const ttzk_trace, out_data: *mut *const u16, out_len: *mut usize) -> ttzk_status;
     pub fn ttzk_trace_destroy(trace: *mut ttzk_trace);
 }
 

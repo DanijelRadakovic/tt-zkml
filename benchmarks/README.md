@@ -12,6 +12,8 @@ run.sh               builds both and runs the sweep -> results/raw.txt
 summarize.py         raw.txt -> results/results.md
 depth.sh             error against depth with random weights (1 to 1000 layers) -> results/depth_raw.txt
 mnist/               trained MNIST networks: train.py, run.sh, summarize.py -> results/mnist.md
+zkml_benchmark/      the dense MNIST networks of ZKML-Benchmark, with bias: convert.py, run.sh, summarize.py -> results/zkml_benchmark.md
+modulus/             the two MLP suites of Modulus Labs' "The Cost of Intelligence": architectures.py, run.sh, summarize.py -> results/modulus.md
 report.py            raw.txt -> the figures and the tables of benchmarks.typ (results/*.png, results/tables.typ)
 benchmarks.typ       the report: benchmarks.pdf (python3 -I report.py && typst compile benchmarks.typ benchmarks.pdf)
 ```
@@ -159,6 +161,95 @@ With trained weights tt-zkml keeps the accuracy of the float network up to 32 la
 rounding of every layer to 8 bits has added up to a wrong answer. LuminAIR is within 0.01 points wherever it ran (32 layers, for memory).
 The deep networks stay close to identity layers (that is how they train without bias, normalization or skip connections), so their
 breakdown is theirs, not a law. `benchmarks.pdf`, section 8, has the tables and the caveats.
+
+## The dense MNIST networks of ZKML-Benchmark
+
+[ZKML-Benchmark](https://github.com/Guy1m0/ZKML-Benchmark) compares EZKL, zkml, circomlib-ml and opML on six small MNIST networks. Its
+three fully connected ones (196-25-10, 784-56-10, 196-24-14-10: dense layers with bias, ReLU, about 5 200 and 44 500 parameters) run here
+with upstream's trained weights: `zkml_benchmark/convert.py` fetches the repository at a fixed revision and writes the networks and the
+test set, `zkml_benchmark/run.sh` measures them -> `results/zkml_benchmark.md`. Its three convolutional networks need convolution, which
+tt-zkml does not have. The weights are upstream's (GPL-3.0) and are not in git.
+
+- tt-zkml runs each network padded with zeros to multiples of 32 (224-32-32, 800-64-32, 224-32-32-32), which does not change the 10
+  outputs in floats; LuminAIR runs the widths as they are. What is proven are the 10 outputs of the last layer (as in upstream's circom
+  circuits), the class is the largest.
+- "Changed" is the share of the 9984 test images whose class is not the class of the float network (upstream's "accuracy loss").
+
+| Network | System | Images per proof | Changed | Prove | Prove per image | Memory |
+|---|---|---|---|---|---|---|
+| 196-25-10 | tt-zkml, 7-bit activations | 32 | 0.39 % | 112 ms | 3.5 ms | 203 MiB |
+| | tt-zkml, 10-bit activations | 32 | 0.09 % | 118 ms | 3.7 ms | 207 MiB |
+| | LuminAIR | 32 | 0.01 % | 624 ms | 19 ms | 940 MiB |
+| | LuminAIR | 1 | 0.01 % | 60 ms | 60 ms | 37 MiB |
+| 784-56-10 | tt-zkml, 7-bit activations | 32 | 0.29 % | 538 ms | 17 ms | 654 MiB |
+| | tt-zkml, 10-bit activations | 32 | 0.07 % | 541 ms | 17 ms | 671 MiB |
+| | LuminAIR | 32 | 0.00 % | 4.67 s | 146 ms | 7.3 GiB |
+| | LuminAIR | 1 | 0.00 % | 283 ms | 283 ms | 253 MiB |
+| 196-24-14-10 | tt-zkml, 7-bit activations | 32 | 0.87 % | 119 ms | 3.7 ms | 209 MiB |
+| | tt-zkml, 10-bit activations | 32 | 0.62 % | 123 ms | 3.9 ms | 214 MiB |
+| | LuminAIR | 32 | 0.00 % | 612 ms | 19 ms | 942 MiB |
+| | LuminAIR | 1 | 0.00 % | 52 ms | 52 ms | 37 MiB |
+
+Median of 3 runs, LuminAIR at tt-zkml's parameters. A batch of 32 is the smallest tt-zkml runs, so it has no row for one image.
+
+For orientation only, what upstream published for one image per proof (its author's machine, not run here; from its
+`benchmarks/benchmark_results.csv`): on 784-56-10, circomlib-ml 2.35 s and 2.3 GB with 0.04 % changed, zkml 21.7 s and 2.4 GB with
+0.00 %, EZKL 38 s and 4.8 GB with 0.00 % in its accuracy mode or 2.66 s and 221 MB with 6.4 % in its resources mode. Different
+machines, different proof systems and security levels: `results/zkml_benchmark.md` lists all of them next to the numbers measured here.
+
+- tt-zkml proves a batch of 32 in 0.11 to 0.54 s, 5 to 9 times faster than LuminAIR on the same batch, with 4 to 11 times less memory.
+- With 7-bit activations tt-zkml changes the class of 0.3 to 0.9 % of the images, with 10-bit activations of 0.07 to 0.6 %; LuminAIR of at
+  most 0.01 %. The accuracy on the test set moves by at most 0.1 points in every case.
+- 10-bit activations cost 1 to 5 % more proving time here.
+
+## The MLP suites of Modulus Labs' "The Cost of Intelligence"
+
+[The paper](https://eprint.iacr.org/2026/1063) compares six proof systems (Groth16, Gemini, Winterfell, Halo2, Plonky2, zkCNN), not
+zkML tools, on two suites of MLPs written as circuits in each: 12 networks of growing parameter count (49 k to 18 M parameters, 20 or
+30 layers of growing width) and 14 of growing depth (3 to 500 layers of 100 and 200 units). Every layer has a bias, all but the last
+ReLU. `modulus/architectures.txt` has the widths of all 26, read from the paper's benchmark code by `modulus/architectures.py` (the
+parameter counts agree with the paper's appendix); the paper's weights are not published, so the weights are generated here.
+`modulus/run.sh` -> `results/modulus.md`. The paper gives its results as charts, for one input per proof, on a 128 GB machine; they are
+not repeated here.
+
+tt-zkml proves a batch of 32 inputs (its smallest) with the widths padded with zeros; LuminAIR runs the widths as they are, at
+tt-zkml's parameters, for 32 inputs and for one. Memory limit 31 GiB, median of 3 runs:
+
+| Network | Parameters | Layers | tt-zkml: padding | prove 32 inputs | per input | memory | LuminAIR: prove 32 | prove 1 | memory (1) |
+|---|---|---|---|---|---|---|---|---|---|
+| FC_48564_params | 49 k | 20 | 32 | 0.76 s | 24 ms | 0.7 GiB | 5.07 s | 0.31 s | 0.3 GiB |
+| FC_177522_params | 179 k | 20 | 32 | 2.12 s | 66 ms | 2.1 GiB | 20.7 s | 0.70 s | 1.0 GiB |
+| FC_517529_params | 521 k | 30 | 64 | 5.55 s | 173 ms | 5.4 GiB | - | 2.45 s | 3.6 GiB |
+| FC_1195804_params | 1.2 M | 30 | 128 | 14.3 s | 448 ms | 13.9 GiB | - | 5.39 s | 7.7 GiB |
+| FC_2236477_params | 2.2 M | 30 | 128 | 23.2 s | 726 ms | 22.5 GiB | - | 11.1 s | 15.3 GiB |
+| FC_4107399_params | 4.1 M | 30 | 256 | out of memory | | | - | 11.1 s | 15.6 GiB |
+| FC_7770136_params | 7.8 M | 30 | 256 (10 bits only) | out of memory | | | - | 25.0 s | 30.8 GiB |
+| 11 M, 15 M, 18 M parameters | | 30 | | do not run or out of memory | | | - | - | |
+| FC_3_layers | 44 k | 3 | 32 | 0.48 s | 15 ms | 0.5 GiB | 5.12 s | 0.30 s | 0.2 GiB |
+| FC_10_layers | 175 k | 10 | 32 | 1.76 s | 55 ms | 1.7 GiB | 20.9 s | 0.71 s | 1.0 GiB |
+| FC_50_layers | 1.1 M | 50 | 32 | 10.7 s | 335 ms | 10.5 GiB | - | 5.63 s | 7.7 GiB |
+| FC_100_layers | 2.2 M | 100 | 32 | 20.1 s | 629 ms | 19.7 GiB | - | 11.3 s | 15.4 GiB |
+| FC_150_layers | 3.2 M | 150 | 32 | 29.2 s | 913 ms | 28.9 GiB | - | 11.3 s | 15.6 GiB |
+| FC_200_layers | 4.2 M | 200 | 32 | out of memory | | | - | 20.5 s | 28.4 GiB |
+| FC_350_layers | 7.2 M | 350 | 32 | out of memory | | | - | 25.0 s | 30.8 GiB |
+| FC_500_layers | 10.2 M | 500 | 32 | out of memory | | | - | - | |
+
+("-" for LuminAIR: more multiply-adds than it fits in this memory, not tried. `results/modulus.md` has all 26, the 10-bit runs,
+verification, proof sizes and the errors.)
+
+- **The same 32 inputs:** where both ran, tt-zkml proves them 7 to 12 times faster than LuminAIR. Per input, tt-zkml's batch costs
+  11 to 20 times less than a LuminAIR proof of one input.
+- **One input, which is what the paper measures:** tt-zkml has no batch below 32, so from about 0.5 M parameters on a single
+  LuminAIR proof is finished sooner than tt-zkml's batch (2.45 s against 5.55 s) and with less memory, and LuminAIR reaches 7.8 M
+  parameters and 350 layers here where tt-zkml stops at 2.2 M parameters and 150 layers.
+- **Padding costs:** the paper's widths are not multiples of 32 (100 becomes 128, 200 becomes 224: 43 % more multiply-adds in the depth
+  suite). A layer whose weights do not fit the memory of one core needs a grid of cores, and a grid needs every width to divide over its
+  columns: the wide networks are padded to 64, 128 or 256, and FC_4107399_params is run with 224 M multiply-adds instead of the 139 M of a padding to 32.
+- **What does not run on the device:** at 7 bits the networks from 7.8 M parameters on (a grid takes at most 1024 inputs per layer at 7 bits, and their layers are wider); at both widths
+  the two largest networks, whose layers do not fit the cores with any padding up to 512.
+- **The forward pass** on the card ran for every network that the device accepts, 0.2 to 18 ms for 32 inputs (500 layers: 18 ms).
+- **Precision** (generated weights, so a hard case): the error of the outputs is 2 to 12 % at 7 bits, 1 to 5 % at 10 bits, and 0.15
+  to 1.4 % for LuminAIR. 10-bit activations cost under 3 % more proving time.
 
 ## What the two proofs say (they are not the same statement)
 

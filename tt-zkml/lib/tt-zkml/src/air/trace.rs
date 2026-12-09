@@ -14,7 +14,7 @@ use stwo::prover::poly::BitReversedOrder;
 use stwo::prover::poly::circle::CircleEvaluation;
 use stwo_constraint_framework::LogupTraceGenerator;
 
-use super::act::TABLE_LEN;
+use super::act::table_len;
 use super::kind::{HIT_MAX_SHIFT, Kind, Lookups, Num, POW2_MAX_SHIFT, POW2_ROWS, QCols, RqCols, SmCols, Src, TABLE_MAX, TABLE_ROWS, Use, Which, layout};
 use super::spec::Activation;
 use super::spec::{LIMB_BASE, LayerSpec, Mode};
@@ -50,11 +50,17 @@ fn column(rows: usize, values: impl IntoIterator<Item = BaseField>) -> BaseColum
     v.into_iter().collect()
 }
 
-fn limbs(mut v: u32, n: usize) -> Option<Vec<u32>> {
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        out.push(v % LIMB_BASE);
-        v /= LIMB_BASE;
+/// `n` limbs of `v`, each in the range table `0 ..= 254`: the base-128 digits of a value below `128^n`, and digits up to 254 from the top limb
+/// down for a larger one, up to `254 * (128^n - 1) / 127` (the bound check of a wide requantization at the largest shift needs
+/// `2 * 1023 * 2^18`, just below `2^29 - 2`: with digits up to 127 only, such an honest row had no witness, audit round 9, R9W-1).
+fn limbs(v: u32, n: usize) -> Option<Vec<u32>> {
+    let mut v = v as u64;
+    let mut out = vec![0u32; n];
+    for t in (0..n).rev() {
+        let unit = (LIMB_BASE as u64).pow(t as u32);
+        let d = (v / unit).min(2 * LIMB_BASE as u64 - 2);
+        out[t] = d as u32;
+        v -= d * unit;
     }
     (v == 0).then_some(out)
 }
@@ -96,19 +102,43 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
     } else {
         acc
     };
+    let qmax = spec.qmax();
+    // wide activations: the limbs of `v + qmax` and of `qmax - v` (see `Signed`)
+    let put_signed = |cols: &mut Vec<BaseField>, s: &super::kind::Signed, v: i32| -> Result<(), WitnessError> {
+        let lo = u32::try_from(v as i64 + qmax as i64).ok().and_then(|u| limbs(u, 2));
+        let hi = u32::try_from(qmax as i64 - v as i64).ok().and_then(|u| limbs(u, 2));
+        let (lo, hi) = lo.zip(hi).ok_or_else(|| bad("a value is outside the range of the wide activations"))?;
+        for (&i, x) in s.lo.iter().chain(&s.hi).zip(lo.into_iter().chain(hi)) {
+            cols[i] = BaseField::from(x);
+        }
+        Ok(())
+    };
+    if let Some(w) = &c.wide {
+        put_signed(&mut cols, &w.out, out)?;
+        if let Some(h) = &w.half {
+            // (no tie: half = 0; a tie sets it below and writes these limbs again)
+            for (&i, x) in h.iter().zip(limbs((qmax / 2) as u32, 2).unwrap()) {
+                cols[i] = BaseField::from(x);
+            }
+        }
+    }
     match spec.mode() {
         Mode::Left(ko) => {
-            if acc.abs() > 127 {
-                return Err(bad("|acc| > 127 with a left shift"));
+            if acc.abs() > qmax {
+                return Err(bad("|acc| exceeds the largest activation with a left shift"));
             }
             if (a as i64) << ko != out as i64 {
                 return Err(bad("out != acc * 2^ko"));
             }
             let scaled = acc << ko;
-            if scaled.abs() > 127 {
-                return Err(bad("|acc| * 2^ko > 127"));
+            if scaled.abs() > qmax {
+                return Err(bad("|acc| * 2^ko exceeds the largest activation"));
             }
             cols[c.left_scaled.unwrap()] = BaseField::from(scaled);
+            if let Some((wa, ws)) = c.wide.as_ref().and_then(|w| w.left.as_ref()) {
+                put_signed(&mut cols, wa, acc)?;
+                put_signed(&mut cols, ws, scaled)?;
+            }
         }
         Mode::Right(sh) => {
             let r = c.right.as_ref().unwrap();
@@ -117,7 +147,7 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
             if rem.abs() > h {
                 return Err(bad("the output is not the rounded quotient"));
             }
-            let bound = 127i64 << sh;
+            let bound = (qmax as i64) << sh;
             if enforce_bound {
             put(&mut cols, &r.u1_limbs, u32::try_from(bound - acc as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
             put(&mut cols, &r.u2_limbs, u32::try_from(bound + acc as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
@@ -128,6 +158,12 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
                 }
                 cols[r.e] = BaseField::from(1u32);
                 cols[r.half] = BaseField::from(out / 2);
+                if let Some(hl) = c.wide.as_ref().and_then(|w| w.half.as_ref()) {
+                    let l = u32::try_from((out / 2) as i64 + (qmax / 2) as i64).ok().and_then(|u| limbs(u, 2)).ok_or_else(|| bad("the half of a tie is out of range"))?;
+                    for (&i, x) in hl.iter().zip(l) {
+                        cols[i] = BaseField::from(x);
+                    }
+                }
             } else {
                 put(&mut cols, &r.v1_limbs, (h - 1 + rem) as u32)?;
                 put(&mut cols, &r.v2_limbs, (h - 1 - rem) as u32)?;
@@ -148,8 +184,66 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
     Ok(cols)
 }
 
+/// The columns of one row of a bias component ([`super::kind::BCols`]): the float `(s, m, e')` of the bias, its quantization `q` at the
+/// exponent `kexp` of the accumulator, and the witness of the rounding. An error if `q` is not that quantization or a value has no limbs.
+pub fn bias_row(kexp: i32, b: &super::kind::BCols, row: usize, parts: (u32, u32, u32), q: i32) -> Result<Vec<BaseField>, WitnessError> {
+    let bad = |what: &str| WitnessError::Requant { row, what: format!("bias quantization: {what}") };
+    let (sign, m, ep) = parts;
+    let mut cols = vec![BaseField::from(0u32); b.total];
+    let put = |cols: &mut Vec<BaseField>, idx: &[usize], v: i64| -> Result<(), WitnessError> {
+        let l = u32::try_from(v).ok().and_then(|v| limbs(v, idx.len())).ok_or_else(|| bad("a value does not fit its limbs"))?;
+        for (&i, x) in idx.iter().zip(l) {
+            cols[i] = BaseField::from(x);
+        }
+        Ok(())
+    };
+    let raw = 150 - ep as i64 - kexp as i64;
+    if raw < 1 {
+        return Err(bad("the bias is too large for the exponent of the accumulator (it would be shifted left)"));
+    }
+    let clamp = raw > 24;
+    let sh = if clamp { POW2_MAX_SHIFT as i64 } else { raw };
+    let qa = q.unsigned_abs() as i64;
+    if (q < 0) != (sign == 1 && qa != 0) || (clamp && qa != 0) {
+        return Err(bad("the sign or a float that rounds to zero"));
+    }
+    let r = m as i64 - (qa << sh);
+    let half = 1i64 << (sh - 1);
+    let tie = r.abs() == half;
+    if r.abs() > half || (tie && qa % 2 != 0) {
+        return Err(bad("the value is not the float rounded to nearest, ties to even"));
+    }
+    cols[b.q] = BaseField::from(q);
+    cols[b.s] = BaseField::from(sign);
+    cols[b.m] = BaseField::from(m);
+    cols[b.ep] = BaseField::from(ep);
+    cols[b.qa] = BaseField::from(qa as u32);
+    cols[b.p2] = BaseField::from(1u32 << sh);
+    cols[b.sh] = BaseField::from(sh as u32);
+    cols[b.c] = BaseField::from(clamp as u32);
+    cols[b.diff] = BaseField::from(u32::try_from(if clamp { raw - 25 } else { 24 - raw }).map_err(|_| bad("the shift is out of range"))?);
+    cols[b.r] = BaseField::from(r as i32);
+    cols[b.e] = BaseField::from(tie as u32);
+    cols[b.sh2] = BaseField::from((26 - sh) as u32);
+    cols[b.n2] = BaseField::from(1u32 << (26 - sh));
+    put(&mut cols, &b.ml, m as i64)?;
+    put(&mut cols, &b.qal, qa)?;
+    put(&mut cols, &b.nowrap, (1i64 << (26 - sh)) - 1 - qa)?;
+    if tie {
+        put(&mut cols, &b.half, qa / 2)?;
+    } else {
+        put(&mut cols, &b.v1, half - 1 + r)?;
+        put(&mut cols, &b.v2, half - 1 - r)?;
+    }
+    if u32::try_from(raw - if clamp { 25 } else { 0 }).is_err() || (clamp && raw - 25 > 254) {
+        return Err(bad("the shift is out of range"));
+    }
+    Ok(cols)
+}
+
 /// The columns of one element of a float tensor: the float `(s, m, e')` (public), its quantization `q` and the witness of the rounding.
-/// `hit`: this element is the one that justifies the scaler (`2m > 127 * 2^sh`).
+/// `hit`: this element is the one that justifies the scaler (`2m > 127 * 2^sh`; `1023 * 2^sh` for the input of a network with wide
+/// activations, which is what `c` then has the columns of).
 pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i32, hit: bool) -> Result<Vec<BaseField>, WitnessError> {
     let bad = |what: &str| WitnessError::Requant { row, what: format!("float quantization: {what}") };
     let (sign, m, ep) = parts;
@@ -180,8 +274,9 @@ pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i3
     let m = m as i64;
     let qa = (m + half - 1 + ((m >> sh) & 1)) >> sh;
     let rem = m - qa * p2;
-    if qa > 127 || (qa == 127 && rem > 0) {
-        return Err(bad("the scaled float exceeds 127"));
+    let qmax: i64 = if n.wide.is_some() { (1 << super::spec::BITS_WIDE) - 1 } else { 127 };
+    if qa > qmax || (qa == qmax && rem > 0) {
+        return Err(bad("the scaled float exceeds the largest quantized value"));
     }
     if q != if sign == 1 { -(qa as i32) } else { qa as i32 } {
         return Err(bad("q is not the quantization of the float"));
@@ -206,8 +301,23 @@ pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i3
         put(&mut cols, &n.v1, half - 1 + rem)?;
         put(&mut cols, &n.v2, half - 1 - rem)?;
     }
-    let g = 127 - qa;
+    let g = qmax - qa;
     cols[n.g] = BaseField::from(g as u32);
+    if let Some(w) = &n.wide {
+        let pair = |cols: &mut Vec<BaseField>, idx: &[usize; 2], v: i64| {
+            for (&i, x) in idx.iter().zip(limbs(v as u32, 2).expect("at most 1023")) {
+                cols[i] = BaseField::from(x);
+            }
+        };
+        pair(&mut cols, &w.qa, qa);
+        pair(&mut cols, &w.g, g);
+        pair(&mut cols, &w.half, if rem.abs() == half { qa / 2 } else { 0 });
+        // qa * 2^sh below the modulus: n2 = 2^(26 - sh) and the limbs of 32 n2 - 1 - qa
+        let sh2 = 26 - sh;
+        cols[w.sh2] = BaseField::from(sh2 as u32);
+        cols[w.n2] = BaseField::from(1u32 << sh2);
+        put(&mut cols, &w.nowrap, 32 * (1i64 << sh2) - 1 - qa)?;
+    }
     if g == 0 {
         cols[n.z] = BaseField::from(1u32);
         put(&mut cols, &n.rn, -rem)?;
@@ -215,12 +325,12 @@ pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i3
         cols[n.ginv] = BaseField::from(g as u32).inverse();
     }
     if hit {
-        if sh > HIT_MAX_SHIFT || 2 * m <= 127 * p2 {
+        if sh > HIT_MAX_SHIFT || 2 * m <= qmax * p2 {
             return Err(bad("this element does not justify the scaler"));
         }
         cols[n.h] = BaseField::from(1u32);
         cols[n.hs] = BaseField::from((HIT_MAX_SHIFT - sh) as u32);
-        put(&mut cols, &n.hv, 2 * m - 127 * p2 - 1)?;
+        put(&mut cols, &n.hv, 2 * m - qmax * p2 - 1)?;
     }
     Ok(cols)
 }
@@ -229,8 +339,11 @@ pub fn quant_row(kexp: i32, c: &QCols, row: usize, parts: (u32, u32, u32), q: i3
 /// `outs`: the outputs to write (a forged witness may hold others than the softmax of `r`; the remainders then belong to the written outputs as far
 /// as they can); `None` writes the honest ones.
 pub fn softmax_columns(c: &SmCols, eidx: usize, r: &[i32], outs: Option<&[i32]>) -> Option<Vec<BaseField>> {
-    let t = super::act::tables::SOFTMAX_TABLES.get(eidx)?;
-    if r.len() > super::spec::MAX_SOFTMAX_FEATURES || r.iter().any(|v| !(-127..=127).contains(v)) {
+    // (the columns say which softmax: `c.is_wide()` is the one of the 10-bit activations)
+    let wide = c.is_wide();
+    let qmax: i64 = if wide { 1023 } else { 127 };
+    let t: &[u16] = if wide { super::act::wide_tables::SOFTMAX_TABLES.get(eidx)? } else { super::act::tables::SOFTMAX_TABLES.get(eidx)? };
+    if r.len() > super::spec::MAX_SOFTMAX_FEATURES || r.iter().any(|v| !(-qmax..=qmax).contains(&(*v as i64))) {
         return None;
     }
     let mx = *r.iter().max()?;
@@ -240,21 +353,41 @@ pub fn softmax_columns(c: &SmCols, eidx: usize, r: &[i32], outs: Option<&[i32]>)
     let mut cols = vec![BaseField::from(0u32); c.total];
     cols[c.mx] = BaseField::from(mx);
     cols[c.s] = BaseField::from(s as u32);
+    // the limbs of the sum (wide): S = S_low + 2^14 S_top
+    let s_top = s >> 14;
+    if let Some(sl) = &c.s_limbs {
+        for (&i, x) in sl.iter().zip(limbs(s as u32, sl.len())?) {
+            cols[i] = BaseField::from(x);
+        }
+    }
+    let pair = |cols: &mut Vec<BaseField>, idx: &[usize; 2], v: i64| {
+        if let Some(l) = u32::try_from(v).ok().and_then(|v| limbs(v, 2)) {
+            for (&i, x) in idx.iter().zip(l) {
+                cols[i] = BaseField::from(x);
+            }
+        }
+    };
     for j in 0..r.len() {
         let f = c.feature(j);
-        let q = (256 * e[j] + s) / (2 * s);
-        let honest = q.min(127);
+        let q = (2 * (qmax + 1) * e[j] + s) / (2 * s);
+        let honest = q.min(qmax);
         let out = outs.map_or(honest, |o| o[j] as i64);
-        // the quotient the written output stands for: out + c, with c set if the honest quotient is 128 and the output is its clamp
-        let carry = (q == 128 && out == 127) as i64;
-        let rem = 256 * e[j] + s - 2 * s * (out + carry);
+        // the quotient the written output stands for: out + c, with c set if the honest quotient is 128 (1024) and the output is its clamp
+        let carry = (q == qmax + 1 && out == qmax) as i64;
+        let rem = 2 * (qmax + 1) * e[j] + s - 2 * s * (out + carry);
+        if let Some(w) = &f.wide {
+            // limbs only where the values have them (a forged output leaves them zero)
+            pair(&mut cols, &w.out, out);
+            pair(&mut cols, &w.g, qmax - out);
+            pair(&mut cols, &w.t, (out + carry) * s_top);
+        }
         cols[f.r] = BaseField::from(r[j]);
         cols[f.d] = BaseField::from(mx - r[j]);
         cols[f.z] = BaseField::from((j == first_max) as u32);
         cols[f.e] = BaseField::from(e[j] as u32);
         cols[f.c] = BaseField::from(carry as u32);
         cols[f.out] = BaseField::from(out as i32);
-        cols[f.g] = BaseField::from((127 - out) as i32);
+        cols[f.g] = BaseField::from((qmax - out) as i32);
         // limbs only where the values are what the constraints need (a forged output leaves them zero: its row cannot satisfy the division)
         for (idx, v) in [(&f.rem, rem), (&f.rb, 2 * s - 1 - rem)] {
             if let Some(l) = u32::try_from(v).ok().and_then(|v| limbs(v, idx.len())) {
@@ -267,12 +400,12 @@ pub fn softmax_columns(c: &SmCols, eidx: usize, r: &[i32], outs: Option<&[i32]>)
     Some(cols)
 }
 
-/// The first element that justifies the scaler `kexp` (`2m > 127 * 2^sh`, with a shift of at most 20).
-fn first_hit(floats: &[f32], kexp: i32) -> Option<usize> {
+/// The first element that justifies the scaler `kexp` (`2m > qmax * 2^sh`, with a shift of at most 20).
+fn first_hit(floats: &[f32], kexp: i32, qmax: i64) -> Option<usize> {
     floats.iter().position(|&v| {
         let (_, m, ep) = float_parts(v);
         let sh = shift_of(ep, kexp) as i64;
-        (1..=HIT_MAX_SHIFT).contains(&sh) && 2 * m as i64 > 127 * (1i64 << sh)
+        (1..=HIT_MAX_SHIFT).contains(&sh) && 2 * m as i64 > qmax * (1i64 << sh)
     })
 }
 
@@ -322,9 +455,10 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
     let mut pow2_mult = vec![0u32; POW2_ROWS];
     // per activation table (its id): how often each of its rows is looked up
     // (the tables are the last components of the layout: their counters exist before the rows that use them are counted)
-    let mut act_mult: std::collections::BTreeMap<u32, Vec<u32>> = kinds
+    // (with the length of one of its tables: 255, or 2047 for 10-bit activations)
+    let mut act_mult: std::collections::BTreeMap<u32, (usize, Vec<u32>)> = kinds
         .iter()
-        .filter_map(|k| if let Kind::ActTable { aid, act } = k { Some((*aid, vec![0u32; act.n_tables() * TABLE_LEN])) } else { None })
+        .filter_map(|k| if let Kind::ActTable { aid, act, bits } = k { Some((*aid, (table_len(*bits), vec![0u32; act.n_tables_bits(*bits) * table_len(*bits)]))) } else { None })
         .collect();
     let mut act_tables = Vec::new();
     for kind in kinds {
@@ -337,10 +471,10 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
         }
         let rows = 1usize << kind.log_size();
         let base: Vec<BaseColumn> = match &kind {
-            Kind::Matmul { layer, spec } => {
+            Kind::Matmul { layer, spec, skip } => {
                 let (k, n) = (spec.k, spec.n);
                 let (qx, qw, acc) = (w.x(*layer), &w.q_w[*layer], &w.acc[*layer]);
-                let mut cols = Vec::with_capacity(2 * k + 1);
+                let mut cols = Vec::with_capacity(2 * k + 3);
                 for kk in 0..k {
                     cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(qx[(r / n) * k + kk]))));
                 }
@@ -348,15 +482,46 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                     cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(qw[kk * n + r % n]))));
                 }
                 cols.push(column(rows, acc.iter().map(|&a| BaseField::from(a))));
+                // the bias of the row's column, and the activation its skip connection adds (a forged witness may lack them: zeros then)
+                if spec.bias {
+                    let bq = &w.b_q[*layer];
+                    cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(bq.get(r % n).copied().unwrap_or(0)))));
+                }
+                if let Some((src, _)) = skip {
+                    let a: &[i32] = if *src < 0 { &w.q_x0 } else { w.out.get(*src as usize).map_or(&[], |o| o.as_slice()) };
+                    cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(a.get(r).copied().unwrap_or(0)))));
+                }
                 cols
+            }
+            Kind::Bias { layer, spec, kexp } => {
+                let b = super::kind::BCols::new();
+                let (floats, qs) = (&w.b_float[*layer], &w.b_q[*layer]);
+                let mut table = vec![Vec::with_capacity(rows); b.total];
+                for r in 0..rows {
+                    // (a padding row is the float +0, which rounds to 0)
+                    let (parts, q) = if r < spec.n { (floats.get(r).map_or((0, 0, 1), |v| float_parts(*v)), qs.get(r).copied().unwrap_or(0)) } else { ((0, 0, 1), 0) };
+                    let row = match bias_row(*kexp, &b, r, parts, q) {
+                        Ok(row) => row,
+                        Err(e) if checked => return Err(e),
+                        // unchecked: the values as they are, the witness of the rounding left zero
+                        Err(_) => {
+                            let mut row = vec![BaseField::from(0u32); b.total];
+                            (row[b.q], row[b.s], row[b.m], row[b.ep]) = (BaseField::from(q), BaseField::from(parts.0), BaseField::from(parts.1), BaseField::from(parts.2));
+                            row
+                        }
+                    };
+                    row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v));
+                }
+                table.into_iter().map(|col| column(rows, col)).collect()
             }
             Kind::Tensor { layer, which, kexp, .. } => {
                 let (floats, qs) = match which {
                     Which::X => (&w.x0_float, &w.q_x0),
                     Which::W => (&w.w_float[*layer], &w.q_w[*layer]),
                 };
-                let c = QCols::new(*kexp);
-                let hit_row = if c.nz.is_some() { first_hit(floats, *kexp) } else { None };
+                let c = kind.qcols(*kexp);
+                let qmax = if c.nz.as_ref().is_some_and(|n| n.wide.is_some()) { (1i64 << super::spec::BITS_WIDE) - 1 } else { 127 };
+                let hit_row = if c.nz.is_some() { first_hit(floats, *kexp, qmax) } else { None };
                 if c.nz.is_some() && hit_row.is_none() && checked {
                     return Err(WitnessError::ScalerExponent { what: format!("{which:?} tensor of layer {layer}"), expected: *kexp, found: *kexp });
                 }
@@ -385,7 +550,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 // `act`; without, the output of the layer is the requantized value.
                 let (acc, out) = (&w.acc[*layer], if c.act.is_some() || spec.act == Activation::Softmax { &w.pre[*layer] } else { &w.out[*layer] });
                 // a padding row holds r = 0 and T[0] (every row is looked up in the table)
-                let pad_act = act.and_then(|a| spec.act.table(a.eidx as usize)).map_or(0, |t| t[127] as i32);
+                let pad_act = act.and_then(|a| spec.act.table_bits(a.eidx as usize, spec.bits)).map_or(0, |t| t[spec.qmax() as usize]);
                 let act_value = |r: usize| if r < acc.len() { w.out[*layer].get(r).copied().unwrap_or(0) } else { pad_act };
                 let t = spec.hit_threshold();
                 let hit_row = (spec.mode() != Mode::Zero).then(|| acc.iter().position(|a| a.unsigned_abs() >= t)).flatten();
@@ -416,7 +581,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
             Kind::Softmax { layer, spec, eidx, .. } => {
-                let c = SmCols::new(spec.n);
+                let c = SmCols::of(spec);
                 let n = spec.n;
                 let (pre, out) = (&w.pre[*layer], &w.out[*layer]);
                 let mut table = vec![Vec::with_capacity(rows); c.total];
@@ -426,7 +591,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                     let outs: Option<Vec<i32>> = (i < spec.m).then(|| (0..n).map(|j| out.get(i * n + j).copied().unwrap_or(0)).collect());
                     match softmax_columns(&c, *eidx as usize, &r, outs.as_deref()) {
                         Some(row) => row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v)),
-                        None if checked => return Err(WitnessError::Requant { row: i, what: "softmax: a requantized value is outside the int8 range".into() }),
+                        None if checked => return Err(WitnessError::Requant { row: i, what: "softmax: a requantized value is outside the range of the activations".into() }),
                         // unchecked: the values as they are, the rest zero
                         None => {
                             let mut row = vec![BaseField::from(0u32); c.total];
@@ -445,6 +610,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
         let base = hooked(&kind, base);
         let model = match &kind {
             Kind::Tensor { layer, which: Which::W, .. } => model_columns(&w.w_float[*layer], rows),
+            Kind::Bias { layer, .. } => model_columns(&w.b_float[*layer], rows),
             _ => Vec::new(),
         };
         let built = BuiltComponent::new(kind, base, model);
@@ -463,7 +629,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
     for kind in act_tables {
         let Kind::ActTable { aid, .. } = &kind else { unreachable!() };
         let rows = 1usize << kind.log_size();
-        let counts = &act_mult[aid];
+        let counts = &act_mult[aid].1;
         let column_act = column(rows, (0..rows).map(|i| BaseField::from(counts.get(i).copied().unwrap_or(0))));
         let columns = hooked(&kind, vec![column_act]);
         components.push(BuiltComponent::new(kind, columns, Vec::new()));
@@ -485,7 +651,7 @@ fn hooked(kind: &Kind, mut base: Vec<BaseColumn>) -> Vec<BaseColumn> {
 }
 
 /// Counts how often each table value is looked up by the component (padding rows included).
-fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32], act_mult: &mut std::collections::BTreeMap<u32, Vec<u32>>) {
+fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32], act_mult: &mut std::collections::BTreeMap<u32, (usize, Vec<u32>)>) {
     let rows = 1usize << c.kind.log_size();
     for u in c.kind.uses() {
         match u {
@@ -507,11 +673,12 @@ fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32],
             }
             Use::Act { aid, eidx, r: Src::Col(i), offset, .. } => {
                 // the row of the table is given by r alone; a forged output that is not T[r] finds no row and the sums do not cancel
-                let Some(counts) = act_mult.get_mut(&aid) else { continue };
+                let Some((len, counts)) = act_mult.get_mut(&aid) else { continue };
+                let len = *len;
                 for row in 0..rows {
                     let v = (c.base[i].at(row) + BaseField::from(offset)).0; // in M31: a negative value is p - |x|
-                    let index = eidx as usize * TABLE_LEN + v as usize;
-                    if (v as usize) < TABLE_LEN && index < counts.len() {
+                    let index = eidx as usize * len + v as usize;
+                    if (v as usize) < len && index < counts.len() {
                         counts[index] += 1;
                     }
                 }

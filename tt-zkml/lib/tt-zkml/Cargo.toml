@@ -56,3 +56,28 @@ required-features = ["forgery"]
 name = "forgery_fuzz"
 path = "tests/forgery_fuzz.rs"
 required-features = ["forgery"]
+
+[[test]]
+name = "wide"
+path = "tests/wide.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "residual"
+path = "tests/residual.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r9_skip"
+path = "tests/r9_skip.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r9_wide"
+path = "tests/r9_wide.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r9_bias"
+path = "tests/r9_bias.rs"
+required-features = ["forgery"]

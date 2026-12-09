@@ -44,6 +44,88 @@ fn main() {
     forged_traces(&net, &trace);
     forged_activations(&net, &proof);
     println!("mixed activations: ok");
+    // 10-bit activations (weights of 7 bits; ReLU and no activation): the device's run is proven and verified, in both float formats and on
+    // several shapes, the forgeries are refused, and a proof is of its width: it does not verify against the commitment of the 7-bit model.
+    for (dims, batch, dtype, seed) in
+        [(vec![64, 128, 64, 32], 32, Dtype::F32, 51), (vec![32, 96, 32], 64, Dtype::Bf16, 52), (vec![32, 64], 32, Dtype::F32, 53), (vec![2048, 32, 32], 32, Dtype::Bf16, 54)]
+    {
+        let net = Network::new(dtype, &dims, batch, seed).wide();
+        let (trace, proof) = honest_proof(&device, &net);
+        assert!(trace.output_values().iter().any(|v| v.abs() > 127), "the outputs use more than 7 bits");
+        forged_traces(&net, &trace);
+        if dims.len() == 4 {
+            forged_proofs(&net, &proof);
+        }
+        let mut narrow = Network::new(dtype, &dims, batch, seed);
+        narrow.input = net.input.clone();
+        assert!(proof::verify(&proof, &narrow.public()).is_err(), "a 10-bit proof verifies against the 7-bit model");
+        let (_, narrow_proof) = honest_proof(&device, &narrow);
+        assert!(proof::verify(&narrow_proof, &net.public()).is_err(), "a 7-bit proof verifies against the 10-bit model");
+        println!("10-bit activations {dims:?} batch {batch} {dtype:?}: ok ({} proof bytes, 7 bits: {})", proof.bytes.len(), narrow_proof.bytes.len());
+    }
+    // a deep one
+    let dims: Vec<u32> = (0..=48).map(|l| if l % 2 == 0 { 32 } else { 64 }).collect();
+    honest_proof_of(&device, &Network::new(Dtype::F32, &dims, 32, 55).wide(), false);
+    println!("10-bit activations, 48 layers: ok");
+    // every table activation and the softmax with 10-bit activations, on one core and (the larger ones) on the grid the device chooses
+    for (dims, acts, batch, dtype, seed) in [
+        (vec![32, 64, 32], vec![Gelu, None], 32, Dtype::F32, 56),
+        (vec![64, 96, 32, 64], vec![Sigmoid, Tanh, Swish], 32, Dtype::Bf16, 57),
+        (vec![32, 64, 64], vec![LeakyRelu(0.2), Softmax], 32, Dtype::F32, 58),
+        (vec![64, 64, 32, 96, 32], vec![Softmax, Relu, Gelu, Softmax], 64, Dtype::Bf16, 59),
+        (vec![256, 256, 256, 128], vec![Gelu, Gelu, Softmax], 128, Dtype::F32, 60),
+    ] {
+        let net = Network::with_activations(dtype, &dims, &acts, batch, seed).wide();
+        let (trace, proof) = honest_proof(&device, &net);
+        if acts.last() == Some(&Softmax) {
+            assert_eq!(trace.output_exponent, 10, "a softmax output is in units of 1/1024");
+        }
+        forged_traces(&net, &trace);
+        if dims.len() == 3 {
+            forged_proofs(&net, &proof);
+            forged_activations(&net, &proof);
+        }
+        println!("10-bit activations {acts:?} {dims:?} batch {batch} {dtype:?}: ok ({} proof bytes)", proof.bytes.len());
+    }
+    // Bias and skip connections: residual networks run on the device (one core, and a grid where the operation chooses one), proven and
+    // verified, with 7 and with 10 bits; the dequantized output is the float network's; forgeries are refused; and the proof is of the
+    // model with its biases and its connections, not of the plain one.
+    {
+        let no = Option::None;
+        let cases: Vec<(Vec<u32>, Vec<Activation>, Vec<bool>, Vec<Option<i32>>, u32, Dtype, u64)> = vec![
+            (vec![32, 64, 32], vec![Relu, None], vec![true, true], vec![no, no], 32, Dtype::F32, 71),
+            (vec![64, 64, 64, 64, 64, 64, 32], vec![Relu, Relu, Relu, Relu, Relu, None], vec![true; 6], vec![no, no, Some(0), no, Some(2), no], 32, Dtype::Bf16, 72),
+            (vec![64, 64, 64, 128, 64, 32], vec![None, None, Gelu, None, Softmax], vec![true, false, true, true, true], vec![no, Some(-1), no, Some(1), no], 32, Dtype::F32, 73),
+            (vec![256, 256, 256, 256, 256, 128], vec![Relu, Relu, Relu, Relu, None], vec![true; 5], vec![Some(-1), no, Some(0), no, no], 128, Dtype::F32, 74),
+        ];
+        for (dims, acts, bias, skips, batch, dtype, seed) in cases {
+            for bits in [7u32, 10] {
+                let mut net = Network::with_activations(dtype, &dims, &acts, batch, seed).with_bias_and_skips(&bias, &skips, seed);
+                if bits == 10 {
+                    net = net.wide();
+                }
+                // (weights of at most 1/4: the sums of a residual chain stay in a range where the float comparison is meaningful)
+                net.model.weights.iter_mut().flatten().for_each(|v| *v *= 0.25);
+                let (trace, proof) = honest_proof(&device, &net);
+                forged_traces(&net, &trace);
+                if dims.len() == 3 {
+                    forged_proofs(&net, &proof);
+                }
+                // not a proof of the same weights without the biases and the connections
+                let mut plain = net.model.clone();
+                plain.layers.iter_mut().for_each(|l| (l.bias, l.skip_from) = (false, no));
+                plain.biases = Vec::new();
+                assert!(proof::verify(&proof, &PublicInputs::new(&plain, &net.input).unwrap()).is_err(), "the proof verifies against the model without bias and skips");
+                // nor of another bias
+                let mut other = net.model.clone();
+                let l = bias.iter().position(|b| *b).unwrap();
+                other.biases[l][0] += 0.5;
+                assert!(proof::verify(&proof, &PublicInputs::new(&other, &net.input).unwrap()).is_err(), "the proof verifies against another bias");
+                assert!(proof::prove(&other, &net.input, &trace).is_err(), "a proof was generated for another bias");
+                println!("bias and skip connections {dims:?} batch {batch} {dtype:?} {bits} bits: ok ({} proof bytes)", proof.bytes.len());
+            }
+        }
+    }
     // ReLU layers whose most negative accumulator is larger in magnitude than the largest positive one: the scaler of the requantization is
     // the one of the raw accumulators (the constraints bound every raw accumulator by it), not of max(0, acc). Until 2026-12 the device used
     // max(0, acc) for a ReLU layer, and such a run could not be proven. With weights that are mostly negative the layers after the first
@@ -153,10 +235,28 @@ impl Network {
 
     fn with_activations(dtype: Dtype, dims: &[u32], acts: &[Activation], batch: u32, seed: u64) -> Self {
         let n = dims.len() - 1;
-        let layers: Vec<Layer> = (0..n).map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l] }).collect();
+        let layers: Vec<Layer> = (0..n).map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l], bias: false, skip_from: Option::None }).collect();
         let weights = layers.iter().enumerate().map(|(l, ly)| lcg(seed + l as u64, (ly.in_features * ly.out_features) as usize, -1.0, 1.0)).collect();
         let input = lcg(seed + 100, (batch * dims[0]) as usize, -2.0, 2.0);
-        Self { model: ModelFile { dtype, layers, weights }, input, batch }
+        Self { model: ModelFile { dtype, layers, weights, activation_bits: 7, biases: Vec::new() }, input, batch }
+    }
+
+    /// The same network with a bias on the layers of `bias` and the skip connections `skips` (per layer: the layer whose output it adds;
+    /// -1 is the input of the network).
+    fn with_bias_and_skips(mut self, bias: &[bool], skips: &[Option<i32>], seed: u64) -> Self {
+        self.model.biases = Vec::new();
+        for (l, layer) in self.model.layers.iter_mut().enumerate() {
+            layer.bias = bias[l];
+            layer.skip_from = skips[l];
+            self.model.biases.push(if bias[l] { lcg(seed + 500 + l as u64, layer.out_features as usize, -1.0, 1.0) } else { Vec::new() });
+        }
+        self
+    }
+
+    /// The same network with 10-bit activations (the weights keep 7 bits).
+    fn wide(mut self) -> Self {
+        self.model.activation_bits = 10;
+        self
     }
 
     fn public(&self) -> PublicInputs {
@@ -164,8 +264,8 @@ impl Network {
     }
 
     fn run(&self, device: &Device) -> Trace {
-        let mut model = Model::new(device, &self.model.layers, self.model.dtype).unwrap();
-        model.load_parameters(&self.model.weights).unwrap();
+        let mut model = Model::with_activation_bits(device, &self.model.layers, self.model.dtype, self.model.activation_bits).unwrap();
+        model.load_parameters_with(&self.model.weights, &self.model.biases).unwrap();
         model.forward(&self.input, self.batch).unwrap()
     }
 }
@@ -173,6 +273,8 @@ impl Network {
 /// The float network on the CPU (the floats the device sees): `activation(x @ w)` per layer.
 fn float_forward(net: &Network) -> Vec<f32> {
     let mut x = effective(&net.input, net.model.dtype);
+    // the outputs of the layers (index 0: the input), for the skip connections
+    let mut outs = vec![x.clone()];
     for (l, layer) in net.model.layers.iter().enumerate() {
         let (k, n) = (layer.in_features as usize, layer.out_features as usize);
         let w = effective(&net.model.weights[l], net.model.dtype);
@@ -183,6 +285,14 @@ fn float_forward(net: &Network) -> Vec<f32> {
                     y[i * n + j] += x[i * k + kk] * w[kk * n + j];
                 }
             }
+        }
+        // the bias and the skip connection, before the activation
+        if layer.bias {
+            let b = effective(net.model.bias(l), net.model.dtype);
+            y.iter_mut().enumerate().for_each(|(i, v)| *v += b[i % n]);
+        }
+        if let Some(from) = layer.skip_from {
+            y.iter_mut().zip(&outs[(from + 1) as usize]).for_each(|(v, a)| *v += a);
         }
         let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
         y.iter_mut().for_each(|v| {
@@ -204,6 +314,7 @@ fn float_forward(net: &Network) -> Vec<f32> {
                 row.iter_mut().for_each(|v| *v = (*v - top).exp() / z);
             }
         }
+        outs.push(y.clone());
         x = y;
     }
     x
@@ -229,7 +340,8 @@ fn honest_proof_of(device: &Device, net: &Network, accurate: bool) -> (Trace, Pr
     }
     // the CPU's choice of the scalers is the device's: pot_k of the absolute maximum of the floats the device sees
     let absmax = |v: &[f32]| effective(v, net.model.dtype).iter().fold(0.0f32, |a, x| a.max(x.abs()));
-    assert_eq!(proof.specs[0].kx, device::pot_k(absmax(&net.input), 8).unwrap());
+    assert_eq!(trace.activation_bits, net.model.activation_bits);
+    assert_eq!(proof.specs[0].kx, device::pot_k(absmax(&net.input), net.model.activation_bits + 1).unwrap());
     for (l, spec) in proof.specs.iter().enumerate() {
         assert_eq!(spec.kw, device::pot_k(absmax(&net.model.weights[l]), 8).unwrap());
     }
@@ -276,8 +388,19 @@ fn forged_traces(net: &Network, trace: &Trace) {
     }
     // a wrong output
     let mut forged = trace.clone();
-    forged.output[0] ^= 1;
+    if trace.activation_bits == 10 {
+        forged.output16[0] ^= 1;
+    } else {
+        forged.output[0] ^= 1;
+    }
     refused(&net.model, &net.input, &forged, "a wrong output");
+    // the trace of a run with the other width of the activations
+    let mut forged = trace.clone();
+    forged.activation_bits = 17 - trace.activation_bits;
+    refused(&net.model, &net.input, &forged, "another width of the activations");
+    let mut model = net.model.clone();
+    model.activation_bits = 17 - model.activation_bits;
+    refused(&model, &net.input, trace, "a model with another width of the activations");
     // wrong scalers: every one of them
     let mut forged = trace.clone();
     forged.scaler_x *= 2.0;

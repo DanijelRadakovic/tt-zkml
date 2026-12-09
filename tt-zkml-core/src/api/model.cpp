@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -51,6 +52,22 @@ std::vector<zkml::prim::Activation> activations_of(const std::vector<LayerSpec>&
         acts.push_back(to_prim(s.activation));
     }
     return acts;
+}
+
+std::vector<uint32_t> bias_flags_of(const std::vector<LayerSpec>& layers) {
+    std::vector<uint32_t> v;
+    for (const auto& l : layers) {
+        v.push_back(l.bias ? 1u : 0u);
+    }
+    return std::any_of(v.begin(), v.end(), [](uint32_t b) { return b != 0; }) ? v : std::vector<uint32_t>{};
+}
+
+std::vector<int32_t> skips_of(const std::vector<LayerSpec>& layers) {
+    std::vector<int32_t> v;
+    for (const auto& l : layers) {
+        v.push_back(l.skip_from);
+    }
+    return std::any_of(v.begin(), v.end(), [](int32_t s) { return s != no_skip; }) ? v : std::vector<int32_t>{};
 }
 
 std::vector<float> slopes_of(const std::vector<LayerSpec>& layers) {
@@ -145,10 +162,39 @@ Devices::~Devices() = default;
 
 uint32_t Device::count() { return static_cast<uint32_t>(tt::umd::PCIDevice::enumerate_devices().size()); }
 
-Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype) :
-    mesh_(device.mesh()), layers_(std::move(layers)), dtype_(dtype) {
+Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype, uint32_t activation_bits) :
+    mesh_(device.mesh()), layers_(std::move(layers)), dtype_(dtype), activation_bits_(activation_bits) {
     if (layers_.empty()) {
         throw std::invalid_argument("a model needs at least one layer");
+    }
+    if (activation_bits != 7 && activation_bits != 10) {
+        throw std::invalid_argument("the activations have 7 or 10 bits of magnitude");
+    }
+    if (activation_bits == 10) {
+        for (size_t l = 0; l < layers_.size(); l++) {
+            if (layers_[l].in_features > 2048) {
+                throw std::invalid_argument("layer " + std::to_string(l) + ": with 10-bit activations a layer has at most 2048 input features");
+            }
+        }
+    }
+    static_assert(no_skip == zkml::prim::no_skip);
+    for (size_t l = 0; l < layers_.size(); l++) {
+        const int32_t s = layers_[l].skip_from;
+        if (s == no_skip) {
+            continue;
+        }
+        if (s < -1 || s >= static_cast<int32_t>(l)) {
+            throw std::invalid_argument("layer " + std::to_string(l) + ": skip_from must be an earlier layer (or -1, the input of the network)");
+        }
+        const uint32_t width = s < 0 ? layers_.front().in_features : layers_[s].out_features;
+        if (width != layers_[l].out_features) {
+            throw std::invalid_argument(
+                "layer " + std::to_string(l) + ": the skip connection adds " + std::to_string(width) + " features to " + std::to_string(layers_[l].out_features));
+        }
+        if (s >= 0 && s + 1 != static_cast<int32_t>(l) && layers_[s].activation != Activation::None && layers_[s].activation != Activation::ReLU) {
+            throw std::invalid_argument(
+                "layer " + std::to_string(l) + ": the output of layer " + std::to_string(s) + " is added by a later layer, so it may have ReLU or no activation only");
+        }
     }
     for (size_t l = 0; l < layers_.size(); l++) {
         const auto& s = layers_[l];
@@ -169,7 +215,7 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype) :
         }
     }
     // the lookup tables of the table activations go to the device once
-    if (auto bank = zkml::prim::make_activation_bank(mesh_.get(), activations_of(layers_), slopes_of(layers_))) {
+    if (auto bank = zkml::prim::make_activation_bank(mesh_.get(), activations_of(layers_), slopes_of(layers_), activation_bits_)) {
         lut_.push_back(std::move(bank->tensor));
     }
 }
@@ -178,19 +224,51 @@ Model::~Model() = default;
 Model::Model(Model&&) noexcept = default;
 Model& Model::operator=(Model&&) noexcept = default;
 
-void Model::load_parameters(const std::vector<std::vector<float>>& weights) {
+void Model::load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases) {
     if (weights.size() != layers_.size()) {
         throw std::invalid_argument("load_parameters: " + std::to_string(weights.size()) + " weight tensors for " + std::to_string(layers_.size()) + " layers");
     }
+    if (!biases.empty() && biases.size() != layers_.size()) {
+        throw std::invalid_argument("load_parameters: " + std::to_string(biases.size()) + " biases for " + std::to_string(layers_.size()) + " layers");
+    }
     std::vector<ttnn::Tensor> loaded;
+    std::vector<std::vector<uint32_t>> bits(layers_.size());
     for (size_t l = 0; l < weights.size(); l++) {
         const auto& s = layers_[l];
         if (weights[l].size() != static_cast<size_t>(s.in_features) * s.out_features) {
             throw std::invalid_argument("load_parameters: layer " + std::to_string(l) + " expects " + std::to_string(static_cast<size_t>(s.in_features) * s.out_features) + " values");
         }
-        loaded.push_back(ttnn::Tensor::from_vector(weights[l], matrix_spec(s.in_features, s.out_features, dtype_), mesh_.get()));
+        const size_t given = biases.empty() ? 0 : biases[l].size();
+        if (given != (s.bias ? s.out_features : 0u)) {
+            throw std::invalid_argument(
+                "load_parameters: layer " + std::to_string(l) + (s.bias ? " has a bias of " + std::to_string(s.out_features) + " values" : " has no bias") + ", got " +
+                std::to_string(given));
+        }
+        if (!s.bias) {
+            loaded.push_back(ttnn::Tensor::from_vector(weights[l], matrix_spec(s.in_features, s.out_features, dtype_), mesh_.get()));
+            continue;
+        }
+        // The operation takes the bias as one more tile row of the weight tensor: [in + 32, out], the bias in the first row after the
+        // weights (the other 31 rows are not read).
+        std::vector<float> with = weights[l];
+        with.insert(with.end(), biases[l].begin(), biases[l].end());
+        with.resize(static_cast<size_t>(s.in_features + 32) * s.out_features, 0.0f);
+        loaded.push_back(ttnn::Tensor::from_vector(with, matrix_spec(s.in_features + 32, s.out_features, dtype_), mesh_.get()));
+        for (const float b : biases[l]) {
+            if (!std::isfinite(b)) {
+                throw std::invalid_argument("load_parameters: layer " + std::to_string(l) + " has a bias that is not finite");
+            }
+            uint32_t v;
+            std::memcpy(&v, &b, sizeof v);
+            if (dtype_ == DataType::BFloat16) {  // the device has the float rounded to bf16 (to nearest, ties to even)
+                v += 0x7FFF + ((v >> 16) & 1);
+                v &= 0xFFFF0000u;
+            }
+            bits[l].push_back(v);
+        }
     }
     weights_ = std::move(loaded);
+    bias_bits_ = std::move(bits);
 }
 
 namespace {
@@ -227,7 +305,12 @@ Model::Run Model::start(const std::vector<float>& x, uint32_t batch) const {
                      : std::optional<zkml::prim::ActivationBank>(zkml::prim::ActivationBank{
                            lut_.front(),
                            activations_of(layers_),
-                           zkml::prim::ActivationBank::bits_of(activations_of(layers_), slopes_of(layers_))}));
+                           zkml::prim::ActivationBank::bits_of(activations_of(layers_), slopes_of(layers_)),
+                           activation_bits_}),
+        std::nullopt,
+        activation_bits_,
+        bias_flags_of(layers_),
+        skips_of(layers_));
     Run run;
     run.state_ = std::move(state);
     return run;
@@ -243,11 +326,17 @@ Trace Model::finish(Run run) const {
     t.in_features = layers_.front().in_features;
     t.widths = state->result.widths;
     const size_t L = t.widths.size();
-    t.output.resize(static_cast<size_t>(t.batch) * t.widths.back());
+    t.activation_bits = activation_bits_;
+    TraceDest dest;
+    if (activation_bits_ == 10) {
+        t.output16.resize(static_cast<size_t>(t.batch) * t.widths.back());
+        dest.output16 = t.output16.data();
+    } else {
+        t.output.resize(static_cast<size_t>(t.batch) * t.widths.back());
+        dest.output = t.output.data();
+    }
     t.scaler_w.resize(L);
     t.scaler_out.resize(L);
-    TraceDest dest;
-    dest.output = t.output.data();
     dest.scaler_w = t.scaler_w.data();
     dest.scaler_out = t.scaler_out.data();
     for (size_t l = 0; l < L; l++) {
@@ -268,20 +357,54 @@ void Model::finish_into(Run run, TraceDest& dest) const {
     const auto& r = state->result;
     {
         const ttnn::Tensor host = r.out.cpu(/*blocking=*/true).to_layout(ttnn::Layout::ROW_MAJOR);
-        const auto bytes = tt::tt_metal::host_buffer::get_as<uint8_t>(host);
-        std::copy(bytes.begin(), bytes.end(), dest.output);
+        if (activation_bits_ == 10) {
+            // the device's 16-bit tiles hold the FPU's integer type (bit 15 the sign, bits 0..9 the magnitude, an exponent field between):
+            // the trace has the sign and the magnitude only
+            if (dest.output16 == nullptr) {
+                throw std::logic_error("finish: a model with 10-bit activations needs room for the 16-bit output");
+            }
+            const auto halves = tt::tt_metal::host_buffer::get_as<uint16_t>(host);
+            std::transform(halves.begin(), halves.end(), dest.output16, [](uint16_t h) { return static_cast<uint16_t>(h & 0x83ffu); });
+        } else {
+            const auto bytes = tt::tt_metal::host_buffer::get_as<uint8_t>(host);
+            std::copy(bytes.begin(), bytes.end(), dest.output);
+        }
     }
     // one read of the scalers and one of the accumulators, whatever the number of layers
     const auto scalers = r.scaler_values();
     r.acc_raw_into(dest.acc);
     dest.scaler_x = scalers.at(0);
     int64_t e = std::ilogb(dest.scaler_x);
+    std::vector<int64_t> out_e = {e};  // the exponents of the outputs (index 0: the input of the network), for the skip connections
     for (uint32_t l = 0; l < r.layers(); l++) {
         dest.scaler_w[l] = scalers.at(1 + l);
         dest.scaler_out[l] = scalers.at(1 + r.layers() + l);
+        // A bias and a skip connection are added at the exponent of the accumulator, which this run has now: the device computes with
+        // any numbers, but only inside these ranges is the result the defined one (and can be proven).
+        const int64_t e_acc = e + std::ilogb(dest.scaler_w[l]);
+        if (layers_[l].bias) {
+            for (const uint32_t b : bias_bits_.at(l)) {
+                const int64_t q = zkml::network::quantize_float_bits(b, static_cast<int32_t>(std::clamp<int64_t>(e_acc, -1000, 1000)));
+                if (std::llabs(q) >= (int64_t{1} << zkml::network::bias_magnitude_bits)) {
+                    throw std::runtime_error(
+                        "forward: the bias of layer " + std::to_string(l) + " is too large for this input: at the scale of the layer's accumulator (2^-" +
+                        std::to_string(e_acc) + ") it must stay below 2^23");
+                }
+            }
+        }
+        if (layers_[l].skip_from != no_skip) {
+            const int64_t d = e_acc - out_e.at(layers_[l].skip_from + 1);
+            if (d < 0 || d > zkml::network::max_skip_shift) {
+                throw std::runtime_error(
+                    "forward: the skip connection of layer " + std::to_string(l) + " is not supported for this input: the added values have the exponent " +
+                    std::to_string(out_e.at(layers_[l].skip_from + 1)) + ", the accumulator " + std::to_string(e_acc) + " (the difference must be in 0 .. " +
+                    std::to_string(zkml::network::max_skip_shift) + ")");
+            }
+        }
         const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
-        e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_output_exponent
+        e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_exponent_of(activation_bits_)
                                                               : e + std::ilogb(dest.scaler_w[l]) + std::ilogb(dest.scaler_out[l]);
+        out_e.push_back(e);
     }
     dest.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));
 }
@@ -295,9 +418,9 @@ ModelGroup::ModelGroup(Devices& devices, std::vector<LayerSpec> layers, DataType
     }
 }
 
-void ModelGroup::load_parameters(const std::vector<std::vector<float>>& weights) {
+void ModelGroup::load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases) {
     for (auto& m : models_) {
-        m.load_parameters(weights);
+        m.load_parameters(weights, biases);
     }
 }
 

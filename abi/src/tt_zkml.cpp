@@ -121,6 +121,23 @@ void ttzk_device_close(ttzk_device* device) {
 }
 
 ttzk_status ttzk_model_create(ttzk_device* device, const ttzk_layer* layers, size_t n_layers, ttzk_dtype dtype, ttzk_model** out_model) {
+    return ttzk_model_create_ex(device, layers, n_layers, dtype, 7, out_model);
+}
+
+ttzk_status ttzk_model_create_ex(
+    ttzk_device* device, const ttzk_layer* layers, size_t n_layers, ttzk_dtype dtype, uint32_t activation_bits, ttzk_model** out_model) {
+    return ttzk_model_create_with(device, layers, nullptr, n_layers, dtype, activation_bits, out_model);
+}
+
+ttzk_status ttzk_model_create_with(
+    ttzk_device* device,
+    const ttzk_layer* layers,
+    const ttzk_layer_options* options,
+    size_t n_layers,
+    ttzk_dtype dtype,
+    uint32_t activation_bits,
+    ttzk_model** out_model) {
+    static_assert(TTZK_NO_SKIP == zkml::no_skip);
     if (out_model == nullptr) {
         return null_arg("out_model");
     }
@@ -134,6 +151,9 @@ ttzk_status ttzk_model_create(ttzk_device* device, const ttzk_layer* layers, siz
     if (dtype != TTZK_FLOAT32 && dtype != TTZK_BFLOAT16) {
         return fail(TTZK_ERR_INVALID_ARGUMENT, "unknown dtype");
     }
+    if (activation_bits != 7 && activation_bits != 10) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "activation_bits must be 7 or 10");
+    }
     return guarded([&] {
         std::vector<zkml::LayerSpec> specs;
         for (size_t l = 0; l < n_layers; l++) {
@@ -141,10 +161,16 @@ ttzk_status ttzk_model_create(ttzk_device* device, const ttzk_layer* layers, siz
                 throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
             }
             specs.push_back(
-                {layers[l].in_features, layers[l].out_features, static_cast<zkml::Activation>(layers[l].activation), layers[l].leaky_slope});
+                {layers[l].in_features,
+                 layers[l].out_features,
+                 static_cast<zkml::Activation>(layers[l].activation),
+                 layers[l].leaky_slope,
+                 options != nullptr && options[l].bias != 0,
+                 options != nullptr ? options[l].skip_from : zkml::no_skip});
         }
         auto m = std::unique_ptr<ttzk_model>(
-            new ttzk_model{zkml::Model(*device->device, std::move(specs), dtype == TTZK_FLOAT32 ? zkml::DataType::Float32 : zkml::DataType::BFloat16)});
+            new ttzk_model{zkml::Model(
+                *device->device, std::move(specs), dtype == TTZK_FLOAT32 ? zkml::DataType::Float32 : zkml::DataType::BFloat16, activation_bits)});
         *out_model = m.release();
         return TTZK_OK;
     });
@@ -160,21 +186,26 @@ ttzk_status ttzk_model_load_parameters(ttzk_model* model, const float* weights, 
         return null_arg("weights");
     }
     return guarded([&] {
+        // per layer: its weights, then its bias if it has one
         size_t expected = 0;
+        bool any_bias = false;
         for (const auto& l : model->model.layers()) {
-            expected += static_cast<size_t>(l.in_features) * l.out_features;
+            expected += static_cast<size_t>(l.in_features) * l.out_features + (l.bias ? l.out_features : 0u);
+            any_bias = any_bias || l.bias;
         }
         if (count != expected) {
             throw std::invalid_argument("load_parameters: expected " + std::to_string(expected) + " floats, got " + std::to_string(count));
         }
-        std::vector<std::vector<float>> per_layer;
+        std::vector<std::vector<float>> per_layer, biases;
         size_t off = 0;
         for (const auto& l : model->model.layers()) {
             const size_t n = static_cast<size_t>(l.in_features) * l.out_features;
             per_layer.emplace_back(weights + off, weights + off + n);
             off += n;
+            biases.emplace_back(weights + off, weights + off + (l.bias ? l.out_features : 0u));
+            off += l.bias ? l.out_features : 0u;
         }
-        model->model.load_parameters(per_layer);
+        model->model.load_parameters(per_layer, any_bias ? biases : std::vector<std::vector<float>>{});
         return TTZK_OK;
     });
 }
@@ -244,14 +275,37 @@ ttzk_status ttzk_trace_get_output(const ttzk_trace* trace, const uint8_t** out_d
     return TTZK_OK;
 }
 
+ttzk_status ttzk_trace_get_activation_bits(const ttzk_trace* trace, uint32_t* out_bits) {
+    if (trace == nullptr) {
+        return null_arg("trace");
+    }
+    if (out_bits == nullptr) {
+        return null_arg("out_bits");
+    }
+    *out_bits = trace->trace.activation_bits;
+    return TTZK_OK;
+}
+
+ttzk_status ttzk_trace_get_output16(const ttzk_trace* trace, const uint16_t** out_data, size_t* out_len) {
+    if (trace == nullptr) {
+        return null_arg("trace");
+    }
+    if (out_data == nullptr || out_len == nullptr) {
+        return null_arg("out_data / out_len");
+    }
+    *out_data = trace->trace.output16.data();
+    *out_len = trace->trace.output16.size();
+    return TTZK_OK;
+}
+
 void ttzk_trace_destroy(ttzk_trace* trace) { delete trace; }
 
 ttzk_status ttzk_pot_k(float absmax, uint32_t bits, int32_t* out_k) {
     if (out_k == nullptr) {
         return null_arg("out_k");
     }
-    if (bits != 8 && bits != 16 && bits != 32) {
-        return fail(TTZK_ERR_INVALID_ARGUMENT, "bits must be 8, 16 or 32");
+    if (bits != 8 && bits != 11 && bits != 16 && bits != 32) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "bits must be 8, 11, 16 or 32");
     }
     if (!std::isfinite(absmax) || absmax < 0.0f) {
         return fail(TTZK_ERR_INVALID_ARGUMENT, "absmax must be finite and not negative");

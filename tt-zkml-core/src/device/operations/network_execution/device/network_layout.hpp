@@ -11,7 +11,8 @@
 //   c_3   acc           raw int32 accumulator (sign-magnitude), reused for every layer
 //   c_4   act_a         the quantized activations, ping-pong: layer l reads act_a (even l) or act_b (odd l), which holds the
 //   c_5   act_b         requantized output of layer l - 1 (layer 0: the quantized x), and writes the other one
-//   c_6   lut           the lookup tables of the table activations (256 bytes each, four per UInt8 tile), resident; only when a layer has one
+//   c_6   lut           the lookup tables of the table activations (256 bytes each, four per UInt8 tile; 10-bit activations: 4096 bytes
+//                       each, four tiles), resident; only when a layer has one
 //   c_16  out           the output tiles of the last layer (a ring drained by the writer)
 //   c_17  scaler_x      c_18 scaler_w     c_19 scaler_out
 //
@@ -32,6 +33,12 @@ constexpr uint32_t c_acc = 3;
 constexpr uint32_t c_act_a = 4;
 constexpr uint32_t c_act_b = 5;
 constexpr uint32_t c_lut = 6;
+// Bias and skip connections (the same indices in the MultiCore program):
+//   c_10, c_11  skip_a, skip_b   a saved copy of the output of a layer that a later layer (not the next one) adds to its accumulator
+//   c_12        bias             the quantized bias of the layer being run: int32 tiles of which only the first four rows are written
+constexpr uint32_t c_skip_a = 10;
+constexpr uint32_t c_skip_b = 11;
+constexpr uint32_t c_bias = 12;
 constexpr uint32_t c_out = 16;
 constexpr uint32_t c_scale_x = 17;
 constexpr uint32_t c_scale_w = 18;
@@ -44,6 +51,11 @@ constexpr uint32_t softmax_max_n_tiles = 32;
 /// Bytes of one lookup table, and tables per UInt8 tile (one per 16x16 face).
 constexpr uint32_t lut_bytes = 256;
 constexpr uint32_t luts_per_tile = 4;
+/// With 10-bit activations ("wide") a table has 2048 entries of 16 bits, indexed by the sign and the magnitude of the value: four UInt8
+/// tiles. A table of exp of the softmax (2047 entries of 16 bits) is one such table too (with 7 bits it takes two of the 256-byte tables).
+constexpr uint32_t lut_bytes_wide = 4096;
+constexpr uint32_t lut_tiles_per_table_wide = 4;
+constexpr uint32_t lut_bytes_of(bool wide) { return wide ? lut_bytes_wide : lut_bytes; }
 
 /// The layers of one network. The layer sizes are run-time arguments of one compute kernel that loops over the layers, so the
 /// kernel text does not depend on the number of layers, and neither do the buffers in L1. What grows with the depth: the run-time
@@ -71,6 +83,9 @@ constexpr uint32_t max_layers = 1024;
 ///     bits  0..11   Kt, the tile columns of the layer's input      (at most 4095: `layer_arg_max_tiles`)
 ///     bits 12..23   Nt, the tile columns of its output
 ///     bits 24..26   its activation (the values of `zkml::prim::Activation`, which are also those of the C ABI and of the proofs)
+///     bit  27       the layer has a bias (the row tiles after its weights: `Kt + 1` tile rows are read for it)
+///     bits 28..29   its skip connection: 0 none, 1 its own input is added to the accumulator, 2 / 3 the saved copy in skip_a / skip_b
+///     bits 30..31   1 / 2: its output is saved in skip_a / skip_b for a later layer
 ///
 /// What the kernels need to know about an activation follows from it (`layer_arg_relu` .. `layer_arg_fixed`), and so does the place of the
 /// layer's tables in the bank: the kernels replay the host's layout (`LutCursor`), which is checked against it when the arguments are made.
@@ -81,10 +96,46 @@ constexpr uint32_t layer_arg_max_tiles = 4095;
 constexpr uint32_t act_relu = 1, act_sigmoid = 2, act_tanh = 3, act_leaky = 6, act_softmax = 7;
 constexpr uint32_t lut_tables_per_activation = 19;  // one per exponent (activation_tables::N_E; tied in activation_bank.hpp)
 constexpr uint32_t lut_tables_softmax = 26;         // activation_tables::SOFTMAX_N_E
+constexpr uint32_t lut_tables_per_activation_wide = 25;  // activation_tables::wide::N_E
+constexpr uint32_t lut_tables_softmax_wide = 29;         // activation_tables::wide::SOFTMAX_N_E
 constexpr uint32_t layer_arg(uint32_t Kt, uint32_t Nt, uint32_t activation) { return Kt | (Nt << 12) | (activation << 24); }
 constexpr uint32_t layer_arg_kt(uint32_t w) { return w & 0xfff; }
 constexpr uint32_t layer_arg_nt(uint32_t w) { return (w >> 12) & 0xfff; }
 constexpr uint32_t layer_arg_activation(uint32_t w) { return (w >> 24) & 7; }
+constexpr uint32_t layer_arg_extras(bool bias, uint32_t skip, uint32_t save) { return (bias ? 1u << 27 : 0u) | (skip << 28) | (save << 30); }
+constexpr bool layer_arg_bias(uint32_t w) { return ((w >> 27) & 1) != 0; }
+constexpr uint32_t layer_arg_skip(uint32_t w) { return (w >> 28) & 3; }
+constexpr uint32_t layer_arg_save(uint32_t w) { return w >> 30; }
+/// "No skip connection" in the `skip_from` argument of `execute_network` (-1 is the input of the network, l >= 0 the output of layer l).
+constexpr int32_t no_skip = -2;
+constexpr uint32_t skip_none = 0, skip_input = 1, skip_slot_a = 2, skip_slot_b = 3;
+/// Argument 0 of the compute kernels: the number of layers, and in bits 30..31 the slot the quantized input of the network is saved in
+/// (0: not saved), for a layer that adds the input of the network.
+constexpr uint32_t layers_arg(uint32_t layers, uint32_t save_x) { return layers | (save_x << 30); }
+constexpr uint32_t layers_arg_layers(uint32_t w) { return w & 0xffff; }
+constexpr uint32_t layers_arg_save_x(uint32_t w) { return w >> 30; }
+/// A skip connection adds `a * 2^d`, `d` the exponent of the accumulator minus the exponent of the added activations: 0 <= d <= this (the
+/// device shifts by a clamped d; a run outside the range is not a supported execution and the host reports it).
+constexpr int32_t max_skip_shift = 20;
+/// The bias at the scale of the accumulator, `RNE(b * 2^(e_in + kw))`, must be below 2^23 in magnitude (its float is then shifted right).
+constexpr uint32_t bias_magnitude_bits = 23;
+/// Sign-magnitude / plain int32 of a float at the exponent k: `RNE(f * 2^k)` from the bits of the float (fp32). The same integer code on the
+/// device (the pack RISC-V quantizes the bias of a layer with it), on the host and in the proofs. A value of 2^23 or more (the float would be
+/// shifted left) saturates to 2^23: not a supported bias.
+constexpr int32_t quantize_float_bits(uint32_t bits, int32_t k) {
+    const uint32_t exp = (bits >> 23) & 0xff, frac = bits & 0x007fffffu;
+    const uint32_t m = exp == 0 ? frac : (frac | 0x00800000u);
+    const int32_t raw = 150 - static_cast<int32_t>(exp == 0 ? 1 : exp) - k;
+    uint32_t q = 0;
+    if (m == 0 || raw >= 25) {
+        q = 0;
+    } else if (raw >= 1) {
+        q = (m + (1u << (raw - 1)) - 1 + ((m >> raw) & 1)) >> raw;
+    } else {
+        q = 1u << bias_magnitude_bits;
+    }
+    return (bits >> 31) ? -static_cast<int32_t>(q) : static_cast<int32_t>(q);
+}
 constexpr bool layer_arg_relu(uint32_t w) { return layer_arg_activation(w) == act_relu; }
 constexpr bool layer_arg_softmax(uint32_t w) { return layer_arg_activation(w) == act_softmax; }
 /// The output of the layer's table activation has the fixed exponent 7.
@@ -92,10 +143,13 @@ constexpr bool layer_arg_fixed(uint32_t w) {
     return layer_arg_activation(w) == act_sigmoid || layer_arg_activation(w) == act_tanh || layer_arg_activation(w) == act_softmax;
 }
 /// The number of tables of the layer's activation: one per exponent, one for a leaky ReLU, none without a table.
-constexpr uint32_t activation_tables_of(uint32_t activation) {
-    return activation <= act_relu ? 0u : activation == act_leaky ? 1u : activation == act_softmax ? lut_tables_softmax : lut_tables_per_activation;
+constexpr uint32_t activation_tables_of(uint32_t activation, bool wide = false) {
+    return activation <= act_relu ? 0u
+           : activation == act_leaky ? 1u
+           : activation == act_softmax ? (wide ? lut_tables_softmax_wide : lut_tables_softmax)
+           : (wide ? lut_tables_per_activation_wide : lut_tables_per_activation);
 }
-constexpr uint32_t layer_arg_tables(uint32_t w) { return activation_tables_of(layer_arg_activation(w)); }
+constexpr uint32_t layer_arg_tables(uint32_t w, bool wide = false) { return activation_tables_of(layer_arg_activation(w), wide); }
 static_assert(layer_arg_kt(layer_arg(4095, 1, 7)) == 4095 && layer_arg_nt(layer_arg(1, 4095, 0)) == 4095 && layer_arg_activation(layer_arg(4095, 4095, 5)) == 5);
 static_assert(layer_arg_softmax(layer_arg(1, 1, 7)) && layer_arg_fixed(layer_arg(1, 1, 3)) && !layer_arg_fixed(layer_arg(1, 1, 6)) && layer_arg_tables(layer_arg(1, 1, 6)) == 1);
 
@@ -112,9 +166,9 @@ struct LutCursor {
         }
         tables = 0;
     }
-    /// The first table of the next layer, with this activation; `no_lut` if it has none.
-    constexpr uint32_t next(uint32_t activation) {
-        const uint32_t n = activation_tables_of(activation) * (activation == act_softmax ? 2u : 1u);  // faces
+    /// The first table of the next layer, with this activation; `no_lut` if it has none. `wide`: the tables of the 10-bit activations.
+    constexpr uint32_t next(uint32_t activation, bool wide = false) {
+        const uint32_t n = activation_tables_of(activation, wide) * (activation == act_softmax && !wide ? 2u : 1u);  // faces (wide: tables)
         if (n == 0) {
             return no_lut;
         }
@@ -138,6 +192,12 @@ constexpr uint32_t dst_tiles = 4;
 constexpr uint32_t scaler_pages = 2;
 /// Largest K in tiles: K * 127 * 127 stays below 2^30 (31 magnitude bits of the accumulator).
 constexpr uint32_t max_k_tiles = 2080;
+/// The activations of a network have 7 bits of magnitude (bytes) or 10 (16-bit tiles, the FPU's integer type; the weights are bytes of
+/// 7 bits in both cases). Wide: K * 1023 * 127 must stay below 2^29 (the requantizer of the device needs |acc| <= 1023 * 2^20, which K <= 4096
+/// gives; the proof needs |acc| < 2^28, its largest shift being 18), so K <= 2048, the limit of the proof.
+constexpr uint32_t act_bits_narrow = 7;
+constexpr uint32_t act_bits_wide = 10;
+constexpr uint32_t max_k_tiles_wide = 64;
 /// Largest K in tiles for the float requantizer: |acc| <= K * 127 * 127 <= 2^24 converts to fp32 exactly (K <= 1024).
 constexpr uint32_t max_float_requant_kt = 32;
 

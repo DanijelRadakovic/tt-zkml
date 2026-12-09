@@ -1,6 +1,7 @@
-// The networks of the comparison, the same for both programs (included by path from each crate): fully connected layers without bias, ReLU on
-// every layer but the last, which has no activation or a softmax over its outputs; pseudo-random float weights and input from a fixed
-// generator, the float reference, and the measures of precision.
+// The networks of the comparison, the same for both programs (included by path from each crate): fully connected layers, with a bias if the
+// network has them (the generated ones have none), ReLU on every layer but the last, which has no activation or a softmax over its outputs;
+// pseudo-random float weights and input from a fixed generator, or a trained network from files; the float reference, and the measures of
+// precision.
 
 use std::time::Instant;
 
@@ -22,6 +23,10 @@ pub struct Net {
     pub softmax: bool,
     /// `weights[l]` is `[dims[l], dims[l + 1]]` row-major.
     pub weights: Vec<Vec<f32>>,
+    /// `biases[l]` is the bias of layer `l`, `dims[l + 1]` values; empty: the network has no bias.
+    pub biases: Vec<Vec<f32>>,
+    /// The outputs that count, the first of every row: fewer than `dims.last()` for a network whose outputs were padded with zeros.
+    pub outputs: usize,
     /// `[batch, dims[0]]` row-major.
     pub input: Vec<f32>,
 }
@@ -33,10 +38,49 @@ impl Net {
         let weights = (0..dims.len() - 1)
             .map(|l| pseudo(seed + 1 + l as u64, dims[l] * dims[l + 1], (6.0 / dims[l] as f32).sqrt()))
             .collect();
-        Net { batch, dims: dims.to_vec(), softmax, weights, input: pseudo(seed, batch * dims[0], 1.0) }
+        Net { batch, dims: dims.to_vec(), softmax, weights, biases: Vec::new(), outputs: dims[dims.len() - 1], input: pseudo(seed, batch * dims[0], 1.0) }
+    }
+    /// `new` with a bias on every layer (uniform in +-1 / sqrt(K), as PyTorch starts it), if `bias`; and, if `pad` is not 0, with every
+    /// width padded with zeros to a multiple of `pad`: zero weights, zero bias and zero input, so the first `dims.last()` outputs are
+    /// those of the network of the widths `dims` (same seed), and only they count. That is how tt-zkml runs a network of any widths:
+    /// multiples of 32 for one core, of 32 C for a grid of C columns of cores (every width has to divide over the columns).
+    pub fn with(batch: usize, dims: &[usize], softmax: bool, seed: u64, bias: bool, pad: usize) -> Net {
+        let mut net = Net::new(batch, dims, softmax, seed);
+        if bias {
+            net.biases = (0..dims.len() - 1).map(|l| pseudo(seed + 1_000_003 + l as u64, dims[l + 1], 1.0 / (dims[l] as f32).sqrt())).collect();
+        }
+        if pad == 0 {
+            return net;
+        }
+        let wide: Vec<usize> = dims.iter().map(|d| d.div_ceil(pad) * pad).collect();
+        for l in 0..dims.len() - 1 {
+            let mut w = vec![0f32; wide[l] * wide[l + 1]];
+            for a in 0..dims[l] {
+                w[a * wide[l + 1]..a * wide[l + 1] + dims[l + 1]].copy_from_slice(&net.weights[l][a * dims[l + 1]..(a + 1) * dims[l + 1]]);
+            }
+            net.weights[l] = w;
+            if bias {
+                net.biases[l].resize(wide[l + 1], 0.0);
+            }
+        }
+        let mut x = vec![0f32; batch * wide[0]];
+        for i in 0..batch {
+            x[i * wide[0]..i * wide[0] + dims[0]].copy_from_slice(&net.input[i * dims[0]..(i + 1) * dims[0]]);
+        }
+        net.input = x;
+        net.dims = wide;
+        net
     }
     pub fn layers(&self) -> usize {
         self.dims.len() - 1
+    }
+    pub fn has_bias(&self) -> bool {
+        !self.biases.is_empty()
+    }
+    /// The outputs that count of `v`, `[batch, dims.last()]` row-major: the first `outputs` of every row.
+    pub fn used<T: Copy>(&self, v: &[T]) -> Vec<T> {
+        let n = self.dims[self.dims.len() - 1];
+        v.chunks(n).flat_map(|row| row[..self.outputs].iter().copied()).collect()
     }
     /// Multiply-accumulate operations of one forward pass.
     pub fn macs(&self) -> u64 {
@@ -49,6 +93,9 @@ impl Net {
             let (k, n) = (self.dims[l], self.dims[l + 1]);
             let w = &self.weights[l];
             let mut y = vec![0f64; self.batch * n];
+            if let Some(b) = self.biases.get(l) {
+                y.chunks_mut(n).for_each(|row| row.iter_mut().zip(b).for_each(|(v, &b)| *v = b as f64));
+            }
             for i in 0..self.batch {
                 for a in 0..k {
                     let xv = x[i * k + a];
@@ -124,8 +171,10 @@ fn read_f32(path: &std::path::Path) -> Vec<f32> {
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 
-/// A trained network (mnist/train.py): `<dir>/meta.txt` with a line `dims ...`, and `w<l>.f32`, the weights `[in, out]` row-major. Its last
-/// layer has a softmax. The input is set by the caller (`Dataset::batch`).
+/// A trained network (mnist/train.py, zkml_benchmark/convert.py): `<dir>/meta.txt` with a line `dims ...`, and `w<l>.f32`, the weights
+/// `[in, out]` row-major; `b<l>.f32`, the biases, if `b0.f32` is there. Its last layer has a softmax unless the meta file has `last none`;
+/// a line `outputs <n>` says that only the first n outputs count (the others are padding). The input is set by the caller
+/// (`Dataset::batch`).
 pub fn trained_net(dir: &str, batch: usize) -> Net {
     let dir = std::path::Path::new(dir);
     let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap_or_else(|e| panic!("{}/meta.txt: {e}", dir.display()));
@@ -135,7 +184,14 @@ pub fn trained_net(dir: &str, batch: usize) -> Net {
     for (l, w) in weights.iter().enumerate() {
         assert_eq!(w.len(), dims[l] * dims[l + 1], "the weights of layer {l}");
     }
-    Net { batch, softmax: true, input: vec![0.0; batch * dims[0]], dims, weights }
+    let biases: Vec<Vec<f32>> =
+        if dir.join("b0.f32").exists() { (0..dims.len() - 1).map(|l| read_f32(&dir.join(format!("b{l}.f32")))).collect() } else { Vec::new() };
+    for (l, b) in biases.iter().enumerate() {
+        assert_eq!(b.len(), dims[l + 1], "the bias of layer {l}");
+    }
+    let softmax = meta.lines().find_map(|l| l.strip_prefix("last ")).map(|v| v.trim() != "none").unwrap_or(true);
+    let outputs = meta.lines().find_map(|l| l.strip_prefix("outputs ")).map(|v| v.trim().parse().expect("outputs")).unwrap_or(dims[dims.len() - 1]);
+    Net { batch, softmax, input: vec![0.0; batch * dims[0]], dims, weights, biases, outputs }
 }
 
 /// The test set (mnist/train.py): `test_x.f32`, the samples `[n, features]` row-major, and `test_y.u8`, their classes.
@@ -217,7 +273,8 @@ pub fn report_eval(system: &str, model: &str, net: &Net, fields: &[(&str, f64)])
     println!("{s},\"peak_rss_mib\":{:.0}}}", peak_rss_mib());
 }
 
-/// `<batch> <dims, comma separated> [relu|softmax] [seed]`: `softmax` puts a softmax after the last layer; or
+/// `<batch> <dims, comma separated> [options] [seed]`: the options, joined by `+`, are `relu` (nothing), `softmax` (a softmax after the
+/// last layer), `bias` (a bias on every layer) and `pad<n>` (the widths padded with zeros to multiples of n, see `Net::with`); or
 /// `<batch> @<model directory> <data directory>`: a trained network with the first batch of the test set as its input.
 pub fn net_from_args(args: &[String]) -> Net {
     let batch: usize = args[0].parse().expect("batch");
@@ -228,10 +285,12 @@ pub fn net_from_args(args: &[String]) -> Net {
         return net;
     }
     let dims: Vec<usize> = args[1].split(',').map(|d| d.parse().expect("dims")).collect();
-    let softmax = args.get(2).map(|s| s == "softmax").unwrap_or(false);
+    let has = |o: &str| args.get(2).map(|s| s.split('+').any(|p| p == o)).unwrap_or(false);
     let seed: u64 = args.get(3).map(|s| s.parse().expect("seed")).unwrap_or(7);
     assert!(dims.len() >= 2, "at least one layer");
-    Net::new(batch, &dims, softmax, seed)
+    let pad = args.get(2).and_then(|s| s.split('+').find_map(|p| p.strip_prefix("pad"))).map(|n| n.parse().expect("pad")).unwrap_or(0);
+    assert!(pad % 32 == 0, "pad<n>: a multiple of 32");
+    Net::with(batch, &dims, has("softmax"), seed, has("bias"), pad)
 }
 
 /// One result line: `bench {json}`.

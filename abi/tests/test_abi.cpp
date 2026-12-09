@@ -30,21 +30,24 @@ struct HostLayer {
     float sx, sw, so;
     std::vector<int32_t> acc;
     std::vector<uint8_t> out;
+    std::vector<int32_t> values;  // the outputs as integers
 };
 
-HostLayer host_layer(const std::vector<float>& x, const std::vector<float>& w, size_t M, size_t K, size_t N) {
-    auto scale = [](const std::vector<float>& v) {
+// `bits`: the bits of magnitude of the activations (the input and the output), 7 or 10; the weights have 7.
+HostLayer host_layer(const std::vector<float>& x, const std::vector<float>& w, size_t M, size_t K, size_t N, uint32_t bits = 7) {
+    auto scale = [](const std::vector<float>& v, uint32_t b) {
         float m = 0.f;
         for (float e : v) {
             m = std::max(m, std::fabs(e));
         }
         int32_t k = 0;
-        EXPECT_EQ(ttzk_pot_k(m, 8, &k), TTZK_OK);
+        EXPECT_EQ(ttzk_pot_k(m, b + 1, &k), TTZK_OK);
         return std::ldexp(1.0f, k);
     };
+    const int64_t qmax = (int64_t{1} << bits) - 1;
     HostLayer r;
-    r.sx = scale(x);
-    r.sw = scale(w);
+    r.sx = scale(x, bits);
+    r.sw = scale(w, 7);
     std::vector<int32_t> qx(M * K), qw(K * N);
     for (size_t i = 0; i < qx.size(); i++) {
         qx[i] = static_cast<int32_t>(std::nearbyintf(x[i] * r.sx));
@@ -71,8 +74,8 @@ HostLayer host_layer(const std::vector<float>& x, const std::vector<float>& w, s
         while ((static_cast<int64_t>(amax) >> t) != 0) {
             t++;
         }
-        ko = 7 - t;
-        if (ko < 0 && static_cast<int64_t>(amax) > (int64_t{127} << -ko)) {
+        ko = static_cast<int32_t>(bits) - t;
+        if (ko < 0 && static_cast<int64_t>(amax) > (qmax << -ko)) {
             ko--;
         }
     }
@@ -89,6 +92,7 @@ HostLayer host_layer(const std::vector<float>& x, const std::vector<float>& w, s
             q = (mag + (int64_t{1} << (sh - 1)) - 1 + ((mag >> sh) & 1)) >> sh;
         }
         r.out[i] = static_cast<uint8_t>((a < 0 && q != 0) ? (0x80 | q) : q);
+        r.values.push_back(static_cast<int32_t>(a < 0 ? -q : q));
     }
     return r;
 }
@@ -112,6 +116,14 @@ TEST(Abi, PotK) {
     EXPECT_EQ(k, 127);
     ASSERT_EQ(ttzk_pot_k(1.0f, 16, &k), TTZK_OK);
     EXPECT_EQ(k, 14);
+    // the 10-bit activations: Q = 1023
+    ASSERT_EQ(ttzk_pot_k(1.0f, 11, &k), TTZK_OK);
+    EXPECT_EQ(k, 9);
+    ASSERT_EQ(ttzk_pot_k(1023.0f, 11, &k), TTZK_OK);
+    EXPECT_EQ(k, 0);
+    ASSERT_EQ(ttzk_pot_k(1024.0f, 11, &k), TTZK_OK);
+    EXPECT_EQ(k, -1);
+    EXPECT_EQ(ttzk_pot_k(1.0f, 10, &k), TTZK_ERR_INVALID_ARGUMENT);
 }
 
 TEST(Abi, Errors) {
@@ -227,6 +239,129 @@ TEST(Abi, ForwardOnDevice) {
         EXPECT_EQ(ttzk_model_create(dev, &wide, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
         const ttzk_layer steep = {32, 32, TTZK_ACT_LEAKY_RELU, 1.5f};
         EXPECT_EQ(ttzk_model_create(dev, &steep, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(none, nullptr);
+    }
+    {  // 10-bit activations: one layer against the host, the 16-bit output, and what the option refuses
+        const ttzk_layer layer = {K, N, TTZK_ACT_NONE, 0.0f};
+        ttzk_model* model = nullptr;
+        ASSERT_EQ(ttzk_model_create_ex(dev, &layer, 1, TTZK_FLOAT32, 10, &model), TTZK_OK) << ttzk_last_error();
+        const auto x = uniform(static_cast<size_t>(M) * K, 11, -2.f, 2.f);
+        const auto w = uniform(static_cast<size_t>(K) * N, 12, -1.f, 1.f);
+        ASSERT_EQ(ttzk_model_load_parameters(model, w.data(), w.size()), TTZK_OK) << ttzk_last_error();
+        ttzk_trace* trace = nullptr;
+        ASSERT_EQ(ttzk_model_forward(model, x.data(), x.size(), M, &trace), TTZK_OK) << ttzk_last_error();
+        uint32_t bits = 0;
+        ASSERT_EQ(ttzk_trace_get_activation_bits(trace, &bits), TTZK_OK);
+        EXPECT_EQ(bits, 10u);
+        ttzk_trace_info info{};
+        ASSERT_EQ(ttzk_trace_get_info(trace, &info), TTZK_OK);
+        ttzk_trace_layer l0{};
+        ASSERT_EQ(ttzk_trace_get_layer(trace, 0, &l0), TTZK_OK);
+        const HostLayer ref = host_layer(x, w, M, K, N, 10);
+        EXPECT_EQ(info.scaler_x, ref.sx);
+        EXPECT_EQ(l0.scaler_w, ref.sw);
+        EXPECT_EQ(l0.scaler_out, ref.so);
+        ASSERT_EQ(l0.acc_len, ref.acc.size());
+        size_t bad = 0, large = 0;
+        for (size_t i = 0; i < ref.acc.size(); i++) {
+            const uint32_t raw = l0.acc[i];
+            bad += ((raw >> 31) ? -static_cast<int32_t>(raw & 0x7FFFFFFFu) : static_cast<int32_t>(raw)) != ref.acc[i];
+        }
+        EXPECT_EQ(bad, 0u) << "accumulator differences";
+        const uint8_t* out8 = nullptr;
+        const uint16_t* out16 = nullptr;
+        size_t len8 = 1, len16 = 0;
+        ASSERT_EQ(ttzk_trace_get_output(trace, &out8, &len8), TTZK_OK);
+        EXPECT_EQ(len8, 0u);  // the bytes are for 7 bits
+        ASSERT_EQ(ttzk_trace_get_output16(trace, &out16, &len16), TTZK_OK);
+        ASSERT_EQ(len16, ref.values.size());
+        bad = 0;
+        for (size_t i = 0; i < len16; i++) {
+            const int32_t v = (out16[i] & 0x8000) ? -static_cast<int32_t>(out16[i] & 0x3FF) : static_cast<int32_t>(out16[i] & 0x3FF);
+            bad += v != ref.values[i];
+            large += std::abs(v) > 127;
+        }
+        EXPECT_EQ(bad, 0u) << "output differences";
+        EXPECT_GT(large, 0u) << "no output uses more than 7 bits";
+        ttzk_trace_destroy(trace);
+        ttzk_model_destroy(model);
+        // a 7-bit model made by the extended call is the plain one
+        ASSERT_EQ(ttzk_model_create_ex(dev, &layer, 1, TTZK_FLOAT32, 7, &model), TTZK_OK) << ttzk_last_error();
+        ASSERT_EQ(ttzk_model_load_parameters(model, w.data(), w.size()), TTZK_OK);
+        ASSERT_EQ(ttzk_model_forward(model, x.data(), x.size(), M, &trace), TTZK_OK) << ttzk_last_error();
+        ASSERT_EQ(ttzk_trace_get_activation_bits(trace, &bits), TTZK_OK);
+        EXPECT_EQ(bits, 7u);
+        ASSERT_EQ(ttzk_trace_get_output(trace, &out8, &len8), TTZK_OK);
+        const HostLayer narrow = host_layer(x, w, M, K, N);
+        ASSERT_EQ(len8, narrow.out.size());
+        EXPECT_EQ(std::memcmp(out8, narrow.out.data(), len8), 0);
+        ASSERT_EQ(ttzk_trace_get_output16(trace, &out16, &len16), TTZK_OK);
+        EXPECT_EQ(len16, 0u);
+        ttzk_trace_destroy(trace);
+        ttzk_model_destroy(model);
+        // the table activations and the softmax with 10 bits: the exponent of the output is 10 (units of 1/1024)
+        const ttzk_layer tables[2] = {{K, 64, TTZK_ACT_GELU, 0.0f}, {64, N, TTZK_ACT_SOFTMAX, 0.0f}};
+        ASSERT_EQ(ttzk_model_create_ex(dev, tables, 2, TTZK_FLOAT32, 10, &model), TTZK_OK) << ttzk_last_error();
+        const auto tw = uniform(static_cast<size_t>(K) * 64 + 64 * N, 13, -1.f, 1.f);
+        ASSERT_EQ(ttzk_model_load_parameters(model, tw.data(), tw.size()), TTZK_OK) << ttzk_last_error();
+        ASSERT_EQ(ttzk_model_forward(model, x.data(), x.size(), M, &trace), TTZK_OK) << ttzk_last_error();
+        ASSERT_EQ(ttzk_trace_get_info(trace, &info), TTZK_OK);
+        EXPECT_EQ(info.output_exponent, 10);
+        ASSERT_EQ(ttzk_trace_get_output16(trace, &out16, &len16), TTZK_OK);
+        ASSERT_EQ(len16, static_cast<size_t>(M) * N);
+        for (size_t i = 0; i < M; i++) {
+            int32_t sum = 0;
+            for (size_t j = 0; j < N; j++) {
+                EXPECT_EQ(out16[i * N + j] & 0x8000, 0) << "a probability is not negative";
+                sum += out16[i * N + j] & 0x3FF;
+            }
+            EXPECT_NEAR(sum, 1024, N / 2 + 1) << "row " << i;
+        }
+        ttzk_trace_destroy(trace);
+        ttzk_model_destroy(model);
+        // refused: another width, more than 2048 inputs
+        ttzk_model* none = nullptr;
+        EXPECT_EQ(ttzk_model_create_ex(dev, &layer, 1, TTZK_FLOAT32, 8, &none), TTZK_ERR_INVALID_ARGUMENT);
+        const ttzk_layer big = {2080, 32, TTZK_ACT_RELU, 0.0f};
+        EXPECT_EQ(ttzk_model_create_ex(dev, &big, 1, TTZK_FLOAT32, 10, &none), TTZK_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(none, nullptr);
+        EXPECT_EQ(ttzk_trace_get_activation_bits(nullptr, &bits), TTZK_ERR_INVALID_ARGUMENT);
+    }
+    {  // a bias and a skip connection: the parameters hold the bias after the weights; the result is not the one without them
+        const ttzk_layer layers[2] = {{K, K, TTZK_ACT_RELU, 0.0f}, {K, N, TTZK_ACT_NONE, 0.0f}};
+        const ttzk_layer_options options[2] = {{1, -1}, {1, TTZK_NO_SKIP}};  // layer 0: a bias, and it adds the input of the network
+        ttzk_model* model = nullptr;
+        ASSERT_EQ(ttzk_model_create_with(dev, layers, options, 2, TTZK_FLOAT32, 7, &model), TTZK_OK) << ttzk_last_error();
+        const size_t plain = static_cast<size_t>(K) * K + static_cast<size_t>(K) * N;
+        const auto p = uniform(plain + K + N, 21, -0.5f, 0.5f);
+        EXPECT_EQ(ttzk_model_load_parameters(model, p.data(), plain), TTZK_ERR_INVALID_ARGUMENT);  // without the biases
+        ASSERT_EQ(ttzk_model_load_parameters(model, p.data(), p.size()), TTZK_OK) << ttzk_last_error();
+        const auto x = uniform(static_cast<size_t>(M) * K, 22, -1.f, 1.f);
+        ttzk_trace* trace = nullptr;
+        ASSERT_EQ(ttzk_model_forward(model, x.data(), x.size(), M, &trace), TTZK_OK) << ttzk_last_error();
+        const uint8_t* out = nullptr;
+        size_t len = 0;
+        ASSERT_EQ(ttzk_trace_get_output(trace, &out, &len), TTZK_OK);
+        ASSERT_EQ(len, static_cast<size_t>(M) * N);
+        const std::vector<uint8_t> with(out, out + len);
+        ttzk_trace_destroy(trace);
+        ttzk_model_destroy(model);
+        // the same weights without the options
+        ASSERT_EQ(ttzk_model_create_with(dev, layers, nullptr, 2, TTZK_FLOAT32, 7, &model), TTZK_OK) << ttzk_last_error();
+        std::vector<float> w(p.begin(), p.begin() + K * K);
+        w.insert(w.end(), p.begin() + K * K + K, p.begin() + K * K + K + K * N);
+        ASSERT_EQ(ttzk_model_load_parameters(model, w.data(), w.size()), TTZK_OK) << ttzk_last_error();
+        ASSERT_EQ(ttzk_model_forward(model, x.data(), x.size(), M, &trace), TTZK_OK) << ttzk_last_error();
+        ASSERT_EQ(ttzk_trace_get_output(trace, &out, &len), TTZK_OK);
+        EXPECT_NE(std::memcmp(out, with.data(), len), 0);
+        ttzk_trace_destroy(trace);
+        ttzk_model_destroy(model);
+        // refused: a skip from a layer of another width, from a later layer
+        const ttzk_layer_options wide_skip[2] = {{0, TTZK_NO_SKIP}, {0, 0}};
+        ttzk_model* none = nullptr;
+        EXPECT_EQ(ttzk_model_create_with(dev, layers, wide_skip, 2, TTZK_FLOAT32, 7, &none), TTZK_ERR_INVALID_ARGUMENT);  // 64 features added to 32
+        const ttzk_layer_options later[2] = {{0, 1}, {0, TTZK_NO_SKIP}};
+        EXPECT_EQ(ttzk_model_create_with(dev, layers, later, 2, TTZK_FLOAT32, 7, &none), TTZK_ERR_INVALID_ARGUMENT);
         EXPECT_EQ(none, nullptr);
     }
     {  // two layers, bf16: the shapes of the trace

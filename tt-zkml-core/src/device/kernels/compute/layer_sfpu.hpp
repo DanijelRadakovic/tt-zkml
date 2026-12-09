@@ -35,6 +35,13 @@
 #include "sfpi.h"
 #endif
 
+namespace zkml {
+/// A layer with a bias: a block of its matmul has two output tiles, DST tiles 0 and 1, and the quantized bias of tile i is copied to
+/// DST tile `sfpu_bias_tile + i`.
+constexpr std::uint32_t sfpu_bias_tile = 2;
+constexpr std::uint32_t sfpu_bias_block = 2;
+}  // namespace zkml
+
 namespace zkml::sfpu {
 
 #ifdef TRISC_MATH
@@ -85,7 +92,9 @@ sfpi_inline sfpi::vInt max_int(sfpi::vInt a, sfpi::vInt b) {
     return a;
 }
 
-// LReg7 (per-lane integer absmax) -> the tensor absmax in every lane -> k (integer), left in LReg7.
+// LReg7 (per-lane integer absmax) -> the tensor absmax in every lane -> k (integer), left in LReg7. `BITS`: the bits of magnitude of the
+// requantized values: 7 (Q = 127), or 10 (Q = 1023) for the wide activations.
+template <int BITS = 7>
 inline void acc_absmax_reduce_to_k() {
     sfpi::vInt a = sfpi::vInt(sfpi::l_reg[SCALE_LREG]);
     sfpi::vInt b = a, c = a, d = a, e = a, f = a, g = a, h = a;
@@ -102,12 +111,12 @@ inline void acc_absmax_reduce_to_k() {
     r = sfpi::vInt(sfpi::subvec_shflror1(a));
     a = max_int(a, r);
 
-    // k = 7 - bit_length(A); A = 0 -> 127 (every k works)
+    // k = BITS - bit_length(A); A = 0 -> 127 (every k works)
     sfpi::vInt t = sfpi::vInt(32) - sfpi::vInt(sfpi::lz(a));
-    sfpi::vInt k = sfpi::vInt(7) - t;
+    sfpi::vInt k = sfpi::vInt(BITS) - t;
     v_if(k < 0) {
-        // A * 2^k is a fraction; it may exceed 127: A > 127 << -k
-        sfpi::vInt limit = sfpi::vInt(sfpi::shft(sfpi::vUInt(127), sfpi::vInt(0) - k));
+        // A * 2^k is a fraction; it may exceed Q = 2^BITS - 1: A > Q << -k
+        sfpi::vInt limit = sfpi::vInt(sfpi::shft(sfpi::vUInt((1 << BITS) - 1), sfpi::vInt(0) - k));
         v_if(a > limit) { k = k - 1; }
         v_endif;
     }
@@ -133,18 +142,21 @@ inline void scaler_from_k_face() {
 // SFPI functions in between (observed: LReg7 was 0.5f when the layers were inlined into one kernel), so only a value
 // read back from DEST and put into LReg7 by hand-written instructions, right before the sweep that needs it, is
 // reliable.
+// (`BITS`: the shift is 31 - BITS + k, which puts the requantized value into the top BITS bits below the sign: 24 + k, or 21 + k.)
+template <int BITS = 7>
 inline void k_to_shift() {
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, 0);
     TTI_SFPNOP;
     TTI_SFPEXEXP(0, p_sfpu::LREG0, SCALE_LREG_ID, sfpi::SFPEXEXP_MOD1_DEBIAS);
     TTI_SFPNOP;
-    TTI_SFPIADD(24, SCALE_LREG_ID, SCALE_LREG_ID, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    TTI_SFPIADD(31 - BITS, SCALE_LREG_ID, SCALE_LREG_ID, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
 }
 
+template <int BITS = 7>
 inline void acc_absmax_to_scaler(uint32_t idst) {
-    _llk_math_eltwise_unary_sfpu_params_(acc_absmax_reduce_to_k, idst, VectorMode::RC_custom);
+    _llk_math_eltwise_unary_sfpu_params_(acc_absmax_reduce_to_k<BITS>, idst, VectorMode::RC_custom);
     _llk_math_eltwise_unary_sfpu_params_(scaler_from_k_face, idst, VectorMode::RC);
-    _llk_math_eltwise_unary_sfpu_params_(k_to_shift, idst, VectorMode::RC_custom);
+    _llk_math_eltwise_unary_sfpu_params_(k_to_shift<BITS>, idst, VectorMode::RC_custom);
 }
 
 // LReg7 = the scaler 2^k itself (fp32), read back from the tile that scaler_from_k_face has just written: the multiplier of the
@@ -156,7 +168,7 @@ inline void scaler_to_lreg7() {
 }
 
 inline void acc_absmax_to_scaler_float(uint32_t idst) {
-    _llk_math_eltwise_unary_sfpu_params_(acc_absmax_reduce_to_k, idst, VectorMode::RC_custom);
+    _llk_math_eltwise_unary_sfpu_params_(acc_absmax_reduce_to_k<7>, idst, VectorMode::RC_custom);
     _llk_math_eltwise_unary_sfpu_params_(scaler_from_k_face, idst, VectorMode::RC);
     _llk_math_eltwise_unary_sfpu_params_(scaler_to_lreg7, idst, VectorMode::RC_custom);
 }
@@ -233,6 +245,132 @@ template <bool RELU>
 inline void requant_tile(uint32_t idst) {
     ::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(idst, idst, idst, VectorMode::RC);
     _llk_math_eltwise_binary_sfpu_params_(requant_face<RELU, 8>, idst, idst, idst, VectorMode::RC);
+}
+
+// ---- the wide requantizer: 10-bit activations (benchmarks/act10_layer has the experiment) ----
+//
+// The FPU's integer type has a sign and TEN bits of magnitude (laid over FP16 with a fixed raw exponent of 16); in a matmul all ten are
+// used on the SrcB side, where the activations are (benchmarks/fpu_int10: exact up to +-1023 times +-255). With the 10-bit option of
+// execute_network the activations are such values in 16-bit tiles, the weights stay bytes of +-127. This is requant_face for them:
+//   z = mag << K21 (K21 = 21 + k, left in LReg7 by acc_absmax_to_scaler<10>), q in bits 21..30 and the fraction in bits 0..20
+//   q = (z + 0xFFFFF + ((z >> 21) & 1)) >> 21     round half to even
+// and the result is stored with SFPSTORE in INT8 mode, which writes the FPU's integer type into the 16-bit view of DST: the sign in bit
+// 31 of the register (not in bit 7 of a byte), set only if q != 0. k >= -20 (so that K21 >= 1 and the sign shifts out) needs
+// |acc| <= 1023 * 2^20, which K <= 4096 gives (K * 1023 * 127 < 2^29). Needs LReg4 = the sign bit, LReg5 = 2^20 - 1, LReg6 = 1.
+constexpr std::uint32_t REQUANT_WIDE_FRACTION = 21;
+
+template <bool RELU>
+inline void requant_wide_body() {
+    constexpr std::uint32_t SHIFT_REG = 0, SHIFT_IMM = 1, SHIFT_IMM_FROM_C = 1 | 4;
+    constexpr std::uint32_t back = (0u - REQUANT_WIDE_FRACTION) & 0xfff;
+#pragma GCC unroll 32
+    for (int d = 0; d < 32; d++) {
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);  // raw sign-magnitude
+        if constexpr (RELU) {
+            TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);  // negative (or -0)
+            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0);
+            TTI_SFPENCC(0, 0, 0, 0);
+        } else {
+            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
+            TTI_SFPAND(0, p_sfpu::LREG4, p_sfpu::LREG1, 0);  // LREG1 = the sign
+        }
+        TTI_SFPSHFT(0, SCALE_LREG_ID, p_sfpu::LREG0, SHIFT_REG);                // z = mag << K21: the sign shifts out
+        TTI_SFPSHFT(back, p_sfpu::LREG0, p_sfpu::LREG2, SHIFT_IMM_FROM_C);      // floor(q)
+        TTI_SFPAND(0, p_sfpu::LREG6, p_sfpu::LREG2, 0);                         // its lsb
+        TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSHFT(back, p_sfpu::LREG0, p_sfpu::LREG0, SHIFT_IMM);             // q
+        if constexpr (!RELU) {
+            TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);    // no "minus zero"
+            TTI_SFPOR(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+            TTI_SFPENCC(0, 0, 0, 0);
+        }
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT8, ADDR_MOD_7, 2 * d);
+    }
+}
+
+// After acc_absmax_to_scaler<10> (LReg7 = 21 + k: not touched here), before the first requant_wide_tile.
+inline void requant_wide_init() {
+    ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
+    ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG4, 0x80000000u);
+    ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG5, (1u << (REQUANT_WIDE_FRACTION - 1)) - 1);
+    ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG6, 1u);
+}
+
+template <bool RELU>
+inline void requant_wide_tile(uint32_t idst) {
+    _llk_math_eltwise_unary_sfpu_params_(requant_wide_body<RELU>, idst, VectorMode::None);
+}
+
+// ---- bias and skip connections: the start value of an accumulator tile ----
+//
+// The FPU's int8 matmul adds its products to what is in the accumulator tile (benchmarks/acc_init: exact, with a start value of either sign
+// up to 2^26), so the bias of a layer and the activations a skip connection adds are written there before the matmul and cost no sweep over
+// the accumulator: `acc = b_q + a * 2^d + x @ w`.
+//
+//   skip   The tile of the added activations has been copied to the accumulator tile (`copy_tile_as`). 7-bit activations arrive as
+//          sign-magnitude int32; 10-bit ones as the float the FPU's integer type is laid over, sign | 2 * (1 + mag / 1024), whose mantissa
+//          field is mag << 13. Either way: the sign, and the magnitude shifted to `mag << d` (`shift` is d, or d - 13).
+//   bias   The quantized bias of the tile's columns is in the first four rows of every face of another DST tile (two's complement; the
+//          pack RISC-V wrote it, act_lut.hpp): rows 0..3 of the same face, for every row group of the face.
+//
+// One face per call (VectorMode::RC: eight row groups), not a whole tile: the code is a quarter of the size, and the text of the kernels
+// shares the kernel-config buffer with the arguments of the layers.
+//
+// Sign-magnitude and two's complement are converted with SFPCAST (the same instruction both ways; "minus zero" does not occur: the device
+// never writes one and the sum is converted from two's complement). Needs LReg4 = the sign bit, LReg5 = the mask of the magnitude (or of
+// the mantissa field). Uses LReg0..2: not LReg7, where the absmax of the layer is being folded, nor LReg3, the absmax sweep's own mask.
+constexpr std::uint32_t ACC_INIT_BIAS_TILE = zkml::sfpu_bias_tile;
+
+template <bool SKIP, bool BIAS>
+inline void acc_init_body(std::uint32_t shift) {
+    constexpr std::uint32_t SHIFT_IMM = 1;
+    constexpr std::uint32_t CAST = 3;  // SFPCAST: sign-magnitude <-> two's complement
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) {
+        // (bias: rows 0..3 of the same face of the bias tile, the same parity of the columns)
+        constexpr std::uint32_t bias_off = 64 * ACC_INIT_BIAS_TILE;
+        const std::uint32_t bias_addr = bias_off + 2 * (d & 1);
+        if constexpr (SKIP) {
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
+            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
+            TTI_SFPAND(0, p_sfpu::LREG4, p_sfpu::LREG1, 0);  // the sign
+            TTI_SFPAND(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);  // the magnitude (the mantissa field)
+            TT_SFPSHFT(shift & 0xfff, p_sfpu::LREG0, p_sfpu::LREG0, SHIFT_IMM);
+            TTI_SFPOR(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+            if constexpr (BIAS) {
+                TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, CAST);
+                TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, bias_addr);
+                TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+                TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, CAST);
+            }
+        } else {
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, bias_addr);
+            TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, CAST);
+        }
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
+    }
+}
+
+// Before the first `acc_init_tile` of a layer (and after anything else that used LReg4 or LReg5). `WIDE`: 10-bit activations.
+template <bool WIDE>
+inline void acc_init_constants() {
+    ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG4, 0x80000000u);
+    ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG5, WIDE ? 0x007fffffu : 0x7fffffffu);
+}
+
+// The start value of DST tile `idst` (0..2 with a bias): `d` the shift of the skip connection, if any.
+template <bool WIDE>
+inline void acc_init_tile(std::uint32_t idst, bool skip, bool bias, std::uint32_t d) {
+    const std::uint32_t shift = WIDE ? d - 13 : d;
+    // (the bias of DST tile i is in DST tile ACC_INIT_BIAS_TILE + i)
+    if (skip && bias) {
+        _llk_math_eltwise_unary_sfpu_params_(acc_init_body<true, true>, idst, VectorMode::RC, shift);
+    } else if (skip) {
+        _llk_math_eltwise_unary_sfpu_params_(acc_init_body<true, false>, idst, VectorMode::RC, shift);
+    } else {
+        _llk_math_eltwise_unary_sfpu_params_(acc_init_body<false, true>, idst, VectorMode::RC, shift);
+    }
 }
 
 // ---- the float requantizer, pipelined with SFPLOADMACRO ----

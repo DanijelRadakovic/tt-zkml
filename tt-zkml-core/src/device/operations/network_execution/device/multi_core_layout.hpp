@@ -92,7 +92,7 @@ constexpr uint32_t mail_slot(uint32_t kind, uint32_t bank, uint32_t sender) {
 // directly. `c_smx` (same address on every core):
 //
 //   word 0                       the tag "the core's own slice of this layer is in its activation buffer" (stored by the core's writer)
-//   64 + p * slot1               round 1 of sender p: one byte per row of the core (32 * mt), the tag in the LAST word of the slot
+//   64 + p * slot1               round 1 of sender p: 16 bits per row of the core (32 * mt rows), the tag in the LAST word of the slot
 //   64 + C * slot1 + p * slot2   round 2 of sender p: one word per row, the tag in the last word
 //   then                         the row maxima and the row sums of the core, after each round (scratch of the pack RISC-V)
 //
@@ -102,7 +102,7 @@ constexpr uint32_t mail_slot(uint32_t kind, uint32_t bank, uint32_t sender) {
 // later softmax layer, which a core reaches only after every core of the row has finished this one (the `done` message), so no value is
 // overwritten before it is read.
 enum SmxKind : uint32_t { smx_landed = 0, smx_max = 1, smx_sum = 2 };
-constexpr uint32_t smx_slot_bytes(uint32_t round, uint32_t mt) { return ((round == 0 ? 32 : 128) * mt + 4 + 63) & ~63u; }
+constexpr uint32_t smx_slot_bytes(uint32_t round, uint32_t mt) { return ((round == 0 ? 64 : 128) * mt + 4 + 63) & ~63u; }
 constexpr uint32_t smx_slot(uint32_t round, uint32_t sender, uint32_t mt, uint32_t C) {
     return 64 + (round == 0 ? 0 : C * smx_slot_bytes(0, mt)) + sender * smx_slot_bytes(round, mt);
 }

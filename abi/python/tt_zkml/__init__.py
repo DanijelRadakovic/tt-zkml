@@ -22,9 +22,11 @@ import os
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 ABI_VERSION = 2
+#: `ttzk_layer_options.skip_from` of a layer without a skip connection
+NO_SKIP = -2
 
 TTZK_OK, TTZK_ERR_INVALID_ARGUMENT, TTZK_ERR_DEVICE, TTZK_ERR_INTERNAL = 0, 1, 2, 3
 _DTYPES = {"f32": 0, "float32": 0, "bf16": 1, "bfloat16": 1}
@@ -40,6 +42,10 @@ class TtZkmlError(RuntimeError):
 
 class _Layer(ctypes.Structure):
     _fields_ = [("in_features", ctypes.c_uint32), ("out_features", ctypes.c_uint32), ("activation", ctypes.c_uint32), ("leaky_slope", ctypes.c_float)]
+
+
+class _LayerOptions(ctypes.Structure):
+    _fields_ = [("bias", ctypes.c_uint32), ("skip_from", ctypes.c_int32)]
 
 
 class _TraceInfo(ctypes.Structure):
@@ -94,6 +100,11 @@ def _load():
     lib.ttzk_trace_get_info.argtypes = [ctypes.c_void_p, P(_TraceInfo)]
     lib.ttzk_trace_get_layer.argtypes = [ctypes.c_void_p, ctypes.c_uint32, P(_TraceLayer)]
     lib.ttzk_trace_get_output.argtypes = [ctypes.c_void_p, P(P(ctypes.c_uint8)), P(ctypes.c_size_t)]
+    lib.ttzk_model_create_ex.argtypes = [ctypes.c_void_p, P(_Layer), ctypes.c_size_t, ctypes.c_int, ctypes.c_uint32, P(ctypes.c_void_p)]
+    lib.ttzk_model_create_with.argtypes = [
+        ctypes.c_void_p, P(_Layer), P(_LayerOptions), ctypes.c_size_t, ctypes.c_int, ctypes.c_uint32, P(ctypes.c_void_p)]
+    lib.ttzk_trace_get_activation_bits.argtypes = [ctypes.c_void_p, P(ctypes.c_uint32)]
+    lib.ttzk_trace_get_output16.argtypes = [ctypes.c_void_p, P(P(ctypes.c_uint16)), P(ctypes.c_size_t)]
     lib.ttzk_trace_destroy.argtypes = [ctypes.c_void_p]
     lib.ttzk_trace_destroy.restype = None
     if lib.ttzk_abi_version() != ABI_VERSION:
@@ -124,7 +135,8 @@ def num_devices() -> int:
 
 
 def pot_k(absmax: float, bits: int = 8) -> int:
-    """The power-of-two quantization exponent: the largest k with absmax * 2^k <= 2^(bits - 1) - 1 (at most 127)."""
+    """The power-of-two quantization exponent: the largest k with absmax * 2^k <= 2^(bits - 1) - 1 (at most 127). `bits`: 8, 11 (the
+    10-bit activations), 16 or 32."""
     k = ctypes.c_int32()
     _check(_lib.ttzk_pot_k(absmax, bits, ctypes.byref(k)))
     return k.value
@@ -151,6 +163,11 @@ class Layer:
     relu: bool = False  # shorthand for activation="relu"
     activation: str = "none"
     leaky_slope: float = 0.01  # the slope of "leaky_relu", in [0, 1]
+    #: the layer has a bias of `out_features` values (`Model.load_parameters(weights, biases)`): y = activation(x @ W + b)
+    bias: bool = False
+    #: a skip connection: the index of the layer whose output is added before this layer's activation (-1: the input of the network);
+    #: an earlier layer with as many output features. `relu(F(x) + x)` is a ReLU layer with it, `F(x) + x` one without activation.
+    skip_from: Optional[int] = None
 
     def _activation_id(self) -> int:
         # `relu` is the third field: Layer(64, 64, "tanh") would otherwise set relu="tanh" (true) and mean a ReLU
@@ -183,8 +200,10 @@ class Trace:
     in_features: int
     scaler_x: float
     layers: list  # of LayerTrace
-    output: bytes  # [batch, out_features of the last layer], sign-magnitude int8 (bit 7 = sign)
+    output: bytes  # [batch, out_features of the last layer], sign-magnitude int8 (bit 7 = sign); empty with 10-bit activations
     output_exponent: int = 0  # an output value v stands for the real v * 2^-output_exponent
+    activation_bits: int = 7  # the bits of magnitude of the activations: 7 or 10
+    output16: tuple = ()  # with 10-bit activations: the output as sign-magnitude 16-bit values (bit 15 = sign, bits 0..9 = magnitude)
 
     def dequantized_output(self) -> list:
         """The output as floats: approximately what the unquantized network computes."""
@@ -194,7 +213,9 @@ class Trace:
         return self.layers[layer].acc
 
     def output_values(self) -> list:
-        """The output as signed integers."""
+        """The output as signed integers (in [-127, 127], or [-1023, 1023] with 10-bit activations)."""
+        if self.activation_bits == 10:
+            return [-(h & 0x3FF) if h & 0x8000 else h & 0x3FF for h in self.output16]
         return [-(b & 0x7F) if b & 0x80 else b for b in self.output]
 
 
@@ -223,20 +244,37 @@ class Device:
 class Model:
     """A chain of quantized fully connected layers on a device."""
 
-    def __init__(self, device: Device, layers: Sequence[Layer], dtype: str = "bf16"):
+    def __init__(self, device: Device, layers: Sequence[Layer], dtype: str = "bf16", activation_bits: int = 7):
+        """`activation_bits`: 7 (activations in [-127, 127]) or 10 ([-1023, 1023]: 8 times finer steps, which deep networks need, for more
+        device memory; every activation is supported, sigmoid, tanh and softmax results are then in units of 1/1024; at most 2048 inputs per
+        layer)."""
+        self._h = None  # (so that a constructor that raises leaves an object that can be destroyed)
         if dtype not in _DTYPES:
             raise ValueError(f"dtype must be one of {sorted(_DTYPES)}")
+        if activation_bits not in (7, 10):
+            raise ValueError("activation_bits must be 7 or 10")
         self._layers = list(layers)
         arr = (_Layer * len(self._layers))(*[_Layer(l.in_features, l.out_features, l._activation_id(), l.leaky_slope) for l in self._layers])
         self._h = ctypes.c_void_p()
         self._device = device  # keeps the device alive
-        _check(_lib.ttzk_model_create(device._h, arr, len(self._layers), _DTYPES[dtype], ctypes.byref(self._h)))
+        opts = (_LayerOptions * len(self._layers))(
+            *[_LayerOptions(1 if l.bias else 0, NO_SKIP if l.skip_from is None else int(l.skip_from)) for l in self._layers])
+        _check(_lib.ttzk_model_create_with(device._h, arr, opts, len(self._layers), _DTYPES[dtype], activation_bits, ctypes.byref(self._h)))
 
-    def load_parameters(self, weights: Sequence[Sequence[float]]):
-        """`weights[l]`: the W of layer l, [in, out] row-major."""
+    def load_parameters(self, weights: Sequence[Sequence[float]], biases: Optional[Sequence[Optional[Sequence[float]]]] = None):
+        """`weights[l]`: the W of layer l, [in, out] row-major. `biases[l]`: the bias of layer l (`out_features` values) if the layer has
+        one (`Layer(bias=True)`), None or empty otherwise; `biases` may be left out if no layer has one."""
+        if len(weights) != len(self._layers):
+            raise ValueError(f"{len(weights)} weight tensors for {len(self._layers)} layers")
+        if biases is not None and len(biases) != len(self._layers):
+            raise ValueError(f"{len(biases)} biases for {len(self._layers)} layers")
         flat = array("f")
-        for w in weights:
+        for l, w in enumerate(weights):
             flat.extend(_floats(w))
+            b = biases[l] if biases is not None and biases[l] is not None else ()
+            if len(b) != (self._layers[l].out_features if self._layers[l].bias else 0):
+                raise ValueError(f"layer {l}: " + (f"a bias of {self._layers[l].out_features} values is needed" if self._layers[l].bias else "the layer has no bias"))
+            flat.extend(_floats(b))
         _check(_lib.ttzk_model_load_parameters(self._h, _ptr(flat), len(flat)))
 
     def forward(self, x: Sequence[float], batch: int) -> Trace:
@@ -254,7 +292,14 @@ class Model:
             data = ctypes.POINTER(ctypes.c_uint8)()
             n = ctypes.c_size_t()
             _check(_lib.ttzk_trace_get_output(t, ctypes.byref(data), ctypes.byref(n)))
-            return Trace(info.batch, info.in_features, info.scaler_x, layers, bytes(data[: n.value]), info.output_exponent)
+            bits = ctypes.c_uint32()
+            _check(_lib.ttzk_trace_get_activation_bits(t, ctypes.byref(bits)))
+            data16 = ctypes.POINTER(ctypes.c_uint16)()
+            n16 = ctypes.c_size_t()
+            _check(_lib.ttzk_trace_get_output16(t, ctypes.byref(data16), ctypes.byref(n16)))
+            return Trace(
+                info.batch, info.in_features, info.scaler_x, layers, bytes(data[: n.value]), info.output_exponent, bits.value, tuple(data16[: n16.value])
+            )
         finally:
             _lib.ttzk_trace_destroy(t)
 

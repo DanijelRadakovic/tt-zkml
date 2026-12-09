@@ -96,7 +96,7 @@ inline void absmax_tile_body() {
 // Every lane ends up holding the same 2^k.
 template <uint32_t MAG>
 inline void absmax_reduce_to_scaler() {
-    static_assert(MAG == 7 || MAG == 15 || MAG == 30 || MAG == 31, "magnitude bits must be 7, 15, 30 or 31");
+    static_assert(MAG == 7 || MAG == 10 || MAG == 15 || MAG == 30 || MAG == 31, "magnitude bits must be 7, 10, 15, 30 or 31");
     // fp32 cannot hold 2^MAG - 1 for MAG > 24 and rounds it to 2^MAG. Harmless: absmax * 2^k is a power-of-two
     // multiple of an fp32, so it is never strictly between 2^MAG - 1 and 2^MAG.
     constexpr float Q = static_cast<float>((1ull << MAG) - 1);

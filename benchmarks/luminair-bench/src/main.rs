@@ -27,6 +27,11 @@ fn graph_of(n: &net::Net) -> (Box<Graph>, GraphTensor, GraphTensor) {
         let w = cx.tensor((n.dims[l], n.dims[l + 1]));
         w.set(n.weights[l].clone());
         h = h.matmul(w);
+        if let Some(bias) = n.biases.get(l) {
+            let b = cx.tensor(n.dims[l + 1]);
+            b.set(bias.clone());
+            h = h + b.expand(0, n.batch);
+        }
         if l + 1 < n.layers() {
             h = h.relu();
         } else if n.softmax {
@@ -56,7 +61,7 @@ fn eval(args: &[String]) {
         let t = Instant::now();
         let _pie = cx.gen_trace(&mut settings).expect("trace");
         ms += net::ms(t);
-        tally.add(&n.reference(), &out.data(), y);
+        tally.add(&n.used(&n.reference()), &n.used(&out.data()), y);
     }
     let mut fields = tally.fields();
     fields.push(("execute_ms_per_batch", ms / batches.max(1) as f64));
@@ -100,7 +105,7 @@ fn main() {
     let verify_ms = net::ms(t);
 
     let got = out.data();
-    let p = net::precision(&n.reference(), &got, n.batch);
+    let p = net::precision(&n.used(&n.reference()), &n.used(&got), n.batch);
     net::report(
         if matched { "LuminAIR matched" } else { "LuminAIR default" },
         &n,

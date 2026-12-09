@@ -255,11 +255,11 @@ fn a5_too_many_features_are_refused() {
         assert!(proof::verify(&proof, &inputs).is_err());
         assert!(proof::verify(&forged, &public).is_err());
         if n <= 4096 {
-            assert!(ModelCommitment::from_floats(Dtype::F32, vec![Layer { in_features: 3, out_features: n, activation: Activation::Softmax }], &[vec![0.5; 3 * n as usize]]).is_err());
+            assert!(ModelCommitment::from_floats(Dtype::F32, vec![Layer { in_features: 3, out_features: n, activation: Activation::Softmax, bias: false, skip_from: Option::None }], &[vec![0.5; 3 * n as usize]]).is_err());
         }
     }
     // (the limit is on the softmax layer's own features: a wide layer in front of a softmax is fine for `validate`)
-    assert!(validate(&[LayerSpec { m: 1, k: 2, n: 1025, act: Activation::None, ko: -1, kw: 0, kx: 0 }, LayerSpec { m: 1, k: 1025, n: 3, act: Activation::Softmax, ko: -1, kw: 0, kx: 0 }]).is_ok());
+    assert!(validate(&[LayerSpec { m: 1, k: 2, n: 1025, act: Activation::None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None }, LayerSpec { m: 1, k: 1025, n: 3, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None }]).is_ok());
 }
 
 /// A6: the exponents of a softmax layer (which select its table of exp) are pinned: no exponent of the statement can be moved, by editing the

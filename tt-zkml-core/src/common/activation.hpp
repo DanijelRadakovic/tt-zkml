@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/activation_tables.hpp"
+#include "common/activation_tables_wide.hpp"
 
 namespace zkml::activation {
 
@@ -132,6 +133,110 @@ inline std::array<uint8_t, 256> sign_magnitude_table(const std::array<int8_t, 25
         lut[b] = static_cast<uint8_t>(v < 0 ? (0x80 | -v) : v);
     }
     return lut;
+}
+
+// ---- the 10-bit activations ("wide": r in [-1023, 1023]; common/activation_tables_wide.hpp) ----
+//
+// The same definitions on the wider values: sigmoid and tanh in units of 1/1024 (the output has exponent 10), clamped to +-1023; swish, gelu
+// and the leaky ReLU keep the exponent; the softmax is out_j = min(1023, floor((2048 * E_j + S) / (2 * S))) with the table of exp of d_j in
+// [0, 2046] (the output has exponent 10: a probability below 1/2048 is 0).
+
+/// The exponent of the output of sigmoid, tanh and softmax: the bits of magnitude of the activations.
+constexpr int32_t fixed_exponent_of(uint32_t activation_bits) { return activation_bits == 10 ? 10 : fixed_output_exponent; }
+constexpr uint32_t wide_entries = activation_tables::wide::ENTRIES;  // 2047: r + 1023
+constexpr uint32_t tables_of_wide(Lut k) {
+    return k == Lut::Leaky ? 1u : (k == Lut::Softmax ? activation_tables::wide::SOFTMAX_N_E : activation_tables::wide::N_E);
+}
+constexpr uint32_t exponent_index_wide(int64_t e) {
+    const int64_t lo = activation_tables::wide::E_MIN, hi = activation_tables::wide::E_MAX;
+    return static_cast<uint32_t>((e < lo ? lo : (e > hi ? hi : e)) - lo);
+}
+constexpr uint32_t softmax_exponent_index_wide(int64_t e) {
+    const int64_t lo = activation_tables::wide::SOFTMAX_E_MIN, hi = activation_tables::wide::SOFTMAX_E_MAX;
+    return static_cast<uint32_t>((e < lo ? lo : (e > hi ? hi : e)) - lo);
+}
+
+/// The softmax of one row of requantized values (each in [-1023, 1023]) with the wide table of exp `e_index`: values in [0, 1023].
+inline std::vector<int32_t> softmax_row_wide(const int32_t* r, size_t n, uint32_t e_index) {
+    const uint16_t* t = activation_tables::wide::SOFTMAX_TABLES[e_index];
+    int32_t m = -1023;
+    for (size_t j = 0; j < n; j++) {
+        m = r[j] > m ? r[j] : m;
+    }
+    uint32_t sum = 0;
+    for (size_t j = 0; j < n; j++) {
+        sum += t[m - r[j]];
+    }
+    std::vector<int32_t> out(n);
+    for (size_t j = 0; j < n; j++) {
+        const uint32_t q = (2048u * t[m - r[j]] + sum) / (2u * sum);
+        out[j] = static_cast<int32_t>(q > 1023 ? 1023 : q);
+    }
+    return out;
+}
+
+/// The wide table of one activation at one exponent index: `T[r + 1023]`, r in [-1023, 1023].
+inline std::vector<int16_t> table_wide(Lut kind, uint32_t e_index, float slope) {
+    std::vector<int16_t> t(wide_entries);
+    if (kind == Lut::Softmax) {
+        throw std::invalid_argument("the softmax is not a table on one value");
+    }
+    if (kind == Lut::Leaky) {
+        if (!valid_slope(slope)) {
+            throw std::invalid_argument("the slope of a leaky ReLU must be in [0, 1]");
+        }
+        for (int32_t r = -1023; r <= 1023; r++) {
+            t[r + 1023] = static_cast<int16_t>(r >= 0 ? r : leaky_negative(static_cast<uint32_t>(-r), slope));
+        }
+    } else {
+        std::memcpy(t.data(), activation_tables::wide::TABLES[static_cast<uint32_t>(kind)][e_index], wide_entries * sizeof(int16_t));
+    }
+    return t;
+}
+
+/// A wide value as the device holds it in a 16-bit tile: the FPU's integer type, bit 15 the sign, bits 10..14 the raw exponent 16, bits
+/// 0..9 the magnitude; zero is 0.
+constexpr uint16_t wide_datum(int32_t v) {
+    return v == 0 ? uint16_t{0} : static_cast<uint16_t>((v < 0 ? 0x8000u : 0u) | 0x4000u | static_cast<uint32_t>(v < 0 ? -v : v));
+}
+/// The index of a wide datum in a device table: the sign and the magnitude (0 ..= 2047).
+constexpr uint32_t wide_index(uint16_t datum) { return ((datum >> 15) << 10) | (datum & 0x3ffu); }
+
+/// The wide table as the device uses it: 2048 entries indexed by `wide_index` of the datum of r, holding the datum of the result.
+inline std::vector<uint16_t> device_table_wide(const std::vector<int16_t>& t) {
+    std::vector<uint16_t> lut(2048);
+    for (uint32_t i = 0; i < 2048; i++) {
+        const int32_t mag = i & 0x3ff;
+        lut[i] = wide_datum(t[((i >> 10) ? -mag : mag) + 1023]);
+    }
+    return lut;
+}
+
+/// FNV-1a 64 of 16-bit values, little endian.
+inline uint64_t fnv16(uint64_t h, uint16_t v) {
+    h = (h ^ (v & 0xff)) * 0x100000001B3ull;
+    return (h ^ (v >> 8)) * 0x100000001B3ull;
+}
+/// Equal to `activation_tables::wide::CHECKSUM` / `SOFTMAX_CHECKSUM`.
+inline uint64_t checksum_wide() {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const auto& kind : activation_tables::wide::TABLES) {
+        for (const auto& t : kind) {
+            for (const int16_t v : t) {
+                h = fnv16(h, static_cast<uint16_t>(v));
+            }
+        }
+    }
+    return h;
+}
+inline uint64_t softmax_checksum_wide() {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const auto& t : activation_tables::wide::SOFTMAX_TABLES) {
+        for (const uint16_t v : t) {
+            h = fnv16(h, v);
+        }
+    }
+    return h;
 }
 
 /// FNV-1a 64 of the softmax's tables of exp, as little-endian 16-bit values (equal to `activation_tables::SOFTMAX_CHECKSUM`).

@@ -258,3 +258,171 @@ if os.path.exists("results/mnist_raw.txt"):
     ax.legend(loc="lower left", frameon=False, fontsize=8)
     fig.tight_layout()
     fig.savefig("results/mnist_depth.png", dpi=200)
+
+import re
+
+# ---- the dense MNIST networks of ZKML-Benchmark (zkml_benchmark/run.sh -> results/zkml_benchmark_raw.txt) ----
+import statistics
+
+T7, T10, LU = "tt-zkml f32", "tt-zkml f32 10 bits", "LuminAIR"
+LABEL = {T7: "tt-zkml, 7 bits", T10: "tt-zkml, 10 bits", LU: "LuminAIR"}
+
+
+def read_runs(path):
+    """eval lines by (model, system); bench lines by (model, system, batch), all repetitions; failures by the same key."""
+    ev, be, failed, models = {}, {}, {}, []
+    for line in open(path):
+        kind, _, body = line.partition(" ")
+        if kind not in ("eval", "bench", "failed") or not body.startswith("{"):
+            continue
+        d = json.loads(body)
+        s = LU if d["system"].startswith("LuminAIR") else {"tt-zkml 7 bits": T7, "tt-zkml 10 bits": T10}.get(d["system"], d["system"])
+        if d["model"] not in models:
+            models.append(d["model"])
+        if kind == "eval":
+            ev[(d["model"], s)] = d
+        elif kind == "bench":
+            be.setdefault((d["model"], s, d["batch"]), []).append(d)
+        else:
+            failed[(d["model"], s, d["batch"])] = d["why"]
+    return ev, be, failed, models
+
+
+def median_of(be, key, field):
+    # (the memory is that of a run with a proof; a line without `prove_ms` is the forward pass alone)
+    runs = [r[field] for r in be.get(key, []) if field in r and (field != "peak_rss_mib" or "prove_ms" in r)]
+    return statistics.median(runs) if runs else None
+
+
+def tq(v):
+    return "-" if v is None else t(v)
+
+
+def mq(v):
+    return "-" if v is None else mem(v)
+
+
+if os.path.exists("results/zkml_benchmark_raw.txt"):
+    ev, be, _, models = read_runs("results/zkml_benchmark_raw.txt")
+    # benchmarks/benchmark_results.csv of ZKML-Benchmark (revision a525e24), testing size 2500: changed (%), memory (MB), prove (s)
+    published = {
+        "196_25_10": [("circomlib-ml (Groth16)", 0.0, 999, 1.17), ("zkml (Halo2)", 0.08, 2332, 21.0), ("EZKL, accuracy mode (Halo2)", 0.08, 2617, 19.1),
+                      ("EZKL, resources mode (Halo2)", 4.52, 91, 0.65), ("opML (fraud proof)", 0.0, 71, 0.86)],
+        "784_56_10": [("circomlib-ml (Groth16)", 0.04, 2328, 2.35), ("zkml (Halo2)", 0.0, 2355, 21.7), ("EZKL, accuracy mode (Halo2)", 0.0, 4807, 38.0),
+                      ("EZKL, resources mode (Halo2)", 6.4, 221, 2.66), ("opML (fraud proof)", 0.0, 87, 3.60)],
+        "196_24_14_10": [("circomlib-ml (Groth16)", 0.88, 315, 0.45), ("zkml (Halo2)", 0.0, 2338, 22.2), ("EZKL, resources mode (Halo2)", 17.68, 91, 0.69),
+                         ("opML (fraud proof)", 0.04, 70, 0.85)],
+    }
+    nm = lambda m: m.replace("_", "-")
+    first = lambda m, i: nm(m) if i == 0 else ""
+    zt = []
+    zt.append("#let table_zkb_accuracy = " + table(
+        ["2.6cm", "3cm", "1fr", "1fr", "1fr", "1fr"],
+        ["Network", "System", "Float", "Accuracy", "Changed class", "Error of the outputs"],
+        [[first(m, i), LABEL[s], f"{100 * ev[(m, s)]['accuracy_float']:.2f} %", f"{100 * ev[(m, s)]['accuracy']:.2f} %", f"*{100 * (1 - ev[(m, s)]['same_class']):.2f} %*",
+          f"{100 * ev[(m, s)]['prob_rel_rms_err']:.{3 if s == LU else 2}f} %"] for m in models for i, s in enumerate((T7, T10, LU)) if (m, s) in ev]))
+    rows = []
+    for m in models:
+        for i, (s, b) in enumerate(((T7, 32), (T10, 32), (LU, 32), (LU, 1))):
+            g = lambda f: median_of(be, (m, s, b), f)
+            if g("prove_ms") is None:
+                continue
+            rows.append([first(m, i), LABEL[s], b, f"{g('macs') / 1e6:.3f} M", tq(g("execute_ms")), "*" + tq(g("prove_ms")) + "*", tq(g("prove_ms") / b), tq(g("verify_ms")),
+                         size(g("proof_kib")), mq(g("peak_rss_mib"))])
+    zt.append("#let table_zkb_speed = " + table(
+        ["2.6cm", "2.7cm", "auto", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr"],
+        ["Network", "System", "Images per proof", "Multiply-adds", "Forward", "Prove", "Prove per image", "Verify", "Proof", "Memory"], rows))
+    rows = []
+    for m in models:
+        i = 0
+        for s in (T7, T10):
+            p = median_of(be, (m, s, 32), "prove_ms")
+            rows.append([first(m, i), LABEL[s] + " (measured here)", 32, f"{100 * (1 - ev[(m, s)]['same_class']):.2f} %", tq(p), "*" + tq(p / 32) + "*", mq(median_of(be, (m, s, 32), "peak_rss_mib"))])
+            i += 1
+        p = median_of(be, (m, LU, 1), "prove_ms")
+        rows.append(["", "LuminAIR (measured here)", 1, f"{100 * (1 - ev[(m, LU)]['same_class']):.2f} %", tq(p), "*" + tq(p) + "*", mq(median_of(be, (m, LU, 1), "peak_rss_mib"))])
+        for label, loss, mb, sec in published.get(m, []):
+            rows.append(["", label + " (published)", 1, f"{loss:.2f} %", tq(sec * 1000), tq(sec * 1000), f"{mb} MB"])
+    zt.append("#let table_zkb_published = " + table(
+        ["2.6cm", "5.6cm", "auto", "1fr", "1fr", "1fr", "1fr"],
+        ["Network", "System", "Images per proof", "Changed class", "Prove", "Prove per image", "Memory"], rows))
+    open("results/tables.typ", "a").write("\n" + "\n\n".join(zt) + "\n")
+
+# ---- the MLP suites of Modulus Labs' "The Cost of Intelligence" (modulus/run.sh -> results/modulus_raw.txt) ----
+if os.path.exists("results/modulus_raw.txt"):
+    _, be, failed, _ = read_runs("results/modulus_raw.txt")
+    arch = [line.split() for line in open("modulus/architectures.txt")]
+
+    def cell(m, s, b, field, fmt):
+        v = median_of(be, (m, s, b), field)
+        if v is not None:
+            return fmt(v)
+        why = failed.get((m, s, b))
+        return "-" if why is None else "not tried" if why.startswith("not tried") else "out of memory" if "out of memory" in why else "does not run"
+
+    def pc1(v):
+        return f"{100 * v:.2f} %" if v < 0.1 else f"{100 * v:.1f} %"
+
+    mt = []
+    for suite in ("params", "depth"):
+        rows, rows2 = [], []
+        for su, m, params, dims in arch:
+            if su != suite:
+                continue
+            any7 = lambda f: median_of(be, (m, T7, 32), f) or median_of(be, (m, T10, 32), f)
+            pads = " / ".join("none" if median_of(be, (m, s, 32), "pad") is None else f"{median_of(be, (m, s, 32), 'pad'):.0f}" for s in (T7, T10))
+            p = median_of(be, (m, T7, 32), "prove_ms")
+            short = m.replace("FC_", "").replace("_params", "").replace("_layers", "")
+            label = f"{int(params) / 1e6:.2f} M" if suite == "params" else short
+            rows.append([label, dims.count(",") if suite == "params" else f"{int(params) / 1e6:.2f} M", pads, "-" if any7("macs") is None else f"{any7('macs') / 1e6:.0f} M", tq(any7("execute_ms")),
+                         "*" + cell(m, T7, 32, "prove_ms", t) + "*", tq(p / 32) if p else "-", cell(m, T10, 32, "prove_ms", t), mq(any7("peak_rss_mib")),
+                         cell(m, LU, 32, "prove_ms", t), "*" + cell(m, LU, 1, "prove_ms", t) + "*", cell(m, LU, 1, "peak_rss_mib", mem)])
+            lb = 32 if median_of(be, (m, LU, 32), "rel_rms_err") is not None else 1
+            rows2.append([label, cell(m, T7, 32, "verify_ms", t), cell(m, T7, 32, "proof_kib", size), cell(m, LU, 1, "verify_ms", t), cell(m, LU, 1, "proof_kib", size),
+                          cell(m, T7, 32, "rel_rms_err", pc1), cell(m, T10, 32, "rel_rms_err", pc1), cell(m, LU, lb, "rel_rms_err", pc1)])
+        head = ["Parameters", "Layers"] if suite == "params" else ["Layers", "Parameters"]
+        # two header rows: the system over its columns; a number and its unit stay on one line
+        nb = lambda c: re.sub(r"(\d) (ms|s|GiB|MiB|M)$", r"\1~\2", str(c))
+        lines = ["tbl((auto, auto, 1.3fr, 1fr, 1fr, 1.15fr, 1fr, 1.15fr, 1fr, 1.15fr, 1.15fr, 1fr),",
+                 "  table.cell(colspan: 2)[], table.cell(colspan: 7, align: center)[*tt-zkml: 32 inputs per proof*], table.cell(colspan: 3, align: center)[*LuminAIR*],",
+                 "  " + ", ".join(f"[*{h}*]" for h in head + ["Padding (7 / 10 bits)", "Multiply-adds", "Forward", "Prove", "Per input", "Prove, 10 bits", "Memory",
+                                                              "Prove, 32 inputs", "Prove, 1 input", "Memory, 1 input"]) + ","]
+        lines += ["  " + ", ".join(f"[{nb(c)}]" for c in r) + "," for r in rows]
+        mt.append(f"#let table_modulus_{suite} = " + "\n".join(lines) + "\n)")
+        mt.append(f"#let table_modulus_{suite}_more = " + table(
+            ["auto", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr"],
+            [head[0], "tt-zkml: verify", "tt-zkml: proof", "LuminAIR (1): verify", "LuminAIR (1): proof", "Error: tt-zkml, 7 bits", "tt-zkml, 10 bits", "LuminAIR"], rows2))
+    # The proving times of the paper's six proof systems, in seconds for one input: READ OFF ITS CHARTS (figures 2 and 3 of v1.2, the
+    # images of the PDF), so approximate (a few percent; more where points lie on each other). None: the chart has no point there.
+    # Groth16, Gemini, Winterfell, Halo2, Plonky2, zkCNN
+    paper = {
+        "FC_48564_params": (2.1, 2, 13.6, 5, 0.3, 0.3), "FC_177522_params": (4.8, 5, 27.5, 12, 0.5, 1), "FC_2236477_params": (22, 29, None, 77, 10, 10),
+        "FC_4107399_params": (40, 47, None, 100, 10, 19), "FC_7770136_params": (74, 81, None, 142, 36, 36), "FC_11216646_params": (90, 108, None, 176, 50, 52),
+        "FC_18252933_params": (None, None, None, 313, 63, 85),
+        "FC_3_layers": (1.2, 1, 6.8, 9, 0.4, 0.3), "FC_10_layers": (4.2, 5, 27.7, 9, 0.6, 1), "FC_20_layers": (9, 9, 56.5, 22, 1.2, 2),
+        "FC_50_layers": (20, 25, None, 102, 11, 5), "FC_100_layers": (41, 51, None, 133, 25, 11), "FC_150_layers": (None, None, None, 195, 21, 16),
+        "FC_200_layers": (None, None, None, 203, 55, 21), "FC_350_layers": (None, None, None, 345, 123, 37), "FC_500_layers": (None, None, None, None, 122, 53),
+    }
+    sec = lambda v: "-" if v is None else f"{v:g}~s"
+    nb2 = lambda c: re.sub(r"(\d) (ms|s)$", r"\1~\2", str(c))
+    for suite in ("params", "depth"):
+        lines = ["tbl((auto, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1.25fr, 1.25fr, 1.25fr),",
+                 "  [], table.cell(colspan: 6, align: center)[*The paper: one input, read off its charts*], table.cell(colspan: 3, align: center)[*Measured here*],",
+                 "  " + ", ".join(f"[*{h}*]" for h in ["Parameters" if suite == "params" else "Layers", "Groth16", "Gemini", "Winterfell", "Halo2", "Plonky2", "zkCNN",
+                                                              "LuminAIR, 1 input", "tt-zkml, 32 inputs", "tt-zkml, per input"]) + ","]
+        for su, m, params, dims in arch:
+            if su != suite or m not in paper:
+                continue
+            label = f"{int(params) / 1e6:.2f} M" if suite == "params" else m.replace("FC_", "").replace("_layers", "")
+            p = median_of(be, (m, T7, 32), "prove_ms")
+            ours = [cell(m, LU, 1, "prove_ms", t), cell(m, T7, 32, "prove_ms", t), "*" + t(p / 32) + "*" if p else "-"]
+            lines.append("  " + ", ".join(f"[{c}]" for c in [label] + [sec(v) for v in paper[m]] + [nb2(c) for c in ours]) + ",")
+        mt.append(f"#let table_modulus_paper_{suite} = " + "\n".join(lines) + "\n)")
+    # proof sizes: the range of what was measured here
+    def span(s, b):
+        v = [median_of(be, (m, s, b), "proof_kib") for _, m, _, _ in arch]
+        v = [x for x in v if x is not None]
+        return f"{size(min(v))} to {size(max(v))}"
+    mt.append("#let modulus_proof_tt = [" + span(T7, 32) + "]")
+    mt.append("#let modulus_proof_luminair = [" + span(LU, 1) + "]")
+    open("results/tables.typ", "a").write("\n" + "\n\n".join(mt) + "\n")

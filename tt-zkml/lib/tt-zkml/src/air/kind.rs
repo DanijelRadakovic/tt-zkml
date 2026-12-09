@@ -8,8 +8,8 @@ use stwo::core::fields::qm31::SecureField;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, RelationEntry, relation};
 
-use super::act::TABLE_LEN;
-use super::spec::{ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, Mode, exponents};
+use super::act::table_len;
+use super::spec::{ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, MAX_SKIP_SHIFT, Mode, acc_exponent, exponents, skip_shift};
 use crate::witness::float_parts;
 
 relation!(RangeLookup, 1);
@@ -116,6 +116,78 @@ pub fn tag_pre(layer: usize) -> u32 {
     (1 << 21) + layer as u32
 }
 
+/// The tag (in the tensor relation) of the quantized bias of a layer, on its way from its `Bias` component to the rows of its matmul.
+pub fn tag_b(layer: usize) -> u32 {
+    (1 << 22) + layer as u32
+}
+
+/// Column indices of a bias component: one row per output feature, the bias `q = RNE(b * 2^k)` at the exponent `k` of the layer's
+/// accumulator, from the committed float `(s, m, e')` of the bias.
+///
+/// The rounding is the one of the weights (`QCols`), without what belongs to a tensor that chooses its own scale (no largest element, no
+/// upper limit of the value), and with every range by limbs, since `qa` is as large as a significand: `m = qa * 2^sh + r`, `sh = 150 - e'
+/// - k` in `1 ..= 24` (or 25 for a float that rounds to 0), `|r| <= 2^(sh-1)`, a tie has an even `qa`. `qa * 2^sh` cannot reach the
+/// modulus: `n2 = 2^(26 - sh)` is a row of the power-of-two table and `n2 - 1 - qa >= 0` by its limbs, so `qa * 2^sh < 2^26` (an honest
+/// `qa` is at most `2^(24 - sh) + 1`). A float that would have to be shifted left (`sh < 1`: a bias of 2^23 or more at the accumulator's
+/// scale) has no row: such an execution cannot be proven.
+#[derive(Debug, Clone)]
+pub struct BCols {
+    pub q: usize,
+    pub s: usize,
+    pub m: usize,
+    pub ep: usize,
+    pub qa: usize,
+    pub p2: usize,
+    pub sh: usize,
+    pub c: usize,
+    pub diff: usize,
+    pub r: usize,
+    pub e: usize,
+    pub sh2: usize,
+    pub n2: usize,
+    pub ml: Vec<usize>,
+    pub qal: Vec<usize>,
+    pub half: Vec<usize>,
+    pub v1: Vec<usize>,
+    pub v2: Vec<usize>,
+    pub nowrap: Vec<usize>,
+    pub total: usize,
+}
+
+impl BCols {
+    pub fn new() -> Self {
+        let limbs = |g: usize| (13 + g * ACC_LIMBS..13 + (g + 1) * ACC_LIMBS).collect_vec();
+        Self {
+            q: 0,
+            s: 1,
+            m: 2,
+            ep: 3,
+            qa: 4,
+            p2: 5,
+            sh: 6,
+            c: 7,
+            diff: 8,
+            r: 9,
+            e: 10,
+            sh2: 11,
+            n2: 12,
+            ml: limbs(0),
+            qal: limbs(1),
+            half: limbs(2),
+            v1: limbs(3),
+            v2: limbs(4),
+            nowrap: limbs(5),
+            total: 13 + 6 * ACC_LIMBS,
+        }
+    }
+}
+
+impl Default for BCols {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Column indices of a softmax component: one row per row of the batch, the columns of all its `n` output features side by side.
 #[derive(Debug, Clone)]
 pub struct SmCols {
@@ -124,7 +196,24 @@ pub struct SmCols {
     /// The sum of the `E_j`.
     pub s: usize,
     pub n: usize,
+    /// 10-bit activations: the limbs of the sum, `S = s[0] + 128 s[1] + 2^14 (s[2] + 128 s[3])` (see [`SmWide`]).
+    pub s_limbs: Option<[usize; ACC_LIMBS]>,
     pub total: usize,
+}
+
+/// The extra columns of feature `j` of a softmax row with 10-bit activations (`out_j` in `[0, 1023]`, `q_j` up to 1024).
+///
+/// The ranges of `out_j` and `g_j = 1023 - out_j`, which one lookup into the range table `0 ..= 254` cannot give, by limb pairs; and the bound
+/// that keeps the division `2048 E_j + S = 2 S q_j + rem_j` in the integers. With `q_j` up to 1024 and `S` up to `2^22` the product `2 S q_j`
+/// can pass the modulus (with 7 bits `q_j <= 128` and it cannot), so a prover could write a quotient that is right only modulo p. With
+/// `S = S_low + 2^14 S_top` from the limbs of the sum, `t_j = q_j * S_top` is range checked by its two limbs (at most 32766; the product
+/// itself is below `2^25`, so the equality holds in the integers): then `2 S q_j = 2 q_j S_low + 2^15 t_j < 2^26 + 2^30`, and with
+/// `rem_j < 2^29` nothing reaches the modulus. An honest row has `t_j <= 384` (`S q_j <= 1024 * 4096 + S / 2`).
+#[derive(Debug, Clone)]
+pub struct SmWide {
+    pub out: [usize; 2],
+    pub g: [usize; 2],
+    pub t: [usize; 2],
 }
 
 /// The columns of feature `j` of a softmax row.
@@ -143,18 +232,51 @@ pub struct SmFeature {
     /// The remainder of the division (`0 <= rem < 2S`) and `2S - 1 - rem`, in limbs.
     pub rem: Vec<usize>,
     pub rb: Vec<usize>,
+    pub wide: Option<SmWide>,
 }
 
 impl SmCols {
     pub const PER_FEATURE: usize = 7 + 2 * ACC_LIMBS;
+    /// With 10-bit activations: the limb pairs of `out`, `g` and `t` (see [`SmWide`]).
+    pub const PER_FEATURE_WIDE: usize = Self::PER_FEATURE + 6;
 
     pub fn new(n: usize) -> Self {
-        Self { mx: 0, s: 1, n, total: 2 + n * Self::PER_FEATURE }
+        Self::with(n, false)
+    }
+
+    /// `wide`: the softmax of a layer with 10-bit activations.
+    pub fn with(n: usize, wide: bool) -> Self {
+        if wide {
+            Self { mx: 0, s: 1, n, s_limbs: Some([2, 3, 4, 5]), total: 2 + ACC_LIMBS + n * Self::PER_FEATURE_WIDE }
+        } else {
+            Self { mx: 0, s: 1, n, s_limbs: None, total: 2 + n * Self::PER_FEATURE }
+        }
+    }
+
+    pub fn of(spec: &LayerSpec) -> Self {
+        Self::with(spec.n, spec.wide())
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.s_limbs.is_some()
     }
 
     pub fn feature(&self, j: usize) -> SmFeature {
-        let b = 2 + j * Self::PER_FEATURE;
-        SmFeature { r: b, d: b + 1, z: b + 2, e: b + 3, c: b + 4, out: b + 5, g: b + 6, rem: (b + 7..b + 7 + ACC_LIMBS).collect(), rb: (b + 7 + ACC_LIMBS..b + 7 + 2 * ACC_LIMBS).collect() }
+        let wide = self.is_wide();
+        let b = if wide { 2 + ACC_LIMBS + j * Self::PER_FEATURE_WIDE } else { 2 + j * Self::PER_FEATURE };
+        let w = b + Self::PER_FEATURE;
+        SmFeature {
+            r: b,
+            d: b + 1,
+            z: b + 2,
+            e: b + 3,
+            c: b + 4,
+            out: b + 5,
+            g: b + 6,
+            rem: (b + 7..b + 7 + ACC_LIMBS).collect(),
+            rb: (b + 7 + ACC_LIMBS..b + 7 + 2 * ACC_LIMBS).collect(),
+            wide: wide.then(|| SmWide { out: [w, w + 1], g: [w + 2, w + 3], t: [w + 4, w + 5] }),
+        }
     }
 }
 
@@ -169,18 +291,25 @@ pub fn act_table_id(act: &Activation, layer: usize) -> u32 {
 
 #[derive(Debug, Clone)]
 pub enum Kind {
-    Matmul { layer: usize, spec: LayerSpec },
+    /// `skip`: the layer whose output the layer adds (-1: the input of the network) and the shift `d` of those activations into the
+    /// accumulator: `acc = x @ w + b + a * 2^d` (a column `b` if the layer has a bias, a column `a` if it has a skip connection).
+    Matmul { layer: usize, spec: LayerSpec, skip: Option<(i32, u32)> },
     /// A float tensor and its quantization: `tid` is 0 for the input, `l + 1` for the weights of layer `l`; `kexp` the exponent of its scaler.
-    Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32 },
+    /// `skips`: how many layers add this tensor through a skip connection (the input of the network only).
+    Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32, skips: u32 },
+    /// The bias of a layer, quantized at the exponent `kexp` of its accumulator ([`BCols`]): `n` rows, each read by the `m` matmul rows of
+    /// its column.
+    Bias { layer: usize, spec: LayerSpec, kexp: i32 },
     /// `consumers`: how often the next matmul reads each output (its `n`; 1 for the last layer, whose output is public). `act`: the table of the
     /// layer's table activation, if it has one.
     Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse> },
     Table,
     /// The powers of two used by the quantization.
     Pow2Table,
-    /// The tables of one table activation: a row `(exponent index, r, T[r])` for every exponent and every `r` in `-127 ..= 127`. For the softmax:
+    /// The tables of one table activation: a row `(exponent index, r, T[r])` for every exponent and every `r` in `-127 ..= 127` (`bits`: 10 for
+    /// the tables of the 10-bit activations, `r` in `-1023 ..= 1023`). For the softmax:
     /// its tables of exp, `(exponent index, d, exp_table[d])` for `d` in `0 ..= 254`.
-    ActTable { aid: u32, act: Activation },
+    ActTable { aid: u32, act: Activation, bits: u32 },
     /// The softmax of the requantized values of a layer: one row per row of the batch. `eidx`: the table of exp of the layer's exponent.
     Softmax { layer: usize, spec: LayerSpec, consumers: u32, eidx: u32 },
 }
@@ -201,18 +330,27 @@ pub fn table_pre_id() -> String {
 pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     let mut kinds = Vec::new();
     let exps = exponents(specs);
+    // how many layers add the output of layer `s` (-1: the input) through a skip connection: more uses of that tensor
+    let skips_of = |s: i32| specs.iter().filter(|t| t.skip_from == Some(s)).count() as u32;
     for (l, &spec) in specs.iter().enumerate() {
-        kinds.push(Kind::Matmul { layer: l, spec });
-        kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1 });
-        if l == 0 {
-            kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0 });
+        // (the shift is clamped for a statement whose exponents are placeholders: the constants of a component do not depend on it, and
+        // `validate_exponents` refuses a real statement outside the range)
+        let skip = spec.skip_from.map(|s| (s, skip_shift(specs, l).unwrap_or(0).clamp(0, MAX_SKIP_SHIFT) as u32));
+        kinds.push(Kind::Matmul { layer: l, spec, skip });
+        kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0 });
+        if spec.bias {
+            // (right after the weights of its layer: the order of the columns of the committed model)
+            kinds.push(Kind::Bias { layer: l, spec, kexp: acc_exponent(specs, l).clamp(-1000, 1000) as i32 });
         }
-        let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32);
-        let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index(exps[l].0) as u32 });
+        if l == 0 {
+            kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: skips_of(-1) });
+        }
+        let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32) + skips_of(l as i32);
+        let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
         if spec.act == Activation::Softmax {
             // the requantization hands its values to the softmax component (once each), which yields the output of the layer
             kinds.push(Kind::Requant { layer: l, spec, consumers: 1, act: None });
-            kinds.push(Kind::Softmax { layer: l, spec, consumers, eidx: spec.act.table_index(exps[l].0) as u32 });
+            kinds.push(Kind::Softmax { layer: l, spec, consumers, eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
             continue;
         }
         kinds.push(Kind::Requant { layer: l, spec, consumers, act });
@@ -226,7 +364,7 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         let aid = act_table_id(&spec.act, l);
         if spec.act.has_table() && !seen.contains(&aid) {
             seen.push(aid);
-            kinds.push(Kind::ActTable { aid, act: spec.act });
+            kinds.push(Kind::ActTable { aid, act: spec.act, bits: spec.bits });
         }
     }
     kinds
@@ -325,7 +463,29 @@ pub struct RqCols {
     /// A table activation: the column of `T[out]`, the output of the layer (`out` is then the requantized value before the activation). It is the
     /// last column, so the others are where they are without an activation.
     pub act: Option<usize>,
+    /// Wide (10-bit) activations: the limbs of the range checks that the range table cannot do with one lookup. After every other column.
+    pub wide: Option<RqWide>,
     pub total: usize,
+}
+
+/// A value `v` in `[-q, q]` with `q` above what one lookup into the range table `0 ..= 254` can check (wide activations, `q = 1023`): two
+/// non-negative numbers, `v + q = lo[0] + 128 lo[1]` and `q - v = hi[0] + 128 hi[1]`, with all four limbs in the table. A limb pair is at most
+/// `254 + 128 * 254 < 2^15`, far below the modulus, so both equations hold in the integers: `0 <= v + q` and `0 <= q - v`.
+#[derive(Debug, Clone)]
+pub struct Signed {
+    pub lo: [usize; 2],
+    pub hi: [usize; 2],
+}
+
+/// The extra columns of a requantization with wide activations.
+#[derive(Debug, Clone)]
+pub struct RqWide {
+    /// `out` in `[-1023, 1023]` (instead of the single lookup of `out + 127`).
+    pub out: Signed,
+    /// A right shift: `half + 511 = half[0] + 128 half[1]` (instead of the lookup of `half + 127`): `out = 2 half` holds in the integers.
+    pub half: Option<[usize; 2]>,
+    /// A left shift: the raw accumulator and its scaled value in `[-1023, 1023]`.
+    pub left: Option<(Signed, Signed)>,
 }
 
 #[derive(Debug, Clone)]
@@ -394,10 +554,33 @@ pub struct QNonZero {
     /// Limbs of the significand `m`: a committed model is not known to the verifier, so `m` is range checked (below 2^29, which is all the
     /// constraints need: no product with it can wrap).
     pub ml: Vec<usize>,
+    /// The input of a network with wide activations (`qa` up to 1023): see [`QWide`].
+    pub wide: Option<QWide>,
+}
+
+/// The extra columns of the quantization of a float to a wide value (`qa <= 1023`, where one lookup into the range table `0 ..= 254` checks
+/// neither `qa` nor `g = 1023 - qa`, and where `qa * 2^sh` could exceed the modulus, which `127 * 2^24` cannot):
+#[derive(Debug, Clone)]
+pub struct QWide {
+    /// `qa = qa[0] + 128 qa[1]` and `g = 1023 - qa = g[0] + 128 g[1]`, the limbs in the range table: `0 <= qa <= 1023`.
+    pub qa: [usize; 2],
+    pub g: [usize; 2],
+    /// A tie: `half = half[0] + 128 half[1]` (`qa = 2 half` in the integers).
+    pub half: [usize; 2],
+    /// `sh2 = 26 - sh` and `n2 = 2^sh2` (a row of the power-of-two table), and the limbs of `32 n2 - 1 - qa >= 0`: `qa < 2^(31 - sh)`, so
+    /// `qa * 2^sh <= 2^31 - 2^sh` is below the modulus and `m = qa * 2^sh + r` holds in the integers.
+    pub sh2: usize,
+    pub n2: usize,
+    pub nowrap: Vec<usize>,
 }
 
 impl QCols {
     pub fn new(kexp: i32) -> Self {
+        Self::with(kexp, false)
+    }
+
+    /// `wide`: the tensor is the input of a network with wide activations.
+    pub fn with(kexp: i32, wide: bool) -> Self {
         if kexp >= 127 {
             return Self { q: 0, s: 1, m: 2, ep: 3, nz: None, total: 4 };
         }
@@ -416,7 +599,13 @@ impl QCols {
         let hv = take(ACC_LIMBS);
         let [hs] = take(1)[..] else { unreachable!() };
         let ml = take(ACC_LIMBS);
-        Self { q: 0, s: 1, m: 2, ep: 3, nz: Some(QNonZero { qa, p2, sh, c, diff, r, e, half, v1, v2, z, g, ginv, rn, h, hv, hs, ml }), total: next }
+        let pair = |v: Vec<usize>| [v[0], v[1]];
+        let wide = wide.then(|| {
+            let (qal, gl, hl) = (pair(take(2)), pair(take(2)), pair(take(2)));
+            let [sh2, n2] = take(2)[..] else { unreachable!() };
+            QWide { qa: qal, g: gl, half: hl, sh2, n2, nowrap: take(ACC_LIMBS) }
+        });
+        Self { q: 0, s: 1, m: 2, ep: 3, nz: Some(QNonZero { qa, p2, sh, c, diff, r, e, half, v1, v2, z, g, ginv, rn, h, hv, hs, ml, wide }), total: next }
     }
 }
 
@@ -431,7 +620,7 @@ impl RqCols {
         let mode = spec.mode();
         let table = spec.act.is_table();
         if mode == Mode::Zero {
-            return Self { acc: 0, out: 1, relu: None, right: None, left_scaled: None, hit: None, act: table.then_some(2), total: 2 + table as usize };
+            return Self { acc: 0, out: 1, relu: None, right: None, left_scaled: None, hit: None, act: table.then_some(2), wide: None, total: 2 + table as usize };
         }
         let relu = spec.relu().then(|| {
             let [p, ap] = take(2)[..] else { unreachable!() };
@@ -449,20 +638,39 @@ impl RqCols {
         let [hp, hn] = take(2)[..] else { unreachable!() };
         let hit = Some(RqHit { hp, hn, limbs: take(ACC_LIMBS) });
         let act = table.then(|| take(1)[0]);
-        Self { acc: 0, out: 1, relu, right, left_scaled, hit, act, total: next }
+        let wide = spec.wide().then(|| {
+            let mut signed = || {
+                let v = take(4);
+                Signed { lo: [v[0], v[1]], hi: [v[2], v[3]] }
+            };
+            let out = signed();
+            let left = left_scaled.is_some().then(|| (signed(), signed()));
+            let half = right.is_some().then(|| {
+                let v = take(2);
+                [v[0], v[1]]
+            });
+            RqWide { out, half, left }
+        });
+        Self { acc: 0, out: 1, relu, right, left_scaled, hit, act, wide, total: next }
     }
 }
 
 impl Kind {
+    /// The columns of a float tensor component: the input of a network with wide activations has the wide ones.
+    pub fn qcols(&self, kexp: i32) -> QCols {
+        QCols::with(kexp, matches!(self, Kind::Tensor { which: Which::X, spec, .. } if spec.wide()))
+    }
+
     pub fn log_size(&self) -> u32 {
         match self {
             Kind::Matmul { spec, .. } => log_rows(spec.matmul_rows()),
+            Kind::Bias { spec, .. } => log_rows(spec.n),
             Kind::Tensor { spec, which: Which::X, .. } => log_rows(spec.m * spec.k),
             Kind::Tensor { spec, which: Which::W, .. } => log_rows(spec.k * spec.n),
             Kind::Requant { spec, .. } => log_rows(spec.matmul_rows()),
             Kind::Table => TABLE_LOG_SIZE,
             Kind::Pow2Table => POW2_LOG_SIZE,
-            Kind::ActTable { act, .. } => log_rows(act.n_tables() * TABLE_LEN),
+            Kind::ActTable { act, bits, .. } => log_rows(act.n_tables_bits(*bits) * table_len(*bits)),
             Kind::Softmax { spec, .. } => log_rows(spec.m),
         }
     }
@@ -477,6 +685,7 @@ impl Kind {
             Kind::Matmul { layer, .. } => format!("tt_zkml_l{layer}_matmul"),
             Kind::Tensor { layer, which: Which::X, .. } => format!("tt_zkml_l{layer}_x"),
             Kind::Tensor { layer, which: Which::W, .. } => format!("tt_zkml_l{layer}_w"),
+            Kind::Bias { layer, .. } => format!("tt_zkml_l{layer}_bias"),
             Kind::Requant { layer, .. } => format!("tt_zkml_l{layer}_requant"),
             Kind::Table => "tt_zkml_range".to_string(),
             Kind::Pow2Table => "tt_zkml_pow2".to_string(),
@@ -489,6 +698,7 @@ impl Kind {
         let names: &[&str] = match self {
             Kind::Matmul { .. } => &["m", "n", "real"],
             Kind::Tensor { .. } => &["i", "j", "mult", "real"],
+            Kind::Bias { .. } => &["j", "real", "mult"],
             Kind::Requant { .. } => &["i", "j", "real", "mult"],
             Kind::Table => return vec![table_pre_id()],
             Kind::Pow2Table => &["sh", "p2"],
@@ -503,6 +713,7 @@ impl Kind {
     pub fn model_ids(&self) -> Vec<String> {
         match self {
             Kind::Tensor { layer, which: Which::W, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_w{layer}_{n}")).collect(),
+            Kind::Bias { layer, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_b{layer}_{n}")).collect(),
             _ => Vec::new(),
         }
     }
@@ -518,9 +729,14 @@ impl Kind {
                 let real = spec.matmul_rows();
                 vec![build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }), build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }), build(&|r| (r < real) as u32)]
             }
-            Kind::Tensor { spec, which, .. } => {
+            Kind::Bias { spec, .. } => {
+                // every bias is read by the m matmul rows of its column
+                vec![build(&|r| if r < spec.n { r as u32 } else { 0 }), build(&|r| (r < spec.n) as u32), build(&|r| if r < spec.n { spec.m as u32 } else { 0 })]
+            }
+            Kind::Tensor { spec, which, skips, .. } => {
                 let (rows_t, cols_t, mult) = match which {
-                    Which::X => (spec.m, spec.k, spec.n as u32),
+                    // (the input: read by the n matmul rows of its row, and once by every layer that adds it)
+                    Which::X => (spec.m, spec.k, spec.n as u32 + skips),
                     Which::W => (spec.k, spec.n, spec.m as u32),
                 };
                 let real = rows_t * cols_t;
@@ -542,15 +758,17 @@ impl Kind {
             }
             Kind::Table => vec![build(&|r| r.min(TABLE_MAX as usize) as u32)],
             Kind::Pow2Table => vec![build(&|r| (r as u32 + 1).min(POW2_MAX_SHIFT)), build(&|r| 1u32 << (r as u32 + 1).min(POW2_MAX_SHIFT))],
-            Kind::ActTable { act, .. } => {
-                // row e * 255 + (r + 127) is (e, r, T_e[r]); the rows after the last one repeat it (a valid tuple, like the padding of the other tables)
-                let tables: Vec<Vec<(i32, i32)>> = (0..act.n_tables()).map(|e| act.table_rows(e).expect("an activation with tables")).collect();
-                let last = tables.len() * TABLE_LEN - 1;
+            Kind::ActTable { act, bits, .. } => {
+                // row e * 255 + (r + 127) is (e, r, T_e[r]) (10 bits: e * 2047 + (r + 1023)); the rows after the last one repeat it (a valid
+                // tuple, like the padding of the other tables)
+                let len = table_len(*bits);
+                let tables: Vec<Vec<(i32, i32)>> = (0..act.n_tables_bits(*bits)).map(|e| act.table_rows_bits(e, *bits).expect("an activation with tables")).collect();
+                let last = tables.len() * len - 1;
                 let m31 = |v: i32| (v as i64).rem_euclid((1i64 << 31) - 1) as u32; // a negative value is p - |v|
                 vec![
-                    build(&|r| (r.min(last) / TABLE_LEN) as u32),
-                    build(&|r| m31(tables[r.min(last) / TABLE_LEN][r.min(last) % TABLE_LEN].0)),
-                    build(&|r| m31(tables[r.min(last) / TABLE_LEN][r.min(last) % TABLE_LEN].1)),
+                    build(&|r| (r.min(last) / len) as u32),
+                    build(&|r| m31(tables[r.min(last) / len][r.min(last) % len].0)),
+                    build(&|r| m31(tables[r.min(last) / len][r.min(last) % len].1)),
                 ]
             }
             Kind::Softmax { spec, consumers, .. } => {
@@ -562,25 +780,47 @@ impl Kind {
 
     pub fn n_cols(&self) -> usize {
         match self {
-            Kind::Matmul { spec, .. } => 2 * spec.k + 1,
-            Kind::Tensor { kexp, .. } => QCols::new(*kexp).total,
+            Kind::Matmul { spec, skip, .. } => 2 * spec.k + 1 + spec.bias as usize + skip.is_some() as usize,
+            Kind::Bias { .. } => BCols::new().total,
+            Kind::Tensor { kexp, .. } => self.qcols(*kexp).total,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => 1,
-            Kind::Softmax { spec, .. } => SmCols::new(spec.n).total,
+            Kind::Softmax { spec, .. } => SmCols::of(spec).total,
         }
     }
 
     /// The lookups of a row, in the order the LogUp fractions are batched in pairs.
     pub(super) fn uses(&self) -> Vec<Use> {
         match self {
-            Kind::Matmul { layer, spec } => {
+            Kind::Matmul { layer, spec, skip } => {
                 let k = spec.k;
-                let mut uses = Vec::with_capacity(2 * k + 1);
+                let mut uses = Vec::with_capacity(2 * k + 3);
                 for kk in 0..k {
                     uses.push(Use::Tensor { tag: tag_x(*layer), i: Src::Pre(0), j: Src::Const(kk as u32), value: Src::Col(kk), num: Num::Pre(2) });
                     uses.push(Use::Tensor { tag: tag_w(*layer), i: Src::Const(kk as u32), j: Src::Pre(1), value: Src::Col(k + kk), num: Num::Pre(2) });
                 }
                 uses.push(Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(2 * k), num: Num::NegPre(2) });
+                // a real row reads the bias of its column, and the activation its skip connection adds: element (i, j) of the output of
+                // the source layer (which that layer yields under the tag of the next layer's input; the input of the network: tag_x(0))
+                if spec.bias {
+                    uses.push(Use::Tensor { tag: tag_b(*layer), i: Src::Const(0), j: Src::Pre(1), value: Src::Col(2 * k + 1), num: Num::Pre(2) });
+                }
+                if let Some((src, _)) = skip {
+                    let col = 2 * k + 1 + spec.bias as usize;
+                    uses.push(Use::Tensor { tag: tag_x((*src + 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(col), num: Num::Pre(2) });
+                }
+                uses
+            }
+            Kind::Bias { layer, .. } => {
+                let b = BCols::new();
+                let range0 = |i: usize| Use::Range { value: Src::Col(i), offset: 0 };
+                let mut uses = vec![
+                    Use::Tensor { tag: tag_b(*layer), i: Src::Const(0), j: Src::Pre(0), value: Src::Col(b.q), num: Num::NegPre(2) },
+                    Use::Pow2 { sh: Src::Col(b.sh), p2: Src::Col(b.p2) },
+                    Use::Pow2 { sh: Src::Col(b.sh2), p2: Src::Col(b.n2) },
+                    range0(b.diff),
+                ];
+                uses.extend(b.ml.iter().chain(&b.qal).chain(&b.half).chain(&b.v1).chain(&b.v2).chain(&b.nowrap).map(|&i| range0(i)));
                 uses
             }
             Kind::Tensor { layer, which, kexp, tid, .. } => {
@@ -588,7 +828,8 @@ impl Kind {
                     Which::X => tag_x(*layer),
                     Which::W => tag_w(*layer),
                 };
-                let c = QCols::new(*kexp);
+                let c = self.qcols(*kexp);
+                let wide = c.nz.as_ref().and_then(|n| n.wide.as_ref());
                 let mut uses = Vec::new();
                 if *which == Which::X {
                     // the input is public: every element consumes the verifier's float. The weights are pinned to the committed model instead
@@ -596,12 +837,22 @@ impl Kind {
                     uses.push(Use::Float { tag: *tid, i: Src::Pre(0), j: Src::Pre(1), s: Src::Col(c.s), m: Src::Col(c.m), ep: Src::Col(c.ep), num: Num::Pre(3) });
                 }
                 uses.push(Use::Tensor { tag, i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(c.q), num: Num::NegPre(2) });
-                uses.push(Use::Range { value: Src::Col(c.q), offset: OFFSET });
+                if wide.is_none() {
+                    // (an all-zero tensor: q = 0 by a constraint, and this lookup is harmless. A wide one: q = +-qa with qa in [0, 1023], below.)
+                    uses.push(Use::Range { value: Src::Col(c.q), offset: OFFSET });
+                }
                 if let Some(n) = &c.nz {
                     let range0 = |i: usize| Use::Range { value: Src::Col(i), offset: 0 };
                     uses.push(Use::Pow2 { sh: Src::Col(n.sh), p2: Src::Col(n.p2) });
-                    uses.extend([range0(n.qa), range0(n.g), range0(n.diff), range0(n.hs)]);
-                    uses.push(Use::Range { value: Src::Col(n.half), offset: OFFSET });
+                    if let Some(w) = wide {
+                        // qa and g = 1023 - qa by their limbs, the tie's half by its limbs, and qa * 2^sh below the modulus
+                        uses.extend([range0(n.diff), range0(n.hs)]);
+                        uses.extend(w.qa.iter().chain(&w.g).chain(&w.half).chain(&w.nowrap).map(|&i| range0(i)));
+                        uses.push(Use::Pow2 { sh: Src::Col(w.sh2), p2: Src::Col(w.n2) });
+                    } else {
+                        uses.extend([range0(n.qa), range0(n.g), range0(n.diff), range0(n.hs)]);
+                        uses.push(Use::Range { value: Src::Col(n.half), offset: OFFSET });
+                    }
                     uses.extend(n.v1.iter().chain(&n.v2).chain(&n.rn).chain(&n.hv).chain(&n.ml).map(|&i| range0(i)));
                     uses.push(Use::Tensor { tag: tag_fhit(*tid), i: Src::Const(0), j: Src::Const(0), value: Src::Const(0), num: Num::Col(n.h) });
                 }
@@ -621,23 +872,39 @@ impl Kind {
                         value: Src::Col(output),
                         num: Num::NegPre(3),
                     },
-                    Use::Range { value: Src::Col(c.out), offset: OFFSET },
                 ];
                 let limbs = |idx: &[usize]| idx.iter().map(|&i| Use::Range { value: Src::Col(i), offset: 0 }).collect_vec();
+                let signed = |s: &Signed| limbs(&[s.lo[0], s.lo[1], s.hi[0], s.hi[1]]);
+                match &c.wide {
+                    Some(w) => uses.extend(signed(&w.out)),
+                    None => uses.push(Use::Range { value: Src::Col(c.out), offset: OFFSET }),
+                }
                 if let Some(r) = &c.relu {
                     uses.extend(limbs(&r.ap_limbs));
                     uses.extend(limbs(&r.neg_limbs));
                 }
                 if let Some(r) = &c.right {
-                    uses.push(Use::Range { value: Src::Col(r.half), offset: OFFSET });
+                    match c.wide.as_ref().and_then(|w| w.half) {
+                        Some(h) => uses.extend(limbs(&h)),
+                        None => uses.push(Use::Range { value: Src::Col(r.half), offset: OFFSET }),
+                    }
                     uses.extend(limbs(&r.v1_limbs));
                     uses.extend(limbs(&r.v2_limbs));
                     uses.extend(limbs(&r.u1_limbs));
                     uses.extend(limbs(&r.u2_limbs));
                 } else if let Some(sa) = c.left_scaled {
-                    // the raw accumulator is at most 127 in magnitude, so `acc * 2^ko` cannot wrap, and `|acc| * 2^ko <= 127` (also under a ReLU)
-                    uses.push(Use::Range { value: Src::Col(c.acc), offset: OFFSET });
-                    uses.push(Use::Range { value: Src::Col(sa), offset: OFFSET });
+                    // the raw accumulator is at most 127 (wide: 1023) in magnitude, so `acc * 2^ko` cannot wrap, and `|acc| * 2^ko <= 127`
+                    // (1023) also under a ReLU
+                    match c.wide.as_ref().and_then(|w| w.left.as_ref()) {
+                        Some((a, s)) => {
+                            uses.extend(signed(a));
+                            uses.extend(signed(s));
+                        }
+                        None => {
+                            uses.push(Use::Range { value: Src::Col(c.acc), offset: OFFSET });
+                            uses.push(Use::Range { value: Src::Col(sa), offset: OFFSET });
+                        }
+                    }
                 }
                 if let Some(h) = &c.hit {
                     uses.extend(limbs(&h.limbs));
@@ -645,7 +912,7 @@ impl Kind {
                 }
                 if let (Some(a), Some(col)) = (act, c.act) {
                     // every row (padding rows too: they hold r = 0 and T[0]) is a row of the table of the layer's exponent
-                    uses.push(Use::Act { aid: a.aid, eidx: a.eidx, r: Src::Col(c.out), out: Src::Col(col), offset: 127 });
+                    uses.push(Use::Act { aid: a.aid, eidx: a.eidx, r: Src::Col(c.out), out: Src::Col(col), offset: spec.qmax() as u32 });
                 }
                 uses
             }
@@ -653,18 +920,25 @@ impl Kind {
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
             Kind::ActTable { aid, .. } => vec![Use::ActYield { aid: *aid, e: Src::Pre(0), r: Src::Pre(1), out: Src::Pre(2), num: Num::NegCol(0) }],
             Kind::Softmax { layer, spec, eidx, .. } => {
-                let c = SmCols::new(spec.n);
+                let c = SmCols::of(spec);
                 let aid = act_table_id(&spec.act, *layer);
-                let mut uses = Vec::with_capacity(spec.n * (5 + 2 * ACC_LIMBS));
+                let mut uses = Vec::with_capacity(spec.n * (11 + 2 * ACC_LIMBS) + ACC_LIMBS);
+                if let Some(sl) = &c.s_limbs {
+                    uses.extend(sl.iter().map(|&i| Use::Range { value: Src::Col(i), offset: 0 }));
+                }
                 for j in 0..spec.n {
                     let f = c.feature(j);
                     let range0 = |i: usize| Use::Range { value: Src::Col(i), offset: 0 };
                     // r_j from the requantization of the layer (a real row consumes it once), out_j to the next layer or the public output
                     uses.push(Use::Tensor { tag: tag_pre(*layer), i: Src::Pre(0), j: Src::Const(j as u32), value: Src::Col(f.r), num: Num::Pre(1) });
                     uses.push(Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Const(j as u32), value: Src::Col(f.out), num: Num::NegPre(2) });
-                    // E_j = exp_table[d_j] (which also puts d_j in 0 ..= 254)
+                    // E_j = exp_table[d_j] (which also puts d_j in 0 ..= 254; 10 bits: 0 ..= 2046)
                     uses.push(Use::Act { aid, eidx: *eidx, r: Src::Col(f.d), out: Src::Col(f.e), offset: 0 });
-                    uses.extend([range0(f.out), range0(f.g)]);
+                    match &f.wide {
+                        // out_j and g_j = 1023 - out_j by their limbs, and the limbs of t_j (see `SmWide`)
+                        Some(w) => uses.extend(w.out.iter().chain(&w.g).chain(&w.t).map(|&i| range0(i))),
+                        None => uses.extend([range0(f.out), range0(f.g)]),
+                    }
                     uses.extend(f.rem.iter().chain(&f.rb).map(|&i| range0(i)));
                 }
                 uses
@@ -685,20 +959,79 @@ impl Kind {
             sum
         };
         match self {
-            Kind::Matmul { spec, .. } => {
+            Kind::Matmul { spec, skip, .. } => {
+                // acc = x @ w + b + a * 2^d. No wrap: the dot product is below 2^28, the bias below 2^29 (its limbs; an honest one below
+                // 2^23) and |a| * 2^d <= 1023 * 2^20 < 2^30 (a is an activation, range checked where it is made; d <= MAX_SKIP_SHIFT).
                 let k = spec.k;
                 let dot = (0..k).map(|kk| cols[kk].clone() * cols[k + kk].clone()).reduce(|a, b| a + b).expect("K >= 1");
-                eval.add_constraint(cols[2 * k].clone() - dot);
+                let mut sum = dot;
+                if spec.bias {
+                    sum = sum + cols[2 * k + 1].clone();
+                }
+                if let Some((_, d)) = skip {
+                    sum = sum + cols[2 * k + 1 + spec.bias as usize].clone() * c(1u64 << (*d).min(MAX_SKIP_SHIFT as u32));
+                }
+                eval.add_constraint(cols[2 * k].clone() - sum);
+            }
+            Kind::Bias { kexp, .. } => {
+                // One bias: q = RNE(float * 2^kexp) from the committed float (s, m, e'), see `BCols`.
+                let b = BCols::new();
+                let one = E::F::one();
+                let (q, sgn, m, ep) = (cols[b.q].clone(), cols[b.s].clone(), cols[b.m].clone(), cols[b.ep].clone());
+                // B0: the float is the committed one; it is made well formed here: s a bit, m by its limbs
+                if let [ms, mm, me] = model {
+                    eval.add_constraint(sgn.clone() - ms.clone());
+                    eval.add_constraint(m.clone() - mm.clone());
+                    eval.add_constraint(ep.clone() - me.clone());
+                }
+                eval.add_constraint(sgn.clone() * (sgn.clone() - one.clone()));
+                eval.add_constraint(m.clone() - limb_sum(&b.ml));
+                // B1: q = (-1)^s qa, qa >= 0 by its limbs
+                let (qa, p2, sh, cl, diff, r) = (cols[b.qa].clone(), cols[b.p2].clone(), cols[b.sh].clone(), cols[b.c].clone(), cols[b.diff].clone(), cols[b.r].clone());
+                eval.add_constraint(qa.clone() - limb_sum(&b.qal));
+                eval.add_constraint(q - qa.clone() * (one.clone() - sgn * c(2)));
+                // B2: the shift, raw = 150 - e' - kexp: sh = raw in 1 ..= 24 (diff = 24 - raw >= 0), or a float that rounds to 0 (raw >= 25:
+                // c = 1, qa = 0, sh = 25, diff = raw - 25 >= 0). (sh, p2) is a row of the power-of-two table: there is no row for raw < 1.
+                let signed = |v: i64| -> E::F { E::F::from(BaseField::from(v.rem_euclid((1i64 << 31) - 1) as u32)) };
+                let raw = signed(150 - *kexp as i64) - ep;
+                eval.add_constraint(cl.clone() * (cl.clone() - one.clone()));
+                eval.add_constraint((one.clone() - cl.clone()) * (sh.clone() - raw.clone()));
+                eval.add_constraint((one.clone() - cl.clone()) * (diff.clone() - (c(24) - raw.clone())));
+                eval.add_constraint(cl.clone() * (sh.clone() - c(POW2_MAX_SHIFT as u64)));
+                eval.add_constraint(cl.clone() * (diff - (raw - c(POW2_MAX_SHIFT as u64))));
+                eval.add_constraint(cl * qa.clone());
+                // B3: qa * 2^sh stays below the modulus: n2 = 2^(26 - sh) (the table), n2 - 1 - qa >= 0 (limbs)
+                eval.add_constraint(cols[b.sh2].clone() - (c(26) - sh));
+                eval.add_constraint(limb_sum(&b.nowrap) - (cols[b.n2].clone() - one.clone() - qa.clone()));
+                // B4: m = qa * 2^sh + r, round half to even: |r| <= 2^(sh-1) - 1, or a tie (r = +-2^(sh-1)) with an even qa
+                eval.add_constraint(r.clone() - (m - qa.clone() * p2.clone()));
+                let half_p2 = p2 * c(1 << 30); // 2^(sh-1): the inverse of 2 is 2^30 in M31
+                let e = cols[b.e].clone();
+                eval.add_constraint(e.clone() * (e.clone() - one.clone()));
+                eval.add_constraint(e.clone() * (r.clone() - half_p2.clone()) * (r.clone() + half_p2.clone()));
+                eval.add_constraint(e.clone() * (qa - limb_sum(&b.half) * c(2)));
+                let not_e = one.clone() - e;
+                eval.add_constraint(not_e.clone() * (limb_sum(&b.v1) - (half_p2.clone() - one.clone() + r.clone())));
+                eval.add_constraint(not_e * (limb_sum(&b.v2) - (half_p2 - one - r)));
             }
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => {}
             Kind::Softmax { spec, .. } => {
                 // One row of the batch. With mx the largest r_j, d_j = mx - r_j, E_j = exp_table[d_j] (a lookup), S = sum E_j:
                 //   out_j = min(q_j, 127),  q_j = floor((256 E_j + S) / (2 S)).
                 // Every constraint also holds on a padding row, which is the softmax of a row of zeros (nothing is consumed or yielded there).
-                let sc = SmCols::new(spec.n);
+                // 10-bit activations: out_j = min(q_j, 1023), q_j = floor((2048 E_j + S) / (2 S)), with the ranges by limbs and the bound of
+                // `SmWide` that keeps the division in the integers.
+                let sc = SmCols::of(spec);
                 let one = E::F::one();
                 let (mx, s) = (cols[sc.mx].clone(), cols[sc.s].clone());
                 let (mut z_sum, mut e_sum) = (E::F::zero(), E::F::zero());
+                let qmax = spec.qmax() as u64;
+                let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * c(LIMB_BASE as u64);
+                // W0: S = S_low + 2^14 S_top by its limbs (S is the sum of at most 1024 table entries of at most 4096: no wrap on either side)
+                let s_top = sc.s_limbs.map(|sl| {
+                    eval.add_constraint(s.clone() - limb_sum(&sl));
+                    pair(&[sl[2], sl[3]])
+                });
                 for j in 0..spec.n {
                     let f = sc.feature(j);
                     let (d, z, e, cl, out) = (cols[f.d].clone(), cols[f.z].clone(), cols[f.e].clone(), cols[f.c].clone(), cols[f.out].clone());
@@ -713,20 +1046,26 @@ impl Kind {
                     // and q_j <= 128 (S7), so the right side is below 2^30 + 2^23.
                     let q = out.clone() + cl.clone();
                     let rem = limb_sum(&f.rem);
-                    eval.add_constraint(e * c(256) + s.clone() - s.clone() * q.clone() * c(2) - rem.clone());
+                    eval.add_constraint(e * c(2 * (qmax + 1)) + s.clone() - s.clone() * q.clone() * c(2) - rem.clone());
+                    if let (Some(w), Some(top)) = (&f.wide, &s_top) {
+                        // W1: t_j = q_j * S_top, at most 32766 by its limbs: 2 S q_j stays below the modulus. W2, W3: out_j and g_j by limbs.
+                        eval.add_constraint(pair(&w.t) - q.clone() * top.clone());
+                        eval.add_constraint(out.clone() - pair(&w.out));
+                        eval.add_constraint(cols[f.g].clone() - pair(&w.g));
+                    }
                     eval.add_constraint(limb_sum(&f.rb) - (s.clone() * c(2) - one.clone() - rem));
                     // S6, S7: out_j = min(q_j, 127). c_j is a bit that can only be set if q_j = 128; g_j = 127 - out_j >= 0 and out_j >= 0 (range
                     // checked), so out_j is in [0, 127] and q_j in [0, 128].
                     eval.add_constraint(cl.clone() * (cl.clone() - one.clone()));
-                    eval.add_constraint(cl * (q - c(128)));
-                    eval.add_constraint(cols[f.g].clone() - (c(127) - out));
+                    eval.add_constraint(cl * (q - c(qmax + 1)));
+                    eval.add_constraint(cols[f.g].clone() - (c(qmax) - out));
                 }
                 // S3: exactly one element is marked as the largest; S4: S is the sum of the E_j (at least 4096: the marked element has d = 0)
                 eval.add_constraint(z_sum - one);
                 eval.add_constraint(s - e_sum);
             }
             Kind::Tensor { kexp, .. } => {
-                let qc = QCols::new(*kexp);
+                let qc = self.qcols(*kexp);
                 let one = E::F::one();
                 // The float (s, m, e'): for the input it is pinned to the verifier's public float by the lookup; for the weights it is the committed
                 // model (tree 0), row by row. A committed float is not known to the verifier, so the constraints make it well formed themselves: s is
@@ -769,25 +1108,60 @@ impl Kind {
                 let not_e = one.clone() - e;
                 eval.add_constraint(not_e.clone() * (limb_sum(&n.v1) - (half_p2.clone() - one.clone() + r.clone())));
                 eval.add_constraint(not_e * (limb_sum(&n.v2) - (half_p2 - one.clone() - r.clone())));
-                // the value is at most 127 exactly: g = 127 - qa >= 0, and qa = 127 needs r <= 0
+                // the value is at most 127 (wide: 1023) exactly: g = 127 - qa >= 0, and qa = 127 needs r <= 0
+                let qmax = if n.wide.is_some() { (1u64 << super::spec::BITS_WIDE) - 1 } else { 127 };
+                if let Some(w) = &n.wide {
+                    // What the single lookups of the narrow case give, by limbs: 0 <= qa and 0 <= g = 1023 - qa (so qa <= 1023), and the half
+                    // of a tie is a small non-negative number (so qa = 2 half holds in the integers).
+                    let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * c(super::spec::LIMB_BASE as u64);
+                    eval.add_constraint(qa.clone() - pair(&w.qa));
+                    eval.add_constraint(cols[n.g].clone() - pair(&w.g));
+                    eval.add_constraint(cols[n.half].clone() - pair(&w.half));
+                    // qa * 2^sh must not reach the modulus (127 * 2^24 cannot, 1023 * 2^24 can: without this a prover could write a `qa` that
+                    // differs from the true one by a multiple of 2^(31 - sh)). n2 = 2^(26 - sh) by the power-of-two table (sh is in 1 ..= 25,
+                    // so 26 - sh is too), and 32 n2 - 1 - qa >= 0 by its limbs: qa < 2^(31 - sh), so qa * 2^sh <= 2^31 - 2^sh < 2^31 - 1.
+                    // (An honest row has 32 n2 well inside the limbs: its shift is at least 14, or it is clamped to 25.)
+                    eval.add_constraint(cols[w.sh2].clone() - (c(26) - sh.clone()));
+                    eval.add_constraint(limb_sum(&w.nowrap) - (cols[w.n2].clone() * c(32) - one.clone() - qa.clone()));
+                }
                 let (z, g, ginv) = (cols[n.z].clone(), cols[n.g].clone(), cols[n.ginv].clone());
-                eval.add_constraint(g.clone() - (c(127) - qa));
+                eval.add_constraint(g.clone() - (c(qmax) - qa));
                 eval.add_constraint(z.clone() * (z.clone() - one.clone()));
                 eval.add_constraint(z.clone() * g.clone());
                 eval.add_constraint((one.clone() - z.clone()) * (g * ginv - one.clone()));
                 eval.add_constraint(limb_sum(&n.rn) + z * r);
-                // the scaler is the largest: one element has 2m > 127 * 2^sh (at a shift of at most 20, so that nothing wraps)
+                // the scaler is the largest: one element has 2m > 127 * 2^sh (wide: 1023 * 2^sh) at a shift of at most 20, so that nothing
+                // wraps (1023 * 2^20 < 2^30)
                 let (h, hs) = (cols[n.h].clone(), cols[n.hs].clone());
                 eval.add_constraint(h.clone() * (h.clone() - one.clone()));
                 eval.add_constraint(h.clone() * (one.clone() - real)); // only a real element can be the largest (padding rows are free)
                 eval.add_constraint(hs - h.clone() * (c(HIT_MAX_SHIFT as u64) - sh));
-                eval.add_constraint(h * (limb_sum(&n.hv) - (m * c(2) - p2 * c(127) - one)));
+                eval.add_constraint(h * (limb_sum(&n.hv) - (m * c(2) - p2 * c(qmax) - one)));
             }
             Kind::Requant { spec, .. } => {
                 let _ = pre;
                 let rc = RqCols::new(spec);
                 let (acc, out) = (cols[rc.acc].clone(), cols[rc.out].clone());
                 let one = E::F::one();
+                let qmax = spec.qmax() as u64;
+                // Wide activations: the ranges that one lookup of `v + 127` gives the narrow case, by limbs (see `Signed`).
+                if let Some(w) = &rc.wide {
+                    let base = c(super::spec::LIMB_BASE as u64);
+                    let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * base.clone();
+                    let mut signed = |v: E::F, s: &Signed| {
+                        eval.add_constraint(v.clone() + c(qmax) - pair(&s.lo));
+                        eval.add_constraint(c(qmax) - v - pair(&s.hi));
+                    };
+                    signed(out.clone(), &w.out);
+                    if let (Some((a, sc)), Some(sa)) = (&w.left, rc.left_scaled) {
+                        signed(acc.clone(), a);
+                        signed(cols[sa].clone(), sc);
+                    }
+                    if let (Some(h), Some(r)) = (&w.half, &rc.right) {
+                        // half + 511 >= 0 and at most 2^15: `out = 2 half` (in a tie) then holds in the integers
+                        eval.add_constraint(cols[r.half].clone() + c(qmax / 2) - pair(h));
+                    }
+                }
                 // A table activation adds no polynomial constraint: its column is bound to `out` by the lookup `(table, exponent index, out, act)`.
                 if spec.mode() == Mode::Zero {
                     eval.add_constraint(acc);
@@ -826,8 +1200,9 @@ impl Kind {
                         let not_e = one.clone() - e;
                         eval.add_constraint(not_e.clone() * (limb_sum(&r.v1_limbs) - (half_range.clone() - one.clone() + rem.clone())));
                         eval.add_constraint(not_e * (limb_sum(&r.v2_limbs) - (half_range - one.clone() - rem)));
-                        // no accumulator exceeds the exponent: -127 * 2^s <= acc <= 127 * 2^s (the raw accumulator, also under a ReLU)
-                        let bound = c(127u64 << sh);
+                        // no accumulator exceeds the exponent: -127 * 2^s <= acc <= 127 * 2^s (wide: 1023 * 2^s, s <= 18: inside the four
+                        // limbs), for the raw accumulator, also under a ReLU
+                        let bound = c(qmax << sh);
                         eval.add_constraint(limb_sum(&r.u1_limbs) - (bound.clone() - acc.clone()));
                         eval.add_constraint(limb_sum(&r.u2_limbs) - (bound + acc.clone()));
                     }

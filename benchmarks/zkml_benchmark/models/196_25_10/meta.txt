@@ -1,0 +1,7 @@
+dims 224,32,32
+last none
+outputs 10
+classes 10
+test_samples 9984
+float32_test_accuracy 0.954026
+source https://github.com/Guy1m0/ZKML-Benchmark.git a525e240b2100bf903561396cfc1aff88c404455 models/input-dense-dense/196_25_10.pth

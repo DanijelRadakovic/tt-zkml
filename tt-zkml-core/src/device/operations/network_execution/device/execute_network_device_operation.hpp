@@ -29,6 +29,12 @@ struct ExecuteNetworkOperation {
         /// The grid of cores: 0 x 0 lets the operation choose, 1 x 1 is one core.
         uint32_t grid_rows = 0;
         uint32_t grid_cols = 0;
+        /// The bits of magnitude of the activations: 7 (bytes), or 10 (16-bit tiles; the output is then UINT16 and holds the FPU's integer
+        /// type: bit 15 the sign, bits 0..9 the magnitude). The weights have 7 bits in both cases.
+        uint32_t activation_bits = 7;
+        /// Per layer: 1 if its weight tensor has a bias row; the layer whose output it adds (`no_skip`: none). Empty: none.
+        std::vector<uint32_t> bias;
+        std::vector<int32_t> skip_from;
     };
 
     struct tensor_args_t {
@@ -39,7 +45,7 @@ struct ExecuteNetworkOperation {
     };
 
     // Three outputs, however many layers: allocating an output tensor costs the host about 3.6 us, so the intermediate results are packed.
-    //   [0] out      UINT8   [M, N_last]      the quantized output of the last layer
+    //   [0] out      UINT8   [M, N_last]      the quantized output of the last layer (UINT16 with 10-bit activations)
     //   [1] scalers  FLOAT32 [32 * S, 32]     S tiles, tile i holds the scaler 2^k in its first element (one core: in every element): scaler_x, then scaler_w of every
     //                                         layer, then scaler_out of every layer
     //   [2] acc      UINT32  [M, sum N_l]     the raw sign-magnitude accumulators of the layers side by side: layer l is the columns

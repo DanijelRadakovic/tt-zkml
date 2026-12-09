@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 
 /// Largest `|q|` of an int8 value of the PoT quantization.
 pub const QMAX: i32 = 127;
+/// The bits of magnitude of the quantized activations (the input of layer 0 and the output of every layer) of a network: 7, the default
+/// (`[-127, 127]`), or 10 (`[-1023, 1023]`, "wide"). The weights have 7 bits in both cases.
+pub const BITS_NARROW: u32 = 7;
+pub const BITS_WIDE: u32 = 10;
+/// Wide activations: `1023 * 127 * K < 2^28` keeps every accumulator-sized value inside the limbs, as [`MAX_K`] does for 7 bits.
+pub const MAX_K_WIDE: usize = 2048;
+/// Wide activations: the largest right shift of the requantization. `max|acc| <= 1023 * 127 * MAX_K_WIDE < 1023 * 2^18`, and the bound check
+/// `1023 * 2^s -+ acc >= 0` needs `2 * 1023 * 2^s` inside its four limbs (at most `254 * (128^4 - 1) / 127 = 2^29 - 2`): `s <= 18`.
+pub const MAX_SHIFT_WIDE: u32 = 18;
+const _: () = assert!(1023 * 127 * (MAX_K_WIDE as u64) < 1 << 28);
+const _: () = assert!(2 * 1023 * (1u64 << MAX_SHIFT_WIDE) <= (1 << 29) - 2 && 1023 * 127 * (MAX_K_WIDE as u64) <= 1023 << MAX_SHIFT_WIDE);
+fn bits_narrow() -> u32 {
+    BITS_NARROW
+}
 /// Bits of a range-check limb: limbs are looked up in the table `0 ..= 254`, so `value = sum limb_i * 128^i` with `limb_i` in `[0, 254]`.
 pub const LIMB_BITS: u32 = 7;
 pub const LIMB_BASE: u32 = 1 << LIMB_BITS;
@@ -56,6 +70,15 @@ pub const MAX_SOFTMAX_FEATURES: usize = 1024;
 // integers as long as 257 * S stays below the modulus (S < 8,355,968, i.e. 2039 features). 2048 features, or a table scale of 2^13, would be
 // silently unsound; this assertion fails first.
 const _: () = assert!(257 * (MAX_SOFTMAX_FEATURES as u64) * (1u64 << super::act::tables::SOFTMAX_BITS) < (1u64 << 31) - 1);
+// With 10-bit activations (q up to 1024) that condition would allow 255 features only. There the constraints bound the product by limbs
+// instead (`SmWide` in kind.rs): with S = S_low + 2^14 S_top, S_low and S_top at most 32766 by their limbs, and t = q S_top at most 32766 by
+// its limbs, `2 S q + rem = 2 q S_low + 2^15 t + rem` stays below the modulus; and the sum itself, and an honest t, must fit those limbs.
+const _: () = {
+    let s_max = (MAX_SOFTMAX_FEATURES as u64) * (1u64 << super::act::wide_tables::SOFTMAX_BITS);
+    assert!(2 * 1024 * 32766 + (1 << 15) * 32766 + (1u64 << 29) < (1u64 << 31) - 1); // no wrap, whatever the prover writes
+    assert!(s_max <= 32766 + (1 << 14) * 32766 && 1024 * (s_max >> 14) < (1 << 25)); // the sum has limbs; q * S_top itself does not wrap
+    assert!((1024 * 4096 + s_max / 2) >> 14 <= 32766); // an honest t fits its limbs
+};
 
 /// Two activations are the same if they are the same function bit for bit (the slope is compared by its bits).
 impl PartialEq for Activation {
@@ -115,6 +138,76 @@ pub struct LayerSpec {
     /// The exponent of `scaler_x`, the quantization of the network input (every layer carries the same value; only layer 0's input is quantized from
     /// floats). `kx >= 127` stands for "the input is all zero".
     pub kx: i32,
+    /// The bits of magnitude of the activations of the network, [`BITS_NARROW`] or [`BITS_WIDE`]: the same value in every layer. It is the
+    /// range of the quantized input of layer 0 and of the output of every layer (`qmax`); the weights are always in `[-127, 127]`.
+    #[serde(default = "bits_narrow")]
+    pub bits: u32,
+    /// The layer has a bias: `acc = b_q + x @ w` with `b_q = RNE(b * 2^(e_in + kw))`, the bias at the exponent of the accumulator
+    /// ([`quantize_float_bits`]).
+    #[serde(default)]
+    pub bias: bool,
+    /// A skip connection: the output of layer `s` (after its activation; -1: the quantized input of the network) is added to the
+    /// accumulator, `acc = b_q + a_s * 2^d + x @ w`, with `d` the exponent of the accumulator minus the exponent of `a_s`
+    /// ([`skip_shift`]; `0 <= d <=` [`MAX_SKIP_SHIFT`]).
+    /// (Both fields are always written: a proof is serialized in a format that has no field names.)
+    #[serde(default)]
+    pub skip_from: Option<i32>,
+}
+
+/// The largest shift of the activations a skip connection adds: `1023 * 2^20` stays below `2^30`, so the sum in the matmul constraint
+/// (the dot product below `2^28`, the bias below `2^24`) cannot reach the modulus. The device has the same limit.
+pub const MAX_SKIP_SHIFT: i64 = 20;
+/// A quantized bias is below `2^BIAS_BITS` in magnitude: its float is shifted right (by at least one bit), never left.
+pub const BIAS_BITS: u32 = 23;
+
+/// `RNE(f * 2^k)` from the bits of the float `f`, or `None` if the result would not be below `2^BIAS_BITS` in magnitude (the float would
+/// have to be shifted left). The integer code of the device (`quantize_float_bits` in network_layout.hpp), which quantizes the bias of a
+/// layer at the exponent of its accumulator.
+pub fn quantize_float_bits(bits: u32, k: i64) -> Option<i32> {
+    let (exp, frac) = ((bits >> 23) & 0xff, bits & 0x007f_ffff);
+    let m = if exp == 0 { frac } else { frac | 0x0080_0000 };
+    let raw = 150 - exp.max(1) as i64 - k;
+    let q = if m == 0 || raw >= 25 {
+        0
+    } else if raw >= 1 {
+        (m + (1 << (raw - 1)) - 1 + ((m >> raw) & 1)) >> raw
+    } else {
+        return None;
+    };
+    Some(if bits >> 31 != 0 { -(q as i32) } else { q as i32 })
+}
+
+/// The exponent of the accumulator of layer `l`: of its input plus of its weights (a bias and a skip connection are added at this scale).
+pub fn acc_exponent(specs: &[LayerSpec], l: usize) -> i64 {
+    let e_in = if l == 0 { specs[0].kx as i64 } else { exponents(specs)[l - 1].1 };
+    e_in + specs[l].kw as i64
+}
+
+/// The shift `d` of the skip connection of layer `l` (`None`: the layer has none): the added activations `a` enter the accumulator as
+/// `a * 2^d`. A supported execution has `0 <= d <=` [`MAX_SKIP_SHIFT`] ([`validate_exponents`]).
+pub fn skip_shift(specs: &[LayerSpec], l: usize) -> Option<i64> {
+    let s = specs[l].skip_from?;
+    let e_src = if s < 0 { specs[0].kx as i64 } else { exponents(specs).get(s as usize)?.1 };
+    Some(acc_exponent(specs, l) - e_src)
+}
+
+/// What [`validate`] cannot check on the shapes alone, because it depends on the exponents of an execution: the shift of every skip
+/// connection is in `0 ..=` [`MAX_SKIP_SHIFT`] (the constraints multiply by `2^d`), and the exponent of the accumulator of a layer with a
+/// bias is one the quantization of the bias can be proven at.
+pub fn validate_exponents(specs: &[LayerSpec]) -> Result<(), SpecError> {
+    for (l, s) in specs.iter().enumerate() {
+        if let Some(d) = skip_shift(specs, l) {
+            if !(0..=MAX_SKIP_SHIFT).contains(&d) {
+                return Err(SpecError::Shape(format!(
+                    "layer {l}: the activations of its skip connection would be shifted by {d} bits into the accumulator (supported: 0 ..= {MAX_SKIP_SHIFT})"
+                )));
+            }
+        }
+        if s.bias && !(-122..=127).contains(&acc_exponent(specs, l)) {
+            return Err(SpecError::Shape(format!("layer {l}: the exponent of its accumulator, {}, is outside the range a bias can be proven at", acc_exponent(specs, l))));
+        }
+    }
+    Ok(())
 }
 
 /// How the requantization of a layer is computed.
@@ -122,9 +215,9 @@ pub struct LayerSpec {
 pub enum Mode {
     /// `max|acc| = 0`: every accumulator and output is zero.
     Zero,
-    /// `out = acc * 2^ko`, `ko` in `0 ..= 6`.
+    /// `out = acc * 2^ko`, `ko` in `0 ..= 6` (`0 ..= 9` with wide activations).
     Left(u32),
-    /// `out = round_half_even(acc / 2^shift)`, `shift` in `1 ..= MAX_SHIFT`.
+    /// `out = round_half_even(acc / 2^shift)`, `shift` in `1 ..= MAX_SHIFT` (`MAX_SHIFT_WIDE` with wide activations).
     Right(u32),
 }
 
@@ -141,7 +234,7 @@ impl std::fmt::Display for SpecError {
         match self {
             SpecError::Shape(s) => write!(f, "{s}"),
             SpecError::Ko { layer, ko } => write!(f, "layer {layer}: the requantization exponent {ko} is outside what the constraints support"),
-            SpecError::TooLarge { layer, k } => write!(f, "layer {layer}: K = {k} exceeds {MAX_K}"),
+            SpecError::TooLarge { layer, k } => write!(f, "layer {layer}: K = {k} exceeds {MAX_K} ({MAX_K_WIDE} with {BITS_WIDE}-bit activations)"),
             SpecError::Chain { layer } => write!(f, "layer {layer}: its input is not the output of the previous layer"),
         }
     }
@@ -155,6 +248,15 @@ impl LayerSpec {
         self.act == Activation::Relu
     }
 
+    /// The largest magnitude of an activation: 127, or 1023 with wide activations.
+    pub fn qmax(&self) -> i32 {
+        (1i32 << self.bits) - 1
+    }
+
+    pub fn wide(&self) -> bool {
+        self.bits == BITS_WIDE
+    }
+
     pub fn mode(&self) -> Mode {
         match self.ko {
             ko if ko >= 41 => Mode::Zero,
@@ -163,10 +265,11 @@ impl LayerSpec {
         }
     }
 
-    /// Smallest `|acc|` for which `ko` is the largest allowed exponent: `|acc| * 2^(ko + 1) > 127`. The layer must have one such accumulator.
+    /// Smallest `|acc|` for which `ko` is the largest allowed exponent: `|acc| * 2^(ko + 1) > qmax`. The layer must have one such accumulator.
     pub fn hit_threshold(&self) -> u32 {
         let s = self.ko + 1;
-        if s >= 0 { (QMAX as u32 >> s.min(31)) + 1 } else { ((QMAX as u32) << (-s)) + 1 }
+        let q = self.qmax() as u32;
+        if s >= 0 { (q >> s.min(31)) + 1 } else { (q << (-s)) + 1 }
     }
 
     pub fn matmul_rows(&self) -> usize {
@@ -185,7 +288,10 @@ impl LayerSpec {
         if self.ko >= 41 && self.ko != 127 {
             return Err(SpecError::Ko { layer, ko: self.ko }); // "all zero" has one spelling
         }
-        if self.k > MAX_K {
+        if self.bits != BITS_NARROW && self.bits != BITS_WIDE {
+            return Err(SpecError::Shape(format!("layer {layer}: the activations have {BITS_NARROW} or {BITS_WIDE} bits of magnitude, not {}", self.bits)));
+        }
+        if self.k > if self.wide() { MAX_K_WIDE } else { MAX_K } {
             return Err(SpecError::TooLarge { layer, k: self.k });
         }
         self.act.validate().map_err(|e| SpecError::Shape(format!("layer {layer}: {e}")))?;
@@ -200,8 +306,8 @@ impl LayerSpec {
             }
         }
         match self.mode() {
-            Mode::Right(s) if s > MAX_SHIFT => Err(SpecError::Ko { layer, ko: self.ko }),
-            Mode::Left(k) if k > 6 => Err(SpecError::Ko { layer, ko: self.ko }),
+            Mode::Right(s) if s > if self.wide() { MAX_SHIFT_WIDE } else { MAX_SHIFT } => Err(SpecError::Ko { layer, ko: self.ko }),
+            Mode::Left(k) if k >= self.bits => Err(SpecError::Ko { layer, ko: self.ko }),
             _ => Ok(()),
         }
     }
@@ -217,8 +323,21 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
         if s.kx != specs[0].kx {
             return Err(SpecError::Shape(format!("layer {l}: kx differs from layer 0")));
         }
+        if s.bits != specs[0].bits {
+            return Err(SpecError::Shape(format!("layer {l}: the width of the activations differs from layer 0")));
+        }
         if l > 0 && (specs[l - 1].n != s.k || specs[l - 1].m != s.m) {
             return Err(SpecError::Chain { layer: l });
+        }
+        // a skip connection: an earlier layer (or the input) with as many features as this layer has outputs
+        if let Some(src) = s.skip_from {
+            if src < -1 || src >= l as i32 {
+                return Err(SpecError::Shape(format!("layer {l}: its skip connection must come from an earlier layer (or -1, the input), not {src}")));
+            }
+            let width = if src < 0 { specs[0].k } else { specs[src as usize].n };
+            if width != s.n {
+                return Err(SpecError::Shape(format!("layer {l}: its skip connection adds {width} features to {} outputs", s.n)));
+            }
         }
     }
     Ok(())
@@ -226,14 +345,14 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
 
 /// Per layer `(e, e_out)`: the exponent of its requantized values (`e_in + kw + ko`, a value `r` stands for `r * 2^-e`; it selects the table of a
 /// table activation) and the exponent of its output, which is the `e_in` of the next layer (`kx` for layer 0). `e_out` is `e`, or 7 after a sigmoid
-/// a tanh or a softmax. The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
+/// a tanh or a softmax (10 with 10-bit activations). The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
 pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
     let mut e_in = specs.first().map_or(0, |s| s.kx as i64);
     specs
         .iter()
         .map(|s| {
             let e = e_in + s.kw as i64 + s.ko as i64;
-            e_in = s.act.output_exponent(e);
+            e_in = s.act.output_exponent_bits(e, s.bits);
             (e, e_in)
         })
         .collect()
@@ -251,15 +370,20 @@ pub fn exponent_of(scaler: f32) -> Option<i32> {
 /// The exponent `k` of the PoT quantization of floats: the largest `k` with `absmax * 2^k <= 127` (at most 127). Exact: scaling by a power of two is
 /// exact in f64.
 pub fn pot_exponent(absmax: f32) -> i32 {
+    pot_exponent_for(absmax, QMAX)
+}
+
+/// [`pot_exponent`] for values up to `qmax` in magnitude (127, or 1023 for the input of a network with wide activations).
+pub fn pot_exponent_for(absmax: f32, qmax: i32) -> i32 {
     if absmax == 0.0 {
         return 127;
     }
-    let a = absmax as f64;
-    let mut k = (127.0 / a).log2().floor() as i32;
-    while a * 2f64.powi(k + 1) <= 127.0 {
+    let (a, q) = (absmax as f64, qmax as f64);
+    let mut k = (q / a).log2().floor() as i32;
+    while a * 2f64.powi(k + 1) <= q {
         k += 1;
     }
-    while a * 2f64.powi(k) > 127.0 {
+    while a * 2f64.powi(k) > q {
         k -= 1;
     }
     k.min(127)
@@ -287,13 +411,18 @@ pub fn activate(acc: i32, spec: &LayerSpec) -> i32 {
 
 /// The accumulator exponent `ko` the device chooses for these accumulators: the largest with `max|acc| * 2^ko <= 127`.
 pub fn choose_ko(accs: &[i32]) -> i32 {
+    choose_ko_for(accs, BITS_NARROW)
+}
+
+/// [`choose_ko`] for activations of `bits` bits of magnitude: the largest `ko` with `max|acc| * 2^ko <= 2^bits - 1`.
+pub fn choose_ko_for(accs: &[i32], bits: u32) -> i32 {
     let amax = accs.iter().map(|a| a.unsigned_abs() as i64).max().unwrap_or(0);
     if amax == 0 {
         return 127;
     }
     let t = 64 - amax.leading_zeros() as i32;
-    let mut ko = 7 - t;
-    if ko < 0 && amax > (127i64 << -ko) {
+    let mut ko = bits as i32 - t;
+    if ko < 0 && amax > (((1i64 << bits) - 1) << -ko) {
         ko -= 1;
     }
     ko
@@ -344,7 +473,7 @@ mod tests {
             let fits = |k: i32| if k >= 0 { (amax as i64) << k <= 127 } else { amax as i64 <= 127i64 << -k };
             assert!(fits(ko), "amax {amax}: ko {ko} does not fit");
             assert!(!fits(ko + 1), "amax {amax}: ko {ko} is not the largest");
-            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0 };
+            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
             assert!(amax as u32 >= spec.hit_threshold(), "amax {amax} ko {ko} threshold {}", spec.hit_threshold());
         }
         assert_eq!(choose_ko(&[0, 0]), 127);
@@ -357,7 +486,7 @@ mod activation_tests {
 
     #[test]
     fn exponents_follow_the_layers() {
-        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5 };
+        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None };
         let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
         assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (260, 260)]);
     }
@@ -372,7 +501,7 @@ mod activation_tests {
             assert!(Activation::LeakyRelu(bad).validate().is_err(), "{bad}");
         }
         assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
-        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0 };
+        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
         assert!(spec.validate(0).is_err());
         assert_eq!(serde_json::to_string(&Activation::LeakyRelu(0.25)).unwrap(), r#"{"leaky_relu":0.25}"#);
         assert_eq!(serde_json::from_str::<Activation>(r#""gelu""#).unwrap(), Activation::Gelu);
