@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! tt-zkml example --out model/ --dims 64,128,32          write a random model and an input
+//!                 [--bias] [--skip 1:-1] [--activation-bits 10]   with a bias, skip connections, 10-bit activations
 //! tt-zkml run     --model model/ --input model/input.f32  run the forward pass, write the trace
 //! tt-zkml prove   --model model/ --input model/input.f32  run the forward pass and generate the proof
 //! tt-zkml commit  --model model/ --out model.commitment     commit to a model (done once, by whoever holds the weights)
@@ -89,6 +90,16 @@ struct ExampleArgs {
     /// The slope of the leaky_relu layers
     #[arg(long, default_value_t = 0.01)]
     leaky_slope: f32,
+    /// Give layers a bias: every layer (`--bias`), or the layers named (`--bias 0,2`; layers are numbered from 0)
+    #[arg(long, value_delimiter = ',', num_args = 0..)]
+    bias: Option<Vec<usize>>,
+    /// Skip connections, as `layer:source` pairs: the output of layer `source` (-1: the input of the network) is added to layer `layer`
+    /// before its activation, e.g. `--skip 1:-1,3:1`. The source is an earlier layer with as many features as the layer has outputs.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    skip: Vec<String>,
+    /// The bits of magnitude of the quantized activations: 7, or 10 (8 times finer steps; the weights have 7 bits in both cases)
+    #[arg(long, default_value_t = 7)]
+    activation_bits: u32,
 }
 
 fn parse_activation(name: &str, slope: f32) -> Result<Activation, String> {
@@ -118,7 +129,7 @@ struct ForwardArgs {
     /// Device id
     #[arg(long, default_value_t = 0)]
     device: u32,
-    /// Write the execution trace here (output.u8, acc_<layer>.u32, trace.json)
+    /// Write the execution trace here (output.u8, or output.u16 with 10-bit activations; acc_<layer>.u32; trace.json)
     #[arg(long)]
     trace_dir: Option<PathBuf>,
 }
@@ -187,17 +198,62 @@ fn example(a: ExampleArgs) -> Result<(), String> {
         all if all.len() == n => Ok(all[l]),
         _ => Err(format!("--activation needs one name, or one per layer ({n})")),
     };
+    if a.activation_bits != 7 && a.activation_bits != 10 {
+        return Err(format!("--activation-bits must be 7 or 10, not {}", a.activation_bits));
+    }
+    // which layers have a bias: none, all (`--bias`), or the ones named
+    let with_bias: Vec<bool> = match &a.bias {
+        None => vec![false; n_layers],
+        Some(named) if named.is_empty() => vec![true; n_layers],
+        Some(named) => {
+            if let Some(bad) = named.iter().find(|&&l| l >= n_layers) {
+                return Err(format!("--bias: there is no layer {bad} (the model has layers 0 to {})", n_layers - 1));
+            }
+            (0..n_layers).map(|l| named.contains(&l)).collect()
+        }
+    };
+    // the skip connections: `layer:source`, the source an earlier layer (or -1, the input) of the width of the layer's output
+    let mut skip_from: Vec<Option<i32>> = vec![None; n_layers];
+    for pair in &a.skip {
+        let parsed = pair.split_once(':').and_then(|(l, s)| Some((l.trim().parse::<usize>().ok()?, s.trim().parse::<i32>().ok()?)));
+        let Some((l, src)) = parsed else {
+            return Err(format!("--skip: '{pair}' is not layer:source (two integers, e.g. 1:-1)"));
+        };
+        if l >= n_layers {
+            return Err(format!("--skip {pair}: there is no layer {l} (the model has layers 0 to {})", n_layers - 1));
+        }
+        if src < -1 || src >= l as i32 {
+            return Err(format!("--skip {pair}: the source must be an earlier layer than {l}, or -1 for the input of the network"));
+        }
+        // (the output of layer s has dims[s + 1] features, the input of the network dims[0])
+        let (width, want) = (a.dims[(src + 1) as usize], a.dims[l + 1]);
+        if width != want {
+            return Err(format!("--skip {pair}: the source has {width} features, layer {l} has {want} outputs (they must be equal)"));
+        }
+        if skip_from[l].is_some() {
+            return Err(format!("--skip: layer {l} is given two sources (a layer adds one)"));
+        }
+        skip_from[l] = Some(src);
+    }
     let mut layers = Vec::new();
     let mut weights = Vec::new();
+    let mut biases = Vec::new();
     for l in 0..n_layers {
         let (i, o) = (a.dims[l], a.dims[l + 1]);
-        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)?, bias: false, skip_from: Option::None });
+        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)?, bias: with_bias[l], skip_from: skip_from[l] });
         weights.push((0..i as usize * o as usize).map(|_| rng.next(-1.0, 1.0)).collect());
+        biases.push(if with_bias[l] { (0..o as usize).map(|_| rng.next(-0.5, 0.5)).collect() } else { Vec::new() });
     }
-    modelfile::save_model(&a.out, &ModelFile { dtype, layers, weights, activation_bits: 7, biases: Vec::new() })?;
+    modelfile::save_model(&a.out, &ModelFile { dtype, layers, weights, activation_bits: a.activation_bits, biases })?;
     let x: Vec<f32> = (0..a.batch as usize * a.dims[0] as usize).map(|_| rng.next(-2.0, 2.0)).collect();
     modelfile::write_f32(&a.out.join("input.f32"), &x)?;
-    println!("wrote {} ({} layers, dims {:?}, {}) and input.f32 ({} x {})", a.out.display(), n_layers, a.dims, a.dtype, a.batch, a.dims[0]);
+    let extras = format!(
+        "{}{}{}",
+        if a.activation_bits == 10 { ", 10-bit activations" } else { "" },
+        if with_bias.iter().any(|&b| b) { format!(", bias on {} of {} layers", with_bias.iter().filter(|&&b| b).count(), n_layers) } else { String::new() },
+        if skip_from.iter().any(Option::is_some) { format!(", skip connections {}", a.skip.join(" ")) } else { String::new() },
+    );
+    println!("wrote {} ({} layers, dims {:?}, {}{extras}) and input.f32 ({} x {})", a.out.display(), n_layers, a.dims, a.dtype, a.batch, a.dims[0]);
     Ok(())
 }
 
@@ -211,16 +267,29 @@ fn forward(a: &ForwardArgs) -> Result<(ModelFile, Vec<f32>, Trace), String> {
     }
     let batch = (x.len() / in0) as u32;
     device::check_abi().map_err(|e| e.to_string())?;
-    println!("tt-zkml {} (ABI {}); model: {} layers, {}, batch {}", device::version(), device::abi_version(), model_file.layers.len(), modelfile::dtype_name(model_file.dtype), batch);
+    let extras = format!(
+        "{}{}{}",
+        if model_file.activation_bits != 7 { format!(", {}-bit activations", model_file.activation_bits) } else { String::new() },
+        if model_file.layers.iter().any(|l| l.bias) { format!(", bias on {} layers", model_file.layers.iter().filter(|l| l.bias).count()) } else { String::new() },
+        if model_file.layers.iter().any(|l| l.skip_from.is_some()) { format!(", {} skip connections", model_file.layers.iter().filter(|l| l.skip_from.is_some()).count()) } else { String::new() },
+    );
+    println!(
+        "tt-zkml {} (ABI {}); model: {} layers, {}{extras}, batch {}",
+        device::version(),
+        device::abi_version(),
+        model_file.layers.len(),
+        modelfile::dtype_name(model_file.dtype),
+        batch
+    );
 
     // The device, the model and everything on them live in this function: one thread, closed before the process exits.
     let t0 = Instant::now();
     let dev = Device::open(a.device).map_err(|e| e.to_string())?;
-    let mut model = Model::new(&dev, &model_file.layers, model_file.dtype).map_err(|e| e.to_string())?;
+    let mut model = Model::with_activation_bits(&dev, &model_file.layers, model_file.dtype, model_file.activation_bits).map_err(|e| e.to_string())?;
     println!("opened device {} in {:.2} s", a.device, t0.elapsed().as_secs_f64());
 
     let t1 = Instant::now();
-    model.load_parameters(&model_file.weights).map_err(|e| e.to_string())?;
+    model.load_parameters_with(&model_file.weights, &model_file.biases).map_err(|e| e.to_string())?;
     println!("loaded the parameters in {:.1} ms", t1.elapsed().as_secs_f64() * 1e3);
 
     let t2 = Instant::now();
@@ -249,7 +318,14 @@ fn print_trace(t: &Trace) {
 
 fn write_trace(dir: &Path, t: &Trace) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    fs::write(dir.join("output.u8"), &t.output).map_err(|e| e.to_string())?;
+    // the output: sign-magnitude bytes, or (10-bit activations) sign-magnitude 16-bit values, little-endian
+    let wide = t.activation_bits == 10;
+    let output_file = if wide { "output.u16" } else { "output.u8" };
+    if wide {
+        fs::write(dir.join(output_file), t.output16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
+    } else {
+        fs::write(dir.join(output_file), &t.output).map_err(|e| e.to_string())?;
+    }
     let mut layers = Vec::new();
     for (i, l) in t.layers.iter().enumerate() {
         let mut bytes = Vec::with_capacity(l.acc.len() * 4);
@@ -260,10 +336,12 @@ fn write_trace(dir: &Path, t: &Trace) -> Result<(), String> {
         layers.push(format!(r#"{{"out_features": {}, "scaler_w": {}, "scaler_out": {}, "acc": "acc_{i}.u32"}}"#, l.out_features, l.scaler_w, l.scaler_out));
     }
     let json = format!(
-        r#"{{"batch": {}, "in_features": {}, "scaler_x": {}, "output": "output.u8", "layers": [{}]}}"#,
+        r#"{{"batch": {}, "in_features": {}, "scaler_x": {}, "activation_bits": {}, "output_exponent": {}, "output": "{output_file}", "layers": [{}]}}"#,
         t.batch,
         t.in_features,
         t.scaler_x,
+        t.activation_bits,
+        t.output_exponent,
         layers.join(", ")
     );
     fs::write(dir.join("trace.json"), json).map_err(|e| e.to_string())

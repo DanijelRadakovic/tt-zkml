@@ -57,6 +57,8 @@ output is a probability in units of 1/128 (so anything below 1/256 is 0: a flat 
 ```bash
 # an example with other activations (one per layer), proven and verified the same way
 cargo run --release --bin tt-zkml -- example --out /tmp/demo2 --dims 64,128,64,32 --activation gelu,leaky_relu,softmax --leaky-slope 0.2
+# a bias on every layer, skip connections (layer:source, -1 is the input) and 10-bit activations
+cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64 --bias --skip 1:-1,2:0 --activation-bits 10
 ```
 
 ### Rust library

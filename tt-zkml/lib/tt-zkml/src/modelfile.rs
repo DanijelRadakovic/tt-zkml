@@ -9,6 +9,7 @@
 //!                  ("relu": true is still read, as "activation": "relu")
 //!                  a layer may also have "bias": "b0.f32" (its bias, `out` values) and "skip_from": 0 (the layer whose output is added
 //!                  before its activation; -1 is the input of the network)
+//!                  "activation_bits": 10 next to "dtype" gives the activations 10 bits of magnitude instead of 7
 //!   w0.f32 ...     the W of a layer, [in, out] row-major, little-endian f32
 //! ```
 //!
@@ -65,8 +66,8 @@ pub struct ModelFile {
     pub layers: Vec<Layer>,
     pub weights: Vec<Vec<f32>>,
     /// The bits of magnitude of the quantized activations (the input of the network and the output of every layer): 7, or 10 (values in
-    /// `[-1023, 1023]`: 8 times finer steps, for a slower device run and a larger proof; only ReLU and no activation, at most 2048 inputs
-    /// per layer). The weights have 7 bits in both cases. It is part of the model: of its commitment and of what a proof is about.
+    /// `[-1023, 1023]`: 8 times finer steps, for a slower device run and a larger proof; at most 2048 inputs per layer). The weights
+    /// have 7 bits in both cases. It is part of the model: of its commitment and of what a proof is about.
     pub activation_bits: u32,
     /// The biases: `biases[l]` for a layer with `bias` (`out_features` values), empty for the others; the whole vector may be empty if no
     /// layer has one.

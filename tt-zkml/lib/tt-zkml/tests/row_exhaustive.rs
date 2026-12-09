@@ -166,12 +166,68 @@ fn limbs(value: BaseField, n: usize) -> Option<Vec<BaseField>> {
 
 /// Writes the limbs of `value`. If the value has no decomposition the limbs stay zero: with the constraint that defines the limb group in place such a
 /// row is rejected by the real constraint code; if that constraint were missing, the row would be accepted and the test would see it.
+///
+/// In the RAW mode (`with_raw_limbs`) such a value is written whole into the lowest limb instead: the constraint that defines the group
+/// then holds, and only the range check of that limb can refuse the row. That is what notices a missing range check of a limb where the
+/// range matters (audit round 9: with canonical or zero limbs only, no row ever offered a limb outside the table).
 fn put(cols: &mut [BaseField], idx: &[usize], value: BaseField) {
     if let Some(l) = limbs(value, idx.len()) {
         for (&i, l) in idx.iter().zip(l) {
             cols[i] = l;
         }
+    } else if RAW.with(|r| r.get()) {
+        idx.iter().for_each(|&i| cols[i] = f(0));
+        cols[idx[0]] = value;
     }
+}
+
+thread_local! {
+    static RAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// per limb group: how many rewritten rows `refuse_limbs_outside_the_table` has tried
+    static SWAPS: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
+    static SWAP_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn with_raw_limbs<T>(body: impl FnOnce() -> T) -> T {
+    RAW.with(|r| r.set(true));
+    let out = body();
+    RAW.with(|r| r.set(false));
+    out
+}
+
+/// An ACCEPTED row must be refused when one of its range-checked limb groups is written another way with the same sum and a limb outside
+/// the table `0 ..= 254` (128 moved between two neighbouring limbs: `l_t - 128, l_(t+1) + 1` or the reverse). Every polynomial constraint
+/// sees the same sums, so what refuses the row is the range lookup of that limb alone: without it the row is accepted and this fails.
+/// It is a check that the lookup is THERE (some of these range checks are implied by other constraints, and then no wrong row shows
+/// their absence). Called for a sample of the accepted rows (the first ones and every 61st).
+fn refuse_limbs_outside_the_table(oracle: &Oracle, kind: &Kind, pre: &[BaseField], model: &[BaseField], cols: &[BaseField], interface: &[SecureField], groups: &[(&str, &[usize])]) {
+    let calls = SWAP_CALLS.with(|c| { c.set(c.get() + 1); c.get() });
+    if calls > 64 && calls % 61 != 0 {
+        return;
+    }
+    for (label, idx) in groups {
+        for t in 0..idx.len().saturating_sub(1) {
+            for delta in [1i64, -1] {
+                let mut other = cols.to_vec();
+                other[idx[t]] = cols[idx[t]] - f(128 * delta);
+                other[idx[t + 1]] = cols[idx[t + 1]] + f(delta);
+                if idx.iter().all(|&i| other[i].0 <= 254) {
+                    continue; // (another decomposition inside the table: a valid row)
+                }
+                SWAPS.with(|s| *s.borrow_mut().entry(label.to_string()).or_insert(0) += 1);
+                assert!(oracle.accept(kind, pre, model, &other, interface).is_none(), "RANGE CHECK MISSING: the limbs `{label}` of an accepted row are not all looked up in the range table ({kind:?})");
+            }
+        }
+    }
+}
+
+/// The limb groups that were rewritten (and refused) in this test so far: every one of `labels` must be among them.
+fn assert_limb_groups_were_tried(labels: &[&str]) {
+    SWAPS.with(|s| {
+        for l in labels {
+            assert!(s.borrow().get(*l).is_some_and(|&n| n > 0), "no accepted row had its limbs `{l}` rewritten (tried: {:?})", s.borrow().keys().collect::<Vec<_>>());
+        }
+    });
 }
 
 /// A deviation from the forced value of one derived column: the prover writes another value there (and everything that depends on it follows the
@@ -326,6 +382,28 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
                     }
                     let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
                     count.accepted += 1;
+                    {
+                        let mut groups: Vec<(&str, &[usize])> = Vec::new();
+                        if let Some(r) = &c.relu {
+                            groups.extend([("requant ap", &r.ap_limbs[..]), ("requant neg", &r.neg_limbs[..])]);
+                        }
+                        if let Some(r) = &c.right {
+                            groups.extend([("requant v1", &r.v1_limbs[..]), ("requant v2", &r.v2_limbs[..]), ("requant u1", &r.u1_limbs[..]), ("requant u2", &r.u2_limbs[..])]);
+                        }
+                        if let Some(h) = &c.hit {
+                            groups.push(("requant hit", &h.limbs[..]));
+                        }
+                        if let Some(w) = &c.wide {
+                            groups.extend([("wide requant out lo", &w.out.lo[..]), ("wide requant out hi", &w.out.hi[..])]);
+                            if let Some(h) = &w.half {
+                                groups.push(("wide requant half", &h[..]));
+                            }
+                            if let Some((a, sc)) = &w.left {
+                                groups.extend([("wide requant left acc lo", &a.lo[..]), ("wide requant left acc hi", &a.hi[..]), ("wide requant left scaled lo", &sc.lo[..]), ("wide requant left scaled hi", &sc.hi[..])]);
+                            }
+                        }
+                        refuse_limbs_outside_the_table(oracle, &kind, &pre, &[], &cols, &interface, &groups);
+                    }
                     let ctx = format!("spec {spec:?} real {real} acc {acc} out {out} flags p={p} e={e} hp={hp} hn={hn} deviation {dev:?}");
                     assert_eq!(field_int(nums[0]), Some(real as i64), "the accumulator is consumed once per real row: {ctx}");
                     assert_eq!(field_int(nums[1]), Some(-(3 * real as i64)), "the output is yielded once per consumer: {ctx}");
@@ -453,6 +531,62 @@ fn wide_requantization_rows_exhaustive() {
         }
     }
     println!("wide requantization rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 100);
+    assert_limb_groups_were_tried(&[
+        "wide requant out lo", "wide requant out hi", "wide requant half", "wide requant left acc lo", "wide requant left acc hi", "wide requant left scaled lo",
+        "wide requant left scaled hi", "requant ap", "requant neg", "requant v1", "requant v2", "requant u1", "requant u2", "requant hit",
+    ]);
+}
+
+/// The wide requantization and the wide input once more with the RAW limbs (`put`): a value that has no limbs is written whole into the
+/// lowest limb of its group, so the sums hold and only the range check of that limb refuses the row. Where a range matters (the raw
+/// accumulator and its scaled value in a left shift, where `acc * 2^ko` could pass the modulus; the limbs of `qa` and of the bound on it
+/// in the input), a missing range check lets a wrong row through, and the checks of `check_requant` / `check_tensor_bits` see it.
+#[test]
+fn wide_rows_with_a_whole_value_in_one_limb() {
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let wide = |relu: bool, ko: i32| LayerSpec { bits: BITS_WIDE, ..spec(relu, ko) };
+    let odd: Vec<i64> = vec![1 << 25, -(1 << 25), 1 << 30, (1 << 30) - 1, P - 1, P / 2, (P + 1) / 2, 1 << 24, 33554431];
+    let mut outs: Vec<i64> = (-6..=6).chain(-1030..=-1016).chain(1016..=1030).chain([127, 128, 254, 255, 256, 511, 512, 2046, 2047, 2048, -2046, -2047, 16383, 16384, 32766, 32767]).collect();
+    with_raw_limbs(|| {
+        for relu in [false, true] {
+            for ko in [0, 1, 5, 9] {
+                // accumulators whose scaled value passes the modulus and comes back into [-1023, 1023]: acc = (k p + v) / 2^ko
+                let mut accs: Vec<i64> = (-1040..=1040).chain([2046, -2046, 2047, 2048, -2048, 4096]).chain(odd.iter().copied()).collect();
+                for k in 1..=3i64 {
+                    for v in [-1023i64, -512, -1, 0, 1, 2, 511, 1023] {
+                        let wrapped = k * P + v;
+                        if wrapped % (1 << ko) == 0 {
+                            accs.extend([wrapped >> ko, -(wrapped >> ko)]);
+                        }
+                    }
+                }
+                check_requant(&oracle, wide(relu, ko), &accs, &outs, true, &mut count);
+            }
+            for s in [1u32, 7, 18] {
+                let (unit, half) = (1i64 << s, 1i64 << (s - 1));
+                let mut accs: Vec<i64> = odd.clone();
+                for q in [0i64, 1, 2, 511, 512, 1022, 1023, 1024, 1025] {
+                    for d in [-half - 1, -half, -half + 1, -1, 0, 1, half - 1, half, half + 1] {
+                        accs.extend([q * unit + d, -(q * unit + d)]);
+                    }
+                }
+                let wrap = 1i64 << (31 - s);
+                let mut all = outs.clone();
+                for q in [0i64, 1, 511, 1023] {
+                    all.extend([q + wrap, -q - wrap, q - wrap]);
+                }
+                all.retain(|o| o.abs() <= (P - 1) / 2);
+                all.sort();
+                all.dedup();
+                check_requant(&oracle, wide(relu, -(s as i32)), &accs, &all, true, &mut count);
+            }
+        }
+        outs.clear();
+        check_tensor_bits(&oracle, Which::X, &[3, 14, 22, 24, 25], false, true, BITS_WIDE, &mut count);
+    });
+    println!("wide rows with raw limbs: {} candidate rows, {} accepted", count.candidates, count.accepted);
     assert!(count.accepted > 100);
 }
 
@@ -653,6 +787,25 @@ fn check_tensor_bits(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, d
                                 }
                                 let Some(nums) = oracle.accept(&kind, &pre, &model, &cols, &interface) else { continue };
                                 count.accepted += 1;
+                                if let Some(n) = &c.nz {
+                                    let mut groups: Vec<(&str, &[usize])> = vec![("tensor v1", &n.v1[..]), ("tensor v2", &n.v2[..]), ("tensor rn", &n.rn[..]), ("tensor hv", &n.hv[..]), ("tensor m", &n.ml[..])];
+                                    if let Some(w) = &n.wide {
+                                        groups.extend([("wide input qa", &w.qa[..]), ("wide input g", &w.g[..]), ("wide input half", &w.half[..]), ("wide input nowrap", &w.nowrap[..])]);
+                                        // the bound on qa: `n2` must be a row of the power-of-two table next to `sh2`. Another n2 with the limbs
+                                        // of the bound it gives satisfies every polynomial constraint: only the lookup of (sh2, n2) refuses it
+                                        for other_n2 in [cols[w.n2] + f(1), cols[w.n2] * f(2), cols[w.n2] + f(1 << 20)] {
+                                            let mut other = cols.clone();
+                                            other[w.n2] = other_n2;
+                                            let bound = other_n2 * f(32) - f(1) - cols[n.qa];
+                                            if let Some(l) = limbs(bound, w.nowrap.len()) {
+                                                w.nowrap.iter().zip(l).for_each(|(&i, l)| other[i] = l);
+                                                SWAPS.with(|s| *s.borrow_mut().entry("wide input (sh2, n2)".to_string()).or_insert(0) += 1);
+                                                assert!(oracle.accept(&kind, &pre, &model, &other, &interface).is_none(), "LOOKUP MISSING: a bound n2 that is not 2^sh2 is accepted");
+                                            }
+                                        }
+                                    }
+                                    refuse_limbs_outside_the_table(oracle, &kind, &pre, &model, &cols, &interface, &groups);
+                                }
                                 let ctx = format!("{which:?} real {real} raw {raw} m {m} sign {sign} q {q} flags c={cl} e={e} z={z} h={h} deviation {dev:?}");
                                 assert!(!matches!(dev, Dev::ModelS(_) | Dev::ModelM(_) | Dev::ModelE(_)) || model == vec![f(sign as i64), f(m), f(ep)], "SOUNDNESS: a row that differs from the committed model is accepted: {ctx}");
                                 if which == Which::X {
@@ -696,6 +849,7 @@ fn wide_tensor_rows_exhaustive() {
     check_tensor_bits(&oracle, Which::X, if full() { raws } else { &[14, 22, 24, 25] }, false, true, BITS_WIDE, &mut count);
     println!("wide tensor rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
     assert!(count.accepted > 100);
+    assert_limb_groups_were_tried(&["wide input qa", "wide input g", "wide input half", "wide input nowrap", "wide input (sh2, n2)", "tensor v1", "tensor v2", "tensor rn", "tensor hv", "tensor m"]);
 }
 
 #[test]
@@ -885,6 +1039,14 @@ fn bias_rows_exhaustive() {
                             qs.extend([t + k * wrap + d, -(t + k * wrap + d)]);
                         }
                     }
+                    // a NEGATIVE magnitude: qa = (m - r - p) / 2^sh, about `t - 2^(31 - sh)`, satisfies m = qa * 2^sh + r in the field with a
+                    // small r, and the bound `n2 - 1 - qa >= 0` holds for it (it bounds qa from above only). What refuses it is that qa is
+                    // the sum of its range-checked limbs, B1 (audit round 9, section 17.5: that constraint is not redundant).
+                    for k in 1..=2 {
+                        for d in [-1, 0, 1, 2] {
+                            qs.extend([t - k * wrap + d, -(t - k * wrap + d)]);
+                        }
+                    }
                 }
                 qs.retain(|q| q.abs() < 1 << 30);
                 qs.sort();
@@ -905,8 +1067,9 @@ fn bias_rows_exhaustive() {
                             ]
                         } else {
                             // (N2: a bound on qa that is not a row of the power-of-two table, with the honest exponent next to it)
+                            // (Qa(q), Qa(-q): the magnitude with the sign of q, so that q = qa (1 - 2 s) holds for a NEGATIVE qa)
                             vec![
-                                BDev::None, BDev::RawQa(3), BDev::RawNowrap(0), BDev::RawNowrap(3), BDev::ZeroNowrap, BDev::Sh2(25), BDev::N2(1 << 27), BDev::N2(1 << 30),
+                                BDev::None, BDev::Qa(q), BDev::Qa(-q), BDev::RawQa(3), BDev::RawNowrap(0), BDev::RawNowrap(3), BDev::ZeroNowrap, BDev::Sh2(25), BDev::N2(1 << 27), BDev::N2(1 << 30),
                                 BDev::RawV1(3), BDev::RawV2(3), BDev::RawHalf(3),
                             ]
                         };
@@ -969,6 +1132,9 @@ fn bias_rows_exhaustive() {
                                 let interface = [oracle.tensor(tag_b(1), 0, j, f(q))];
                                 let Some(nums) = oracle.accept(&kind, &pre, &[f(ms_), f(mm), f(me)], &cols, &interface) else { continue };
                                 count.accepted += 1;
+                                refuse_limbs_outside_the_table(&oracle, &kind, &pre, &[f(ms_), f(mm), f(me)], &cols, &interface, &[
+                                    ("bias m", &b.ml[..]), ("bias qa", &b.qal[..]), ("bias half", &b.half[..]), ("bias v1", &b.v1[..]), ("bias v2", &b.v2[..]), ("bias nowrap", &b.nowrap[..]),
+                                ]);
                                 let ctx = format!("raw {raw} m {m} sign {sign} q {q} flags c={cl} e={e} real {real} deviation {dev:?}");
                                 assert!(bit, "SOUNDNESS: a row of a float whose sign is not a bit is accepted: {ctx}");
                                 assert!((0..=1).contains(&cl) && (0..=1).contains(&e), "SOUNDNESS: a row with a flag that is not a bit is accepted: {ctx}");
@@ -990,6 +1156,7 @@ fn bias_rows_exhaustive() {
     }
     println!("bias rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
     assert!(count.accepted > 200);
+    assert_limb_groups_were_tried(&["bias m", "bias qa", "bias half", "bias v1", "bias v2", "bias nowrap"]);
 }
 
 /// A matmul row of a layer with a bias and a skip connection: `acc = x @ w + b + a * 2^d`. Every combination of small values, biases up to
@@ -1405,6 +1572,23 @@ fn wide_softmax_rows() {
         let interface: Vec<SecureField> = (0..n).flat_map(|j| [oracle.tensor(tag_pre(0), 1, j as u32, f(r[j])), oracle.tensor(tag_x(1), 1, j as u32, f(outs[j]))]).collect();
         let Some(nums) = oracle.accept(kind, &pre, &[], &cols, &interface) else { return false };
         accepted.set(accepted.get() + 1);
+        {
+            let features: Vec<_> = (0..n.min(3)).map(|j| c.feature(j)).collect();
+            let mut groups: Vec<(&str, &[usize])> = vec![("wide softmax S low", &sl[..2]), ("wide softmax S top", &sl[2..])];
+            for ft in &features {
+                let w = ft.wide.as_ref().unwrap();
+                groups.extend([("wide softmax out", &w.out[..]), ("wide softmax g", &w.g[..]), ("wide softmax t", &w.t[..]), ("wide softmax rem", &ft.rem[..]), ("wide softmax rb", &ft.rb[..])]);
+            }
+            refuse_limbs_outside_the_table(&oracle, kind, &pre, &[], &cols, &interface, &groups);
+            // W2: `out` is its limb pair. The limbs of another value in the table, everything else as it is: only that constraint refuses it
+            for ft in &features {
+                let w = ft.wide.as_ref().unwrap();
+                let mut other = cols.clone();
+                other[w.out[0]] = if cols[w.out[0]].0 < 254 { cols[w.out[0]] + f(1) } else { cols[w.out[0]] - f(1) };
+                SWAPS.with(|s| *s.borrow_mut().entry("wide softmax out is its limbs".to_string()).or_insert(0) += 1);
+                assert!(oracle.accept(kind, &pre, &[], &other, &interface).is_none(), "CONSTRAINT MISSING: the limbs of out need not sum to out");
+            }
+        }
         let ctx = format!("n {n} real {real} r {:?} mx {mx} z {:?} sum {sum} out[{vary}] {out_v} carry {carry} deviation {dev:?}", &r[..n.min(4)], &z[..n.min(4)]);
         assert_eq!(outs, honest, "SOUNDNESS: a row that is not the softmax of its values is accepted: {ctx}");
         assert_eq!((mx, sum), (top, true_sum), "SOUNDNESS: a wrong maximum or sum is accepted: {ctx}");
@@ -1520,6 +1704,7 @@ fn wide_softmax_rows() {
     oracle.act.borrow_mut().clear();
     println!("wide softmax rows: {} candidates, {} accepted (small rows: {} and {})", candidates.get(), accepted.get(), small.0, small.1);
     assert!(small.1 > 100 && accepted.get() > small.1);
+    assert_limb_groups_were_tried(&["wide softmax S low", "wide softmax S top", "wide softmax out", "wide softmax g", "wide softmax t", "wide softmax rem", "wide softmax rb", "wide softmax out is its limbs"]);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------

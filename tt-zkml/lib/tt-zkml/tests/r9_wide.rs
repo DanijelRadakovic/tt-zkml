@@ -326,3 +326,13 @@ fn wide_forgery_fuzz_small() {
     println!("wide forgery fuzz: {tried} forged witnesses, {proven} with a proof, none accepted");
     assert!(tried > 20 && proven > 0);
 }
+
+/// The width of the activations is part of the model's id: the same weights (the same root) with 7 and with 10 bits are two models.
+/// (The mutation run of round 9 found no test that notices the width missing from the id.)
+#[test]
+fn the_width_is_part_of_the_model_id() {
+    let (narrow, wide) = (saturated(64, BITS_NARROW).public_inputs().model, saturated(64, BITS_WIDE).public_inputs().model);
+    assert_eq!(narrow.root, wide.root, "the same floats: the same root");
+    assert_eq!((narrow.activation_bits, wide.activation_bits), (BITS_NARROW, BITS_WIDE));
+    assert_ne!(narrow.id(), wide.id());
+}

@@ -11,13 +11,19 @@ The library directory is `<repo>/abi/.build/default/lib`, or `TT_ZKML_ABI_LIB_DI
 
 ```bash
 tt-zkml example --out model/ --dims 64,128,32 --batch 64   # model.json, w0.f32 ..., input.f32 (random)
+tt-zkml example --out model/ --dims 64,64,64,64 --bias --skip 1:-1,2:0 --activation-bits 10   # a bias, skip connections, 10-bit activations
 tt-zkml run     --model model/ --input model/input.f32 [--trace-dir trace/]
 tt-zkml prove   --model model/ --input model/input.f32 [--proof proof.bin]   # exit code 2 until the prover exists
 ```
 
+`example` options for the model: `--activation` (one name, or one per layer), `--bias` (every layer, or `--bias 0,2` for the layers
+named), `--skip layer:source,...` (the output of layer `source`, or -1 for the input of the network, is added to layer `layer` before
+its activation; the source is an earlier layer with as many features as the layer has outputs), `--activation-bits 7|10`.
+
 Model format: a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`;
-activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`; `tt-zkml example --activation ...` writes them) and the
-weights as little-endian f32, `[in, out]` row-major. Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8`,
+activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`; `tt-zkml example --activation ...` writes them; a layer may also have `"bias": "b0.f32"` and `"skip_from": 0`, and the model
+`"activation_bits": 10` next to `"dtype"`) and the
+weights as little-endian f32, `[in, out]` row-major (a bias: `out` values). Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8` (`output.u16` with 10-bit activations: sign-magnitude 16-bit values),
 `acc_<layer>.u32` (little-endian raw sign-magnitude int32 bits) and `trace.json` (scalers and file names).
 
 ## Proof

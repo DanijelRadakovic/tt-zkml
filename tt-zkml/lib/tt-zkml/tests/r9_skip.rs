@@ -473,3 +473,33 @@ fn c3_wide_layers_with_the_largest_shift_are_proven() {
     assert_eq!(w.specs[0].ko, -17);
     proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).unwrap();
 }
+
+/// The verifier compares the source of every skip connection with its model (`proof.rs`, `l.skip_from != s.skip_from`). In most cases
+/// the commitment of the constants refuses a proof with other sources as well (the multiplicities of the source tensors differ), but
+/// not when two layers exchange their sources: layers 2 and 3 adding the outputs of layers 0 and 1, against 1 and 0. Every source is
+/// read as often as before, the constants are the same, the weights (and so the root of the model) are the same, and the proof of the
+/// exchanged network is an honest proof of ANOTHER function. Only the comparison refuses it. (Found by the mutation run of round 9:
+/// no test noticed that comparison missing.)
+#[test]
+fn a_proof_with_exchanged_skip_sources_is_not_a_proof_of_the_model() {
+    use Activation::*;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        let model = Net::new(4, &[8, 8, 8, 8, 8], &[Relu, Relu, Relu, None], &[false; 4], &[NO, NO, Some(0), Some(1)], 977);
+        let mut other = Net::new(4, &[8, 8, 8, 8, 8], &[Relu, Relu, Relu, None], &[false; 4], &[NO, NO, Some(1), Some(0)], 977);
+        other.x = model.x.clone();
+        other.w = model.w.clone();
+        let (a, b) = (model.witness(Dtype::F32, bits).unwrap(), other.witness(Dtype::F32, bits).unwrap());
+        let (pa, pb) = (a.public_inputs(), b.public_inputs());
+        assert_eq!(pa.model.root, pb.model.root, "the same weights");
+        assert_ne!(pa.model.id(), pb.model.id(), "two models");
+        assert_ne!(a.out.last(), b.out.last(), "two functions: the outputs differ");
+        let proof_b = prove_witness(&b).unwrap();
+        proof::verify(&proof_b, &pb).expect("control: the honest proof of the exchanged network verifies against its own model");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| proof::verify(&proof_b, &pa)));
+        match r {
+            Err(_) => panic!("ROBUSTNESS BUG: the verifier panics"),
+            Ok(Ok(())) => panic!("SOUNDNESS BUG: a proof of the network with exchanged skip sources is accepted for the model ({bits} bits)"),
+            Ok(Err(e)) => assert!(format!("{e:?}").contains("not about this model"), "{e:?}"),
+        }
+    }
+}

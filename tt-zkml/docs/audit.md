@@ -776,8 +776,8 @@ Changes of 2026-12-05, after the rounds above, checked as described but not by a
 
 The three additions after round 8 (the bias of a layer, `Kind::Bias`; skip connections, `Kind::Matmul { skip }`; activations of 10 bits,
 `QWide`, `SmWide`, the wide tables) were reviewed on 2026-12-09 by three independent reviewers, one per addition, with the rule of the
-earlier rounds: a finding counts only with a running test. The reviewers could not edit `src/`, so no mutation testing was done in this
-round. Their tests are `tests/r9_bias.rs` (12), `tests/r9_skip.rs` (10) and `tests/r9_wide.rs` (7).
+earlier rounds: a finding counts only with a running test. The reviewers could not edit `src/`; the mutation testing was done
+after the round (section 17.4). Their tests are `tests/r9_bias.rs` (12), `tests/r9_skip.rs` (11 with the one of section 17.4) and `tests/r9_wide.rs` (8).
 
 ### 17.1 Result
 
@@ -817,10 +817,82 @@ left as they are (every one is refused by prover and verifier, nothing false is 
 
 * The bias and skip forgeries of `tests/residual.rs` break a row constraint, so they stop in the prover; before this round no whole-proof
   test had the bias lookup or the skip lookup as the only reason for a rejection (the `r9` files add those).
-* `tests/forgery_fuzz.rs` generates no network with a bias, a skip connection or 10-bit activations.
+* `tests/forgery_fuzz.rs` generated no network with a bias, a skip connection or 10-bit activations. Closed after the round: it now draws
+  them (about a third with 10 bits, more than half with a bias, about 40 % with a skip connection) and forges them too (a quantized
+  bias or its float, the bias flag, the source of a skip connection with and without a consistent rest, the added activations taken
+  from elsewhere, the other width; the same in the statement and in the verifier's model). 3,120 iterations with three seeds: no
+  false statement accepted.
 * `tests/row_exhaustive.rs` has its own limb helper (digits up to 254), which is why it accepted the honest rows that the prover could
   not build (R9W-1). Its bias rows use one exponent.
 * The flag `bias` in the transcript is redundant with the comparison against the model: no test notices its removal.
 * Not reviewed: the device side (that its exponents after sigmoid, tanh and softmax and for zero layers are those of `exponents()`, the
-  bf16 rounding of the bias), `gen_activation_tables.py`, `modelfile.rs`; no mutation testing of the three additions beyond that of the
-  row tests; the cost of a verifier for 1024 layers with many skip connections (quadratic in the layers by reading, not measured).
+  bf16 rounding of the bias), `gen_activation_tables.py`, `modelfile.rs`; the cost of a verifier for 1024 layers with many skip connections (quadratic in the layers by reading, not measured).
+
+### 17.4 Mutation testing (after the round)
+
+`docs/mutation_r9.py` switches off or weakens, one at a time, 86 constraints, lookups and checks of the three additions (37 of the bias,
+14 of the skip connections, 35 of the 10-bit activations: a polynomial constraint is multiplied by zero, a lookup is removed, a check of
+the statement is disabled) and runs the whole-proof tests (`residual`, `wide`, `r9_bias`, `r9_skip`, `r9_wide`) and the row-level tests of
+the component in `row_exhaustive`. A mutation is caught if a test fails. The table of all 86 is `docs/mutation_r9.txt`.
+
+The first run found 20 mutations that no test noticed. Fourteen were closed with tests (below and section 17.5) and the run was repeated for them:
+
+| | Mutations | Caught by a whole-proof test | Only by the row tests | By no test (first run) |
+|---|---|---|---|---|
+| Bias | 37 | 7 | 25 | 5 (8) |
+| Skip connections | 14 | 14 | 0 | 0 (1) |
+| 10-bit input | 13 | 3 | 10 | 0 (4) |
+| 10-bit requantization | 10 | 3 | 7 | 0 (4) |
+| 10-bit softmax | 8 | 4 | 4 | 0 (2) |
+| 10-bit statement | 4 | 3 | 0 | 1 (1) |
+| All | 86 | 34 | 46 | 6 (20) |
+
+**What the first run found, and what was done.**
+
+* **Twelve range checks that no test violated**: of the 10-bit input the limbs of `qa`, `g` and `half` and the lookup of `(sh2, n2)`; of
+  the 10-bit requantization the limbs of `out`, of `half`, and in a left shift of `acc` and of the scaled `acc`; of the 10-bit softmax the
+  limbs of `out` and the constraint that `out` is its limb pair; of the bias the limbs of `m` and of `qa`. The row tests wrote canonical
+  limbs (or zeros) only, so no candidate row ever had a limb outside the table. `row_exhaustive` now (a) requires of a sample of the
+  ACCEPTED rows of the requantization, tensor, bias and wide softmax tests that the row is refused when one of its limb groups is
+  written another way with the same sum and a limb outside the table (`refuse_limbs_outside_the_table`; likewise a bound `n2` that is
+  not `2^sh2`, and limbs of `out` that are another value), and asserts that every group was tried; and (b) runs the wide requantization
+  and the wide input once more with a value that has no limbs written whole into one limb (`wide_rows_with_a_whole_value_in_one_limb`),
+  with accumulators whose left shift passes the modulus. All twelve are caught now. Check (a) shows that the lookup is there, not that a
+  wrong row needs it: the earlier softmax tests already offered raw `out` limbs and accepted no wrong row, so that range is implied
+  by the division there.
+* **The verifier's comparison of the skip sources with the model.** It is the only guard in one case, which no test had: two layers
+  that exchange their sources (layers 2 and 3 adding layers 0 and 1, against 1 and 0). Every source is read as often as before, so the
+  constants of the statement are the same, the weights are the same, and the proof of the exchanged network is an honest proof of
+  another function. With the comparison in place it is refused; with it removed it verifies against the model.
+  `a_proof_with_exchanged_skip_sources_is_not_a_proof_of_the_model` in `r9_skip.rs` (7 and 10 bits). No change of the verifier.
+
+**The six that no test notices, left as they are.**
+
+* Five constraints of the bias row, each derived to be redundant in section 17.5: that `m` is its limb sum, that `cl` and `e` are
+  bits, and two details of the clamped shift. (The sixth of the group, that `qa` is its limb sum, is NOT redundant: section 17.5.)
+* The width of the activations in the model's id: an equivalent mutation. A wide model also hashes a header of its own, and there are
+  two widths only, so the ids differ without the number (`the_width_is_part_of_the_model_id` passes either way).
+
+Also to know: 25 of the 37 bias mutations are caught by the row tests only. The forgeries of the whole-proof tests change a whole value
+(a float, a quantized bias), which several constraints refuse together, so no single one is the only guard there.
+
+### 17.5 The six bias constraints that were called redundant, derived
+
+The work on the bias had set six constraints of the bias row aside as redundant, and the mutation run found no test for them. Each was
+derived again from the other constraints. Notation of `BCols`: the committed float `(s, m, e')`, `raw = 150 - e' - kexp`, the shift `sh`
+with `p2 = 2^sh` and `n2 = 2^(26 - sh)` from the power-of-two table (`sh` and `26 - sh` in `1 ..= 25`), `h = 2^(sh-1)`, the clamp flag
+`cl`, the tie flag `e`, `r = m - qa * p2`. A group of four limbs in the range table sums to an integer in `[0, 2^29 - 2]`.
+
+| Constraint | Result | Why |
+|---|---|---|
+| `qa = limb_sum(qal)` (B1) | **Needed.** | It is the only thing that makes `qa` non-negative: the bound `n2 - 1 - qa >= 0` bounds it from above only. Without it `qa = (m - r - p) / 2^sh` (about `-2^(31 - sh)`, with a small `r` that makes the division exact) satisfies `m = qa * 2^sh + r` in the field, the bound and the rounding constraints, and `q = qa (1 - 2 s)` is then a bias of about `-2^(31 - sh)`: a wrong value that the matmul adds. Confirmed on the real constraint code: with the constraint switched off the row test accepts `q = -402653184` for `m = 2^29 - 2`, `raw = 2`. By the derivation the same holds for honest significands from `sh = 3` on, and the requantization that follows does not refuse such an accumulator in every case. |
+| `m = limb_sum(ml)` (B0) | Redundant for the rounding. | `m` is the committed column. Without the constraint it is any field element, but `r = m - qa * p2` with `0 <= qa < 2^(26 - sh)` and `|r| <= h` forces it to stand for the integer `qa * 2^sh + r`, in `(-2^24, 2^26 + 2^24)`, and `q` is the rounding of that integer. What the constraint adds is the shape of a committed float (`0 <= m < 2^29`); the set it leaves is the smaller one. |
+| `cl` is a bit | Redundant. | For `cl` neither 0 nor 1, both branches bind: `sh = raw` and `sh = 25`, so `raw = 25`, and `diff = 24 - raw = -1` and `diff = raw - 25 = 0` at once. No row. |
+| `(1 - cl)(diff - (24 - raw))` | Redundant for soundness. | It keeps `raw <= 24` in the branch without the clamp. Without it `raw = 25` is also possible there (`sh = raw` must be a row of the table, so not more), and that row is the correct rounding with a shift of 25. It only lets a non-normalized `m >= 2^24` be proven at `raw = 25`, where the clamped branch has no row for it. |
+| `cl (sh - 25)` | Redundant for soundness. | In the clamped branch `qa = 0` and `raw >= 25`. With another `sh <= 25` the row needs `|m| <= 2^(sh-1)`, which is stricter than what makes the float round to 0 (`m <= 2^(raw-1)`): `q = 0` is still right. |
+| `e` is a bit | Redundant. | For `e` neither 0 nor 1 the tie and the no-tie constraints all bind: `r = +-h`, and `h - 1 + r` and `h - 1 - r` both sums of limbs. One of the two is `-1`, which no limbs sum to. No row. |
+
+The first row is the one result that changes something: the constraint was already in the circuit, so nothing was unsound, but no
+test would have noticed its removal. `bias_rows_exhaustive` now offers negative magnitudes (`q` near `t - k 2^(31 - sh)` with
+`qa` of the same sign), and the mutation is caught. The five redundant ones stay in the circuit as they are: they are cheap,
+and two of them (`cl` and `e` are bits) are what a reader expects to find next to a flag.
