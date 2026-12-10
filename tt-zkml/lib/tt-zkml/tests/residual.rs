@@ -169,16 +169,36 @@ fn bias_and_skip_connections_are_part_of_the_model() {
     assert!(narrow_source.witness(Dtype::F32, BITS_NARROW).is_err());
 }
 
-/// What is outside the supported ranges has no witness: a skip connection whose activations are finer than the accumulator, a bias that
-/// is too large for the accumulator's scale.
+/// A skip connection whose activations are FINER than the accumulator is rounded to it (it was refused until round 13). What is
+/// outside the supported ranges has no witness: a skip connection that would be shifted by more than 20 bits, a bias that is too large
+/// for the accumulator's scale.
 #[test]
 fn unsupported_executions_are_refused() {
     use Activation::*;
     let no = Option::None;
-    // weights of up to 300: their exponent is negative, so the accumulator is coarser than the layer's own input, which it would add
+    // weights of up to 300: their exponent is negative, so the accumulator is coarser than the layer's own input, which it adds:
+    // the added activations are rounded, RNE(a / 2^s)
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        let mut net = Net::new(4, &[8, 8], &[None], &[false], &[Some(-1)], 51);
+        net.w[0].iter_mut().for_each(|v| *v *= 300.0);
+        let w = net.witness(Dtype::F32, bits).unwrap();
+        w.check().unwrap();
+        let d = skip_shift(&w.specs, 0).unwrap();
+        assert!(d < 0, "the shift is negative: {d}");
+        let dot = tt_zkml::witness::matmul(4, 8, 8, &w.q_x0, &w.q_w[0]);
+        let want: Vec<i32> = dot.iter().zip(&w.q_x0).map(|(p, a)| p + skip_round(*a, (-d) as u32)).collect();
+        assert_eq!(w.acc[0], want, "acc = x @ w + RNE(a / 2^{})", -d);
+        assert!(w.q_x0.iter().any(|a| skip_round(*a, (-d) as u32) != 0), "the rounded activations are not all zero: the test adds something");
+        let proof = prove_witness(&w).unwrap();
+        proof::verify(&proof, &w.public_inputs()).unwrap();
+        let mut forged = proof.clone();
+        forged.output[0] += 1;
+        assert!(proof::verify(&forged, &w.public_inputs()).is_err());
+    }
+    // tiny weights: the accumulator is more than 20 bits finer than the input it would add
     let mut net = Net::new(4, &[8, 8], &[None], &[false], &[Some(-1)], 51);
-    net.w[0].iter_mut().for_each(|v| *v *= 300.0);
-    assert!(net.witness(Dtype::F32, BITS_NARROW).is_err());
+    net.w[0].iter_mut().for_each(|v| *v *= 2f32.powi(-22));
+    assert!(net.witness(Dtype::F32, BITS_NARROW).unwrap_err().to_string().contains("would be shifted by"));
     assert!(net.witness(Dtype::F32, BITS_WIDE).is_err());
     // a bias of 1e6 on inputs and weights of at most 1: far above 2^23 units of the accumulator
     let mut net = Net::new(4, &[8, 8], &[Relu], &[true], &[no], 52);
@@ -257,5 +277,71 @@ fn forged_bias_and_skip_witnesses_are_rejected() {
                 acc
             });
         });
+    }
+}
+
+/// A skip connection with a negative shift adds `RNE(a / 2^s)`. Forged roundings (the floor, the truncation, half away from zero, the
+/// activation unrounded or not added at all), with the layer's exponent and everything after it derived consistently, are refused by
+/// the witness check and have no proof that verifies; and a statement whose exponents are rewritten so that the shift is another one
+/// (also one that is not negative) is refused.
+#[test]
+fn forged_roundings_of_a_skip_connection_are_rejected() {
+    use Activation::*;
+    let no = Option::None;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for scale in [300.0f32, 5000.0] {
+            let mut net = Net::new(4, &[8, 8, 8], &[None, None], &[true, false], &[Some(-1), no], 71);
+            net.w[0].iter_mut().for_each(|v| *v *= scale);
+            let honest = net.witness(Dtype::F32, bits).unwrap();
+            let public = honest.public_inputs();
+            let proof = prove_witness(&honest).unwrap();
+            proof::verify(&proof, &public).unwrap();
+            let d = skip_shift(&honest.specs, 0).unwrap();
+            assert!(d < 0);
+            let s = (-d) as u32;
+            // the accumulators of layer 0 with another "rounding" of the added activations, then the rest derived from them
+            let with = |round: &dyn Fn(i32) -> i32| {
+                let mut w = honest.clone();
+                let dot = matmul(4, 8, 8, &w.q_x0, &w.q_w[0]);
+                w.acc[0] = dot.iter().enumerate().map(|(r, p)| p + w.b_q[0][r % 8] + round(w.q_x0[r])).collect();
+                for l in 0..2 {
+                    if l == 1 {
+                        w.acc[1] = matmul(4, 8, 8, &w.out[0], &w.q_w[1]);
+                    }
+                    w.specs[l].ko = choose_ko_for(&w.acc[l], bits);
+                    let spec = w.specs[l];
+                    w.pre[l] = w.acc[l].iter().map(|&a| activate(a, &spec)).collect();
+                    w.out[l] = w.pre[l].clone();
+                }
+                w
+            };
+            // (the control: the same construction with the true rounding is the honest witness)
+            assert_eq!(with(&|a| skip_round(a, s)).acc, honest.acc);
+            let forgeries: [(&str, Box<dyn Fn(i32) -> i32>); 6] = [
+                ("the floor", Box::new(move |a| a >> s)),
+                ("the truncation", Box::new(move |a| a / (1 << s))),
+                ("half away from zero", Box::new(move |a| (a.abs() + (1 << (s - 1))) / (1 << s) * a.signum())),
+                ("the activation unrounded", Box::new(|a| a)),
+                ("nothing added", Box::new(|_| 0)),
+                ("one more than the rounding", Box::new(move |a| skip_round(a, s) + 1)),
+            ];
+            let mut changed = 0;
+            for (what, round) in &forgeries {
+                let w = with(round.as_ref());
+                if w.acc == honest.acc {
+                    continue; // (this rounding happens to agree on these values)
+                }
+                changed += 1;
+                assert!(w.check().is_err(), "{what} ({bits} bits, shift {d}): the forged witness passes the check");
+                assert_rejected(prove_unchecked(&w), &public, what);
+            }
+            assert!(changed >= 4, "{bits} bits, shift {d}: only {changed} forgeries differ from the honest witness");
+            // the statement: another exponent of the weights is another shift (and, far enough, one that is not negative)
+            for delta in [-3i32, -1, 1, 2, -d as i32, -d as i32 + 4] {
+                let mut p = proof.clone();
+                p.specs[0].kw += delta;
+                assert!(proof::verify(&p, &public).is_err(), "SOUNDNESS BUG: the statement with kw moved by {delta} verifies ({bits} bits, shift {d})");
+            }
+        }
     }
 }

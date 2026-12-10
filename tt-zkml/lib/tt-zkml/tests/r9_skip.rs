@@ -419,25 +419,33 @@ fn finding_c1_a_shift_in_range_can_need_an_unsupported_requantization() {
     }
 }
 
-/// FINDING (completeness, info): the exponent convention of an all-zero tensor (`ko = 127`, spec.rs:346-359) enters the shift of
-/// a skip connection. An all-zero input batch through a network without biases whose skip connection spans two layers gives
-/// `d = kw_1 + 127 + kw_2`, far above 20, and the execution (output all zero, trivially correct) cannot be proven, while the
-/// same input through the same network without the skip connection can.
+/// C2, FIXED: an all-zero input through a network with skip connections. The exponent of an all-zero tensor is the mark 127, which now
+/// counts as 0 in the chain of exponents (`chain_exponent`), so the shift of a skip connection after an all-zero layer is an ordinary
+/// one. Before, a skip over two layers had `d = kw_1 + 127 + kw_2`, and a skip from the input `d = kw - 127`: both refused.
 #[test]
-fn finding_c2_an_all_zero_input_with_a_skip_over_two_layers_has_no_proof() {
+fn c2_an_all_zero_input_with_skip_connections_is_proven() {
     use Activation::*;
     for bits in [BITS_NARROW, BITS_WIDE] {
-        let mut net = Net::new(2, &[8, 8, 8, 8], &[Relu, Relu, None], &[false; 3], &[NO, NO, Some(0)], 991);
-        net.witness(Dtype::F32, bits).unwrap().check().unwrap(); // (a non-zero input: fine)
-        net.x.iter_mut().for_each(|v| *v = 0.0);
-        // CURRENT behaviour: refused
-        let e = net.witness(Dtype::F32, bits).expect_err("the execution has a witness now: finding C2 is fixed");
-        println!("FINDING C2 ({bits} bits): {e}");
-        assert!(e.to_string().contains("would be shifted by"));
-        // control: without the skip connection the all-zero execution proves and verifies
-        net.skips = vec![NO; 3];
-        let w = net.witness(Dtype::F32, bits).unwrap();
-        proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).unwrap();
+        // a skip over two layers; a skip from the input; both with a bias behind them, so that the output is not zero
+        for (skips, bias) in [([NO, NO, Some(0)], [false; 3]), ([Some(-1), NO, NO], [false; 3]), ([NO, Some(-1), Some(0)], [true, false, true]), ([Some(-1), NO, Some(0)], [false, true, false])] {
+            let mut net = Net::new(2, &[8, 8, 8, 8], &[Relu, Relu, None], &bias, &skips, 991);
+            net.witness(Dtype::F32, bits).unwrap().check().unwrap(); // (a non-zero input: fine)
+            net.x.iter_mut().for_each(|v| *v = 0.0);
+            let w = net.witness(Dtype::F32, bits).unwrap_or_else(|e| panic!("{bits} bits, skips {skips:?}, bias {bias:?}: {e}"));
+            w.check().unwrap();
+            assert_eq!(w.specs[0].kx, 127);
+            assert_eq!(w.output().iter().any(|&v| v != 0), bias.iter().any(|&b| b), "the output is zero exactly without a bias");
+            for l in 0..3 {
+                if let Some(d) = skip_shift(&w.specs, l) {
+                    assert!((0..=20).contains(&d), "layer {l}: shift {d}");
+                }
+            }
+            let proof = prove_witness(&w).unwrap();
+            proof::verify(&proof, &w.public_inputs()).unwrap();
+            let mut forged = proof.clone();
+            forged.output[0] += 1;
+            assert!(proof::verify(&forged, &w.public_inputs()).is_err());
+        }
     }
 }
 

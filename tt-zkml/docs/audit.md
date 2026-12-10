@@ -781,15 +781,15 @@ after the round (section 17.4). Their tests are `tests/r9_bias.rs` (12), `tests/
 
 ### 17.1 Result
 
-**No soundness finding and no verifier panic.** One completeness bug of the prover, fixed; five limits that are narrower than documented,
-left as they are (every one is refused by prover and verifier, nothing false is accepted).
+**No soundness finding and no verifier panic.** One completeness bug of the prover, fixed; five limits that are narrower than documented:
+one fixed later (the all-zero input, section 17.6), four left as they are (every one is refused by prover and verifier, nothing false is accepted).
 
 | Id | Severity | What | State |
 |---|---|---|---|
 | R9W-1 (= C3 of the skip review) | medium, completeness | An honest layer with 10-bit activations and the largest right shift, 18, had no proof: the bound check `1023 * 2^18 -+ acc` needs limbs up to about `2^29`, which the constraints allow (digits up to 254) and `spec.rs` counts on, but the witness generator wrote base-128 digits only (below `2^28`). Reached by K > 1032 at full scale, or by a skip connection with a shift of 17 or 18 at any K. Found by two reviewers independently. | Fixed: `limbs` in `air/trace.rs` writes digits up to 254. `r9w1_*` in `r9_wide.rs`, `c3_*` in `r9_skip.rs` (they failed before the fix). |
 | C1, R9W-2 | low, completeness | A skip shift inside the documented `0..=20` can need a requantization shift above the maximum: with 10-bit activations a source at full scale and `d >= 19` (the largest right shift is 18), with 7 bits `d = 20` with `|a| = 127` and a dot product of the same sign. | Open. Refused. The usable shift is 18 (wide) and 19 to 20 (narrow). |
 | R9-B2 | info, completeness | The margin "no honest layer needs a larger shift" does not count the bias: K at its maximum, everything saturated and a bias of `2^22` units needs shift 21 (7 bits) or 19 (10 bits). | Open. Refused. |
-| C2, R9-B3 | info, completeness | An all-zero input (`kx = 127`) has no proof when the first layer has a bias (even a zero one) or when a skip connection spans two layers: the derived exponent leaves its range. | Open. Refused. |
+| C2, R9-B3 | info, completeness | An all-zero input (`kx = 127`) had no proof when a layer had a bias or a skip connection behind it (and the device's host refused the run): the exponent of an all-zero tensor is the mark 127, and the chain of exponents was 127 off after it. The same for a layer whose weights or accumulators are all zero. | Fixed (section 17.6). |
 | R9-B1 | low | A bias that rounds to exactly `±2^23` (a tie) is proven; the documented limit and the device's host check are `< 2^23`. The rounding is correct. | Open: the proof system accepts one value more than the device runs. |
 
 ### 17.2 What the reviewers established
@@ -896,3 +896,302 @@ The first row is the one result that changes something: the constraint was alrea
 test would have noticed its removal. `bias_rows_exhaustive` now offers negative magnitudes (`q` near `t - k 2^(31 - sh)` with
 `qa` of the same sign), and the mutation is caught. The five redundant ones stay in the circuit as they are: they are cheap,
 and two of them (`cl` and `e` are bits) are what a reader expects to find next to a flag.
+
+### 17.6 After the round: an all-zero tensor in the chain of exponents
+
+The scaler of a tensor that is all zero is `2^127` (`kx` and `kw` at 127, `ko = 127`): a mark, since every exponent fits a zero. It
+was counted as it is in the chain of exponents (`e_out = e_in + kw + ko`, the accumulator at `e_in + kw`), so after an all-zero input,
+or after a layer with all-zero weights or accumulators, every exponent was 127 (or 254) off. Nothing depended on it while the values
+were zero and the next layers had no bias and no skip connection. With one, the bias had to be quantized at `2^(127 + kw)` and a skip
+connection shifted by more than a hundred bits: the device's host refused the run, and the prover the statement (C2, R9-B3). A batch
+of blank inputs is the case a user meets.
+
+**The rule now:** in the chain, an exponent of 127 or more counts as 0 (`chain_exponent`). The statement is unchanged (the exponents
+of a proof are the device's scalers, with the mark); what changes is what is derived from them: the exponent a bias is quantized at
+(`acc_exponent`, the constant `kexp` of `Kind::Bias`), the shift of a skip connection (`skip_shift`), and the table a table activation
+or a softmax is looked up in after an all-zero layer (`exponents`). The same rule in four places, which must agree: the pack RISC-V of
+the device (`note_scaler`, `note_global_scaler` in `act_lut.hpp`), the host's checks (`Model::finish_into`), the C++ reference of the
+tests, and `spec.rs` / `witness.rs`.
+
+**Why it is sound.** The chain is computed by the verifier from the exponents of the statement, as before; a prover chooses nothing
+new. The mark itself is still proven: `kx = 127` or `kw = 127` makes the tensor component force every value to zero, and `ko = 127` is
+the mode in which every accumulator and output is zero. So the rule applies exactly where the tensor IS zero, and for a zero any
+exponent is a true one: `0 = 0 * 2^-e`.
+
+**What changes for existing statements:** only the ones with an all-zero tensor, and of those only what comes after it. Without a
+bias or a skip connection the values are the same as before (a table activation of 0 is the same in every table of its kind, and a
+softmax of equal values the same in every table of exp); the `output_exponent` of the trace is smaller by the 127s.
+
+**Tested:** on the device against the CPU reference, at 7 and 10 bits, on one core and on a grid
+(`ZeroTensorsBeforeABiasOrASkipConnection` in `test_execute_network.cpp`: a bias on the first layer and on every layer, a bias behind
+two all-zero layers, skip connections from the input and over two layers, with table activations and a softmax); the two review tests
+that showed the refusal now require the proof (`an_all_zero_input_of_a_layer_with_a_bias_is_proven` in `r9_bias.rs`,
+`c2_an_all_zero_input_with_skip_connections_is_proven` in `r9_skip.rs`, each with a forged output that is refused); end to end through
+the CLI on the card. All C++ device suites (51, 4 and 12 tests), the Rust suite, the C ABI and the Python tests pass. Reviewed and
+mutation tested afterwards: section 17.7.
+
+### 17.7 Round 10: the rule for an all-zero tensor, reviewed and mutation tested
+
+One independent reviewer (2026-12-09), with the rule of the earlier rounds, no device and no edits of `src/`; its tests are
+`tests/r10_zero.rs` (10). **No soundness finding, no verifier panic; the four places agree by reading.**
+
+What the reviewer established: 127 is the only spelling of the mark (`validate` refuses `kx`, `kw` above 127 and `ko` in 41..126 and
+above 127, so `>= 127` is `== 127` on every statement that reaches the constraints); the mark is still proven and is keyed on the raw
+exponent, not on its value in the chain (`QCols`, `Mode::Zero`, the public sum); the mark and a real exponent 0 give the same derived
+constants but are not interchangeable (977 rewritten statements refused, 12 forgeries proven again and refused by the verifier, for
+`kx`, `kw` and `ko`, 7 and 10 bits, with a bias and a skip connection on the layer); `ko = 127` claimed where a bias or a skip
+connection makes the accumulator non-zero is refused; the tables, the exponent of a bias and the shift of a skip connection come from
+the statement alone; in the kernel the rule is applied once (`state.last` is only copied or added, the vector unit still has the real
+scaler); the pool, the worker and the C ABI only copy the exponent of the output.
+
+| Id | Severity | What | State |
+|---|---|---|---|
+| Z1 | low, completeness | A skip connection whose source is all zero is still held to a shift in `0..=20`, although a zero shifted by anything is zero: a network proven for an ordinary input can be refused for a blank one (`d = 21`). Host and prover refuse alike. | Fixed (section 19). |
+| Z2 | info | After an all-zero input the bias of the first layer is quantized at the exponent of the weights alone: with weights of magnitude 100 a bias of 0.4 is proven as 0. A property of the rule. | Open. |
+| Z3 | info | One kind of statement that the old chain accepted is refused now: accumulators that cancel (`ko = 127` alone), weights of about `2^54` and `2^66`, a skip from the input. Not a network anyone runs. | Open. |
+| Z4 | info, not new | A tensor of tiny non-zero values (largest below `127 * 2^-127`) has the capped scaler `2^127` and is not zero. It could not be proven before and cannot now; the device runs it, and the exponent of its output is now 127 off. | Open. |
+| Z5 | info, by reading | The host reads the exponent with `ilogb`, the device from the exponent field: they agree on `2^127` and on infinity, not on NaN, zero or subnormal scalers, which no run produces and the prover refuses. | Open. |
+
+Seen while the device tests were extended, the open item of the skip connections again: a layer with all-zero weights has the
+exponent of its input, so a skip connection to it from a source with a finer exponent has a negative shift and is refused (a residual
+block whose last layer is zero).
+
+**Device test gaps the reviewer named, closed:** no device test had all-zero weights with a bias, and no grid run an all-zero layer
+other than the input. `ZeroTensorsBeforeABiasOrASkipConnection` and `tests/proof.rs` have both now (the latter end to end: the
+device, the host, the witness from the trace, the proof; 12 cases of an all-zero input and 10 of all-zero weights).
+
+**Mutation testing** (`docs/mutation_r10.py`, results `docs/mutation_r10.txt`): 21 mutations that remove or change the rule in one
+spot: 9 in `spec.rs`, 4 in the simulation of `witness.rs`, 2 in the kernel, 2 in the constant the C++ sides share, 4 in the host. Each
+ran the tests without a device (`pure`), the device against the C++ reference (`kernel`) and the end-to-end test on the card
+(`device`), as far as they apply. **All 21 are caught.**
+
+* The 13 Rust mutations are all caught without a device. The end-to-end test also catches the 8 that change what the verifier derives
+  from a real run; it cannot see the 4 of the simulation (a device run does not use it) nor "the rule from 126 on" (no run has a real
+  exponent of 126).
+* The 8 C++ mutations are all caught by the end-to-end test. The test against the C++ reference catches the 3 that remove the rule
+  in the kernel or in the shared constant; it cannot see the 4 of the host (it does not use the host's checks) nor "the mark counts
+  as 1" in the shared constant, because the reference shares that constant with the kernel: only a test across the device and the
+  prover pins the value 0. That is the reason the end-to-end cases were added.
+
+## 18. Round 11: the device side of the bias, the skip connections and the 10-bit activations; the tables; the verifier's cost
+
+Round 9 had reviewed the circuit side of the three additions and left three things open (section 17.3). They were done on 2026-12-09:
+two independent reviewers (no edits of `src/`), and one measurement.
+
+### 18.1 The device against the circuit
+
+The prover rebuilds a run on the CPU from the device's trace and refuses it when an accumulator, a scaler or the output is not what the
+circuit's arithmetic gives, so "the device is the circuit" is a test: run on the card, prove, verify. `tests/r11_device.rs` does that
+(one program with `fn main`, as `tests/proof.rs`; about 4 minutes by default, `R11_NETWORKS`, `R11_SEED`, `R11_PARTS` for more).
+
+**No run in which the device's value is not the circuit's.** The reviewer ran 1,222 device runs: 1,145 proved and verified with a
+full proof, 77 refused, no mismatch, no hang. (Run again after the round: 670 runs by default, 625 proved, 45 refused, no mismatch.)
+
+* By hand (622 runs): the bias at every kind of bf16 tie (even, odd, one ulp beside, rounding up to a power of two, negative, -0.0,
+  subnormal), in bf16 and f32, with random weights, zero weights and a zero input; exact ties of its quantization; `2^23 - 1`;
+  saturated inputs and weights at K = 256, 4096 (7 bits, shift 19) and 2048 (10 bits, shift 18); zero input, zero weights, both, in
+  front of a bias, a skip connection, a tanh and a softmax; a skip shift of 0 to 21 after each of the eight activations; EVERY entry
+  of every table (sigmoid, tanh, swish, gelu at every exponent and one beyond each end, five leaky slopes, 7 and 10 bits) with a
+  second layer that reads the results through a skip connection; the softmax at every exponent of its table, and at 1024 features on
+  one core and on grids.
+* At random (300 networks, 600 runs): depths 1 to 8, widths 32 to 256, every activation, a bias on 135 of the first 150, a skip
+  connection on 118, half with 10 bits and half bf16, each on one core and on a second grid (up to 4 x 4).
+* By reading, pair by pair: the three bf16 roundings (tt-metal's, the host's, `round_bf16`) are one bit formula; the device reads the
+  bias as the prover assumes (the fp32 word, or the bf16 half shifted by 16); `quantize_float_bits` is the same code on both sides;
+  the exponent of the bias, the chain and the choice of the table, the shift of a skip connection, the start value of the
+  accumulator, the requantization and the 10-bit softmax each match their Rust counterpart; the kernel of a grid has the order of
+  the kernel of one core.
+
+| Id | Severity | What | State |
+|---|---|---|---|
+| R11-D1 | low, usability | The host checks the bias and the shift of a skip connection after a run, but not the exponent of the requantization: a run that needs a right shift above 20 (18 with 10 bits) returns a trace without a message, and `prove` then refuses it (21 runs; the device's values in all of them are the simulation's). The device side of C1 / R9W-2. | Fixed (section 19). |
+| R11-D2 | info, by reading | With 7 bits the host does not check K <= 8192 (the device's own limit is 66,560); in practice the memory of a core refuses such a layer first. | Open. |
+| (R9-B1) | low | Seen on the device: a bias that rounds to exactly `2^23` is refused by the host and provable by the circuit. | Open, as before. |
+
+Also seen: more than two saved sources of skip connections is refused with a raw `TT_FATAL` and a backtrace instead of a message; and
+a comment of the kernel says the wide requantizer needs `k >= -20`, where the device is still right at `k = -21`.
+
+Not covered: K = 8192 at 7 bits on the device (it does not fit a core; a shift of 20 was reached through skip connections only);
+whether a forced grid was the one used (inferred); more than 8 layers with a bias or skip connections, batches above 128, grids above
+4 x 4; the reader and writer kernels line by line.
+
+### 18.2 The activation tables and their generator
+
+**No wrong entry and no difference between the C++ and the Rust copy.** All 290,073 committed entries (19,380 + 6,630 of the 7-bit
+tables, 204,700 + 59,363 of the 10-bit ones) equal an independent recomputation at 120 digits from the definitions, parsed from the
+committed files themselves; `gen_activation_tables.py` reproduces the four files byte for byte; the checksums in the code are those of
+the entries, on both sides. The generator works at 400 digits, and the entry closest to a rounding tie is `4e-8` away, so nothing
+depends on the machine's floats (a plain double-precision generator gives the same 290,073 entries). The properties the circuit
+relies on hold: every entry in range, `|T[r]| <= |r|` for swish and gelu, the table of exp starts at 4096 and does not increase, the
+sum of a softmax row is at least 4096 and at most `2^22`. The leaky ReLU, computed at run time on both sides from the bits of the
+slope: 7.3 million entries of 3,588 slopes against exact rationals, no difference, the same hash in C++ and Rust.
+`tests/r11_tables.rs` (3 tests) keeps the comparison of the compiled Rust tables with the C++ headers.
+
+Small things, none of them a number: the script opens its files without a fixed encoding and line ending (it fails in a C locale on
+the copyright sign); its comment on the range it checks holds for the 7-bit tables only; one comment on the softmax bound is true for
+7 bits only; some neighbouring tables are identical; the gelu is the tanh approximation, as documented (one unit from the exact form
+in 6 of 4,845 narrow and 326 of 51,175 wide entries). The recomputation is in `/localdev/ctr-dradakovic/r11_tables_scratch/`, not in
+the repository.
+
+### 18.3 The cost of a verifier for many layers with skip connections
+
+`skip_shift` and `acc_exponent` walk the chain of exponents from the first layer, and the verifier calls them for every layer:
+quadratic in the layers. Measured (`examples/verifier_cost.rs`: layers of 8 features with tanh, one row, a bias and a skip
+connection on every layer):
+
+| Layers | The chain for all layers | Verification with a key | Share |
+|---|---|---|---|
+| 64 | 0.014 ms | 39 ms | 0.04 % |
+| 128 | 0.058 ms | 79 ms | 0.07 % |
+| 256 | 0.25 ms | 159 ms | 0.16 % |
+| 512 | 0.86 ms | 386 ms | 0.22 % |
+| 1024 | 3.4 ms | 834 ms | 0.41 % |
+
+Quadratic as read (four times per doubling), and of no weight: at the largest statement the verifier accepts, 1024 layers, it is
+3.4 ms, and the verifier does it twice (the check of the exponents, then the layout). The verification as a whole is linear in the
+layers; a bias and a skip connection on every layer about double it (their components). Left as it is.
+
+## 19. Round 12: a skip connection from an all-zero source, and the host's check of the requantization
+
+Two of the open limits, closed on 2026-12-09. Not reviewed by an independent reviewer; mutation tested as described.
+
+### 19.1 A source that is all zero is added with the shift 0 (Z1)
+
+The shift of a skip connection is the exponent of the accumulator minus the exponent of the source, and must be in `0..=20`. For a
+source that is all zero the difference says nothing: `0 * 2^d` is the same for every `d`, and the exponent of such a tensor in the
+chain is a convention (section 17.6). Held to the range all the same, a network that is proven for an ordinary input was refused for
+a blank one.
+
+**The rule now** (`source_is_zero`, `skip_shift` in `spec.rs`): a source that the statement MARKS as all zero is added with the shift
+0. Marked means: the input of the network with `kx = 127`; or a layer whose requantization is in the zero mode (`ko = 127`) and whose
+activation maps 0 to 0, which all do but the sigmoid (its output is then 1/2 everywhere) and the softmax (a uniform row). A source
+that is zero without the mark (a ReLU of negative values only) has a real exponent and keeps the rule of the range.
+
+**Why it is sound.** The verifier derives the shift from the statement, as before. The mark is proven: with `kx = 127` the tensor
+component forces every value of the input to zero, and in the zero mode every accumulator and requantized value of the layer is
+zero, after which a table activation is the lookup of `T[0] = 0`. The matmul row reads the added value from that tensor by its
+lookup, so it is 0, and `acc = dot + b + 0 * 2^d` holds for every `d`: the constant 0 is one true choice. A statement that claims
+the mark for a source that is not zero is refused as it always was (`the_mark_of_a_source_cannot_be_claimed_for_the_shift`).
+
+**Where.** `spec.rs`; the host's check after a run (`Model::finish_into`); the C++ reference of the device tests. The device needs
+no change: it shifts by the clamped difference of the exponents and adds zeros.
+
+### 19.2 The host refuses a requantization shift above the largest (R11-D1)
+
+`Model::finish_into` checked the bias and the shift of a skip connection of a run, not the exponent of its requantization: a run
+whose accumulators need a right shift above 20 (18 with 10-bit activations: `max_requant_shift`) came back without a word and only
+the prover refused it. It is refused now by the host, with the layer and the shift it would need. Nothing changes in what can be
+proven.
+
+### 19.3 Tested
+
+* `r10_zero.rs`: the test that showed Z1 now requires the proof of the blank input for 24 scales of the weights (and that an ordinary
+  input with a shift out of the range is still refused), a layer as the source under tanh, ReLU and gelu (shift 0) and under a
+  sigmoid (not marked); the claim of the mark for a source that is not zero is refused, as a rewritten statement and as a witness.
+  The reviewer's own derivation of the shift in that file was extended by the rule, with a check that a marked source is zero.
+* On the card, end to end (`tests/proof.rs`, 7 and 10 bits): a network whose skip from the input needs a shift far above 20 is refused
+  by the host for an ordinary input and runs and is proven for a blank one; a run that needs a requantization shift of 21 is refused
+  by the host with the message. `r11_device.rs`: its 21 runs that were "refused by the prover only" are refused by the host now (670
+  runs, 625 proved, 45 refused, no mismatch).
+* Mutations of the rule in `spec.rs`, each caught by a test without a device: no rule; every source counts as zero; the input counts
+  as zero whatever its exponent; a layer counts as zero whatever its mode; a zero layer under a sigmoid or a softmax counts as zero.
+  (The second to the fourth would be unsound. `a_statement_with_a_shift_out_of_range_is_refused_not_clamped` and
+  `a_fractional_field_element_as_the_added_activation_is_rejected` of round 9 are among the tests that catch them.) The two changes of
+  the host were not mutated: each is shown by a device case that fails without it.
+* All suites: the C++ device suites (51, 4, 12), the C ABI (5), Python (12), the Rust suite with the three device programs.
+
+## 20. Round 13: a skip connection whose source is finer than the accumulator is rounded
+
+A skip connection adds `a * 2^d`, with `d` the exponent of the accumulator minus the exponent of the source. A negative `d` (the
+source is finer than the accumulator: large weights, a source of much smaller values than the layer's input, a layer with all-zero
+weights) was refused by the host and by the prover. Since 2026-12-10 the added values are rounded to the accumulator's exponent:
+
+    acc = x @ w + b + RNE(a / 2^s),   s = min(-d, 11)
+
+round half to even (of the magnitude, the sign kept). Beyond 11 bits every activation (at most 1023) rounds to 0, so the shift is
+capped there and every negative `d` is supported. A shift above 20 is refused as before. Not reviewed by an independent reviewer;
+mutation tested (20.4).
+
+### 20.1 The circuit
+
+A matmul row of a layer whose skip connection has a negative shift has 13 more columns (`SrCols`): the activation `a`, read from the
+source tensor by the row's lookup (where a row with `d >= 0` reads the value it adds), and the witness of the rounding of the
+column `ar` it adds:
+
+* `ar + Q` and `Q - ar` are limb pairs in the range table (`Q` the largest activation): `ar` is in a range in which `ar * 2^s` is far
+  below the modulus, so `rem = a - ar * 2^s` is an integer;
+* no tie: `2^(s-1) - 1 + rem` and `2^(s-1) - 1 - rem` are limb pairs, so `|rem| <= 2^(s-1) - 1`;
+* a tie (`e = 1`): `rem = +-2^(s-1)` and `ar = 2 hf`, with `hf + Q` a limb pair: `ar` is even.
+
+`a` is an integer in `[-Q, Q]` (the source tensor), so `ar` is the one value `RNE(a / 2^s)`. The shift is the verifier's, from the
+exponents of the statement, as the shift of every skip connection.
+
+**Not a component of its own.** The first version was one (`SkipRound`, with the rounded values on their way to the matmul under a
+tag), and no honest proof verified: the constants of a statement, and with them a verifier's key, are a function of the
+architecture alone (`shape_specs` has placeholder exponents), and a component that exists for some exponents only changes the tree of
+the constants. What depends on the exponents of a run may add columns to the trace of a component (as the modes of the
+requantization do), never a component or a constant. A matmul row has the constants the rounding needs whatever the shift is.
+
+### 20.2 The device
+
+`acc_init_round_body` (layer_sfpu.hpp) writes the start value of the accumulator with the vector unit:
+`q = (m + 2^(s-1) - 1 + (floor(m / 2^s) & 1)) >> s` on the magnitude, and the sign only if `q != 0`. Tried first in
+`benchmarks/acc_init` (modes 6 and 7): every value from -1023 to 1023 as a start value, every shift from 1 to 11, both tile formats,
+both signs, with the matmul on top: 110 runs, no wrong accumulator. The pack RISC-V sends the shift signed, clamped to `-11 .. 20`
+(`skip_shift_to_math`); the host refuses a shift above 20 only; `skip_round` in network_layout.hpp is the function of the reference.
+The kernels grew by the two instantiations of the body; the tests of the depth limits (`SkipConnectionLimits`, 1024 layers) pass
+unchanged.
+
+### 20.3 Tested
+
+* **Rows, exhaustive** (`skip_round_rows_exhaustive`): both widths, every shift 1 to 11, EVERY activation of the range and three
+  beyond each end, candidates for the rounded value around the true one, at the ends of the range and where `ar * 2^s` passes the
+  modulus, every tie flag (also values that are not bits), deviations of `hf`, an accumulator that is not the rounded value, the limb
+  groups with a whole value in one limb, and rewritten with a limb outside the table: an accepted real row adds `RNE(a / 2^s)` and
+  reads `a` once; every honest row is accepted.
+* **Whole proofs** (`residual.rs`): the accumulators are `x @ w + RNE(a / 2^s)`; six other roundings (the floor, the truncation, half
+  away from zero, the activation unrounded, nothing added, one more) with everything after them derived consistently have no proof that
+  verifies; the statement with another exponent of the weights (another shift, also one that is not negative) is refused. The
+  randomized forgery test draws networks with negative shifts (it used to draw them again).
+* **The device against the reference** (`SkipConnectionsFinerThanTheAccumulator`): weights scaled by `2^8` to `2^22` (shifts from
+  about -1 to far below -11), the input, a saved earlier layer and the layer's own input as the source, with a bias, table activations
+  and a softmax around, 7 and 10 bits, f32 and bf16, one core and grids.
+* **End to end on the card** (`tests/proof.rs`): shifts -2, -3, -4, -6, -7, -8 and -16, 7 and 10 bits, the device's run proven and
+  verified, forged traces and another output refused, not a proof of the model without the skip connection.
+* Three tests that showed the refusal of a negative shift now require the proof (`unsupported_executions_are_refused`, Z3 of
+  `r10_zero.rs`, the reviewer's derivation of the shift).
+
+### 20.4 Mutation testing
+
+`docs/mutation_r13.py`, results `docs/mutation_r13.txt`: 32 mutations, each run against the tests without a device (`pure`, with the
+row tests of the matmul), the device against the C++ reference (`kernel`) and the end-to-end test on the card (`device`), as far as
+they apply.
+
+| | Mutations | Caught | Not caught |
+|---|---|---|---|
+| The circuit: the constraints and lookups of the rounding | 17 | 14 | 3 |
+| The prover's arithmetic (`skip_round`, the range of the shift, `accumulate`) | 5 | 5 | 0 |
+| The device (the vector code, what the pack RISC-V sends) | 7 | 7 | 0 |
+| The function the C++ sides share, the host's checks | 3 | 3 | 0 |
+| All | 32 | 29 | 3 |
+
+The three that no test notices are single constraints that the others imply:
+
+* **`ar + Q` is its limb pair, and `Q - ar` is its limb pair, each alone.** One of the two is enough: a limb pair is below `2^15`, so
+  either one puts `ar` within `2^15` of the range, while a value that would make `ar * 2^s` pass the modulus is at least `2^20` away
+  (`s <= 11`). The other bound then follows from the rounding. **Together they are needed:** with both switched off the row test
+  accepts `ar = 1073741759` for `a = -129` at shift 1.
+* **The tie flag is a bit.** With a flag that is neither 0 nor 1 the constraints of the tie and of no tie all bind: `rem = +-2^(s-1)`
+  and both `2^(s-1) - 1 +- rem` limb pairs, of which one is `-1`: no row. (The same argument as for the bias, section 17.5.)
+
+What the groups can and cannot see: the mutations of the vector code are all caught by the device test against the reference AND by
+the end-to-end test, also "the sign on a rounded zero" (a minus zero as a start value is not harmless). The reference shares
+`skip_round` with the host, so a floor in that function is seen by the test against the reference (the device still rounds) and not
+by the end-to-end test, which does not use it. The two mutations of the host's check are seen by the end-to-end test only.
+
+### 20.5 What this closes, and what is left
+
+Closed: the open item "a negative shift is refused, not rounded" of the work on the skip connections, Z3 (section 17.7), and the case
+seen in round 10 (a layer with all-zero weights and a skip connection from a finer source: a residual block whose last layer is
+zero). Left: a shift above 20 is refused (C1, R9W-2); the rounding costs at most half a unit of the accumulator per added value,
+which is below what the requantization of the layer discards in every case but a left shift.

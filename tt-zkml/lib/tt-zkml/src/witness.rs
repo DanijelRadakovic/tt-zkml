@@ -108,9 +108,10 @@ pub fn accumulate(specs: &[LayerSpec], l: usize, x: &[i32], q_w: &[i32], b_q: &[
     }
     if let (Some(from), Some(d)) = (s.skip_from, spec::skip_shift(specs, l)) {
         if let Some(src) = usize::try_from(from + 1).ok().and_then(|i| sources.get(i)).filter(|src| src.len() == acc.len()) {
-            let d = d.clamp(0, spec::MAX_SKIP_SHIFT) as u32;
+            // (a source finer than the accumulator is rounded to it: `skip_round`)
+            let d = d.clamp(-spec::MAX_SKIP_ROUND, spec::MAX_SKIP_SHIFT);
             for (a, v) in acc.iter_mut().zip(src.iter()) {
-                *a = a.wrapping_add(v.wrapping_shl(d));
+                *a = a.wrapping_add(if d < 0 { spec::skip_round(*v, (-d) as u32) } else { v.wrapping_shl(d as u32) });
             }
         }
     }
@@ -262,7 +263,7 @@ impl NetworkWitness {
         let (mut q_w, mut acc, mut pre, mut out): (Vec<Vec<i32>>, Vec<Vec<i32>>, Vec<Vec<i32>>, Vec<Vec<i32>>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut b_float, mut b_q) = (Vec::new(), Vec::new());
         let mut cur = q_x0.clone();
-        let mut e_in = kx as i64;
+        let mut e_in = spec::chain_exponent(kx);
         for l in 0..dims.len() - 1 {
             let (k, n) = (dims[l], dims[l + 1]);
             let kw = pot_exponent(absmax(&w_float[l]));
@@ -270,7 +271,7 @@ impl NetworkWitness {
             // the bias at the exponent of the accumulator, and the skip connection (the exponent of the layer itself is not known yet: the
             // spec has a placeholder until the accumulator is)
             let bf = effective(biases.get(l).map_or(&[][..], |b| b.as_slice()), dtype);
-            let bq = quantize_bias(&bf, e_in + kw as i64, l)?;
+            let bq = quantize_bias(&bf, e_in + spec::chain_exponent(kw), l)?;
             specs.push(LayerSpec { m, k, n, act: acts[l], ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: skips.get(l).copied().flatten() });
             // (only where the new terms need it: the simulation of a plain layer has never validated its shape)
             if specs[l].bias || specs[l].skip_from.is_some() {
@@ -284,7 +285,7 @@ impl NetworkWitness {
             b_float.push(bf);
             b_q.push(bq);
             let r: Vec<i32> = a.iter().map(|&v| activate(v, &spec)).collect();
-            let e = e_in + spec.kw as i64 + spec.ko as i64;
+            let e = e_in + spec::chain_exponent(spec.kw) + spec::chain_exponent(spec.ko);
             cur = apply_activation(&spec, e, &r);
             e_in = spec.act.output_exponent_bits(e, spec.bits);
             specs.push(spec);

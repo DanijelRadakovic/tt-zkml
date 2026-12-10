@@ -374,14 +374,19 @@ void Model::finish_into(Run run, TraceDest& dest) const {
     const auto scalers = r.scaler_values();
     r.acc_raw_into(dest.acc);
     dest.scaler_x = scalers.at(0);
-    int64_t e = std::ilogb(dest.scaler_x);
+    // (the chain of exponents: the scaler 2^127 of an all-zero tensor counts as 0, as on the device)
+    const auto chain = [](float scaler) { return static_cast<int64_t>(zkml::network::chain_exponent(std::ilogb(scaler))); };
+    int64_t e = chain(dest.scaler_x);
     std::vector<int64_t> out_e = {e};  // the exponents of the outputs (index 0: the input of the network), for the skip connections
+    // Which of them the run marks as all zero (the scaler 2^127): such a source is added with any shift (`source_is_zero` of spec.rs)
+    const auto marked = [](float scaler) { return std::ilogb(scaler) >= zkml::network::zero_tensor_exponent; };
+    std::vector<bool> zero_out = {marked(dest.scaler_x)};
     for (uint32_t l = 0; l < r.layers(); l++) {
         dest.scaler_w[l] = scalers.at(1 + l);
         dest.scaler_out[l] = scalers.at(1 + r.layers() + l);
         // A bias and a skip connection are added at the exponent of the accumulator, which this run has now: the device computes with
         // any numbers, but only inside these ranges is the result the defined one (and can be proven).
-        const int64_t e_acc = e + std::ilogb(dest.scaler_w[l]);
+        const int64_t e_acc = e + chain(dest.scaler_w[l]);
         if (layers_[l].bias) {
             for (const uint32_t b : bias_bits_.at(l)) {
                 const int64_t q = zkml::network::quantize_float_bits(b, static_cast<int32_t>(std::clamp<int64_t>(e_acc, -1000, 1000)));
@@ -394,16 +399,27 @@ void Model::finish_into(Run run, TraceDest& dest) const {
         }
         if (layers_[l].skip_from != no_skip) {
             const int64_t d = e_acc - out_e.at(layers_[l].skip_from + 1);
-            if (d < 0 || d > zkml::network::max_skip_shift) {
+            // (a negative difference is supported: the added values are then finer than the accumulator and are rounded to it)
+            if (!zero_out.at(layers_[l].skip_from + 1) && d > zkml::network::max_skip_shift) {
                 throw std::runtime_error(
                     "forward: the skip connection of layer " + std::to_string(l) + " is not supported for this input: the added values have the exponent " +
-                    std::to_string(out_e.at(layers_[l].skip_from + 1)) + ", the accumulator " + std::to_string(e_acc) + " (the difference must be in 0 .. " +
+                    std::to_string(out_e.at(layers_[l].skip_from + 1)) + ", the accumulator " + std::to_string(e_acc) + " (the difference must be at most " +
                     std::to_string(zkml::network::max_skip_shift) + ")");
             }
         }
+        // The requantization: its right shift has a largest value in the proofs. (Without this check the run came back without a word and
+        // only the prover refused it: audit round 11, R11-D1.)
+        if (const int64_t ko = std::ilogb(dest.scaler_out[l]); ko < -zkml::network::max_requant_shift(activation_bits_)) {
+            throw std::runtime_error(
+                "forward: the accumulators of layer " + std::to_string(l) + " are too large for this input: they need a requantization shift of " +
+                std::to_string(-ko) + " bits, the largest supported is " + std::to_string(zkml::network::max_requant_shift(activation_bits_)) +
+                " (a bias or a skip connection far above the layer's own values)");
+        }
+        // (all zero by the mark: zero accumulators, and an activation that maps 0 to 0, which the sigmoid and the softmax do not)
+        zero_out.push_back(marked(dest.scaler_out[l]) && layers_[l].activation != Activation::Sigmoid && layers_[l].activation != Activation::Softmax);
         const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
         e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_exponent_of(activation_bits_)
-                                                              : e + std::ilogb(dest.scaler_w[l]) + std::ilogb(dest.scaler_out[l]);
+                                                              : e + chain(dest.scaler_w[l]) + chain(dest.scaler_out[l]);
         out_e.push_back(e);
     }
     dest.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));

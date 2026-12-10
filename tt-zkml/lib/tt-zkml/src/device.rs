@@ -118,7 +118,7 @@ pub struct Layer {
     /// A skip connection: the output of this layer (after its activation; -1: the input of the network) is added before the layer's own
     /// activation. An earlier layer with as many output features. `relu(F(x) + x)` is a ReLU layer with it, `F(x) + x` a layer without
     /// activation. On the device a layer that is added by a layer other than the next one may have ReLU or no activation only, and at
-    /// most two such outputs are kept at a time; a run in which the added values are finer than the accumulator is not supported.
+    /// most two such outputs are kept at a time. Added values that are finer than the accumulator are rounded to it (round half to even).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_from: Option<i32>,
 }

@@ -97,8 +97,8 @@ struct LayerSpec {
     /// before this layer's activation. `no_skip`: none. The layer must be an earlier one with as many output features as this layer.
     /// A residual block `y = relu(F(x) + x)` is a ReLU layer with the skip; `y = F(x) + x` a layer without activation. Limits: a layer
     /// that is added by a layer other than the next one may have ReLU or no activation only; at most two such outputs are kept at a
-    /// time; and the added values must not be finer than the accumulator (with weights below 1 they are not; `forward` throws
-    /// otherwise).
+    /// time. Added values that are finer than the accumulator are rounded to it (round half to even); `forward` throws if they are
+    /// more than 20 bits coarser.
     int32_t skip_from = no_skip;
 };
 

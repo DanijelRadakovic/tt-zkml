@@ -114,9 +114,36 @@ constexpr uint32_t skip_none = 0, skip_input = 1, skip_slot_a = 2, skip_slot_b =
 constexpr uint32_t layers_arg(uint32_t layers, uint32_t save_x) { return layers | (save_x << 30); }
 constexpr uint32_t layers_arg_layers(uint32_t w) { return w & 0xffff; }
 constexpr uint32_t layers_arg_save_x(uint32_t w) { return w >> 30; }
-/// A skip connection adds `a * 2^d`, `d` the exponent of the accumulator minus the exponent of the added activations: 0 <= d <= this (the
-/// device shifts by a clamped d; a run outside the range is not a supported execution and the host reports it).
+/// A skip connection adds `a * 2^d`, `d` the exponent of the accumulator minus the exponent of the added activations: d <= this (the
+/// device shifts by a clamped d; a run above it is not a supported execution and the host reports it). A negative d: `max_skip_round`.
 constexpr int32_t max_skip_shift = 20;
+/// A source that is FINER than the accumulator (d < 0) is rounded to it: the added value is `RNE(a / 2^s)`, round half to even, with
+/// `s = min(-d, max_skip_round)`. Beyond 11 bits every activation (at most 1023) rounds to 0, so any negative d is supported. The same
+/// integer code on the device (the vector unit, `acc_init_round_body`), in the reference of the tests and in the proofs (`skip_round`
+/// of spec.rs).
+constexpr int32_t max_skip_round = 11;
+constexpr int32_t skip_round(int32_t a, uint32_t s) {
+    if (s == 0) {
+        return a;
+    }
+    const uint32_t mag = a < 0 ? static_cast<uint32_t>(-a) : static_cast<uint32_t>(a);
+    const uint32_t shift = s > 31 ? 31 : s;
+    const uint32_t floor_q = mag >> shift, rem = mag & ((uint32_t{1} << shift) - 1), half = uint32_t{1} << (shift - 1);
+    const uint32_t q = floor_q + ((rem > half || (rem == half && (floor_q & 1) != 0)) ? 1 : 0);
+    return a < 0 ? -static_cast<int32_t>(q) : static_cast<int32_t>(q);
+}
+/// The scaler of a tensor that is all zero is `2^127` (every exponent fits a zero, and 127 is what the device writes): a mark, not a scale.
+/// In the CHAIN of exponents (the exponent of a layer's output is `e_in + kw + ko`, of its accumulator `e_in + kw`) such a tensor counts
+/// as the exponent 0, so that the layers after it still have a scale: a bias is quantized at it and a skip connection shifted by it.
+/// Without this an all-zero input (or an all-zero layer) put the chain 127 off, and no bias or skip connection after it could run.
+/// The same rule on the device (`act_lut.hpp`), on the host (`Model::finish_into`) and in the proofs (`spec.rs`, `chain_exponent`).
+constexpr int32_t zero_tensor_exponent = 127;
+constexpr int32_t chain_exponent(int32_t k) { return k >= zero_tensor_exponent ? 0 : k; }
+/// The largest right shift of a requantization that the proofs support (`MAX_SHIFT`, `MAX_SHIFT_WIDE` of spec.rs): the scaler of a
+/// layer's output is at least `2^-20` (`2^-18` with 10-bit activations). A plain layer never needs more (its accumulators are sums of
+/// at most 8192, or 2048, products); a large bias or a skip connection with a large shift can. The device computes such a run, the host
+/// reports it (`Model::finish_into`): it has no proof.
+constexpr int32_t max_requant_shift(uint32_t activation_bits) { return activation_bits == 10 ? 18 : 20; }
 /// The bias at the scale of the accumulator, `RNE(b * 2^(e_in + kw))`, must be below 2^23 in magnitude (its float is then shifted right).
 constexpr uint32_t bias_magnitude_bits = 23;
 /// Sign-magnitude / plain int32 of a float at the exponent k: `RNE(f * 2^k)` from the bits of the float (fp32). The same integer code on the

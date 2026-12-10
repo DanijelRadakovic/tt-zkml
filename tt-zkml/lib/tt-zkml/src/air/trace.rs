@@ -65,6 +65,37 @@ fn limbs(v: u32, n: usize) -> Option<Vec<u32>> {
     (v == 0).then_some(out)
 }
 
+/// The columns a matmul row has for a skip connection with a negative shift, from the column of the added value on ([`super::kind::SrCols`]:
+/// `ar`, then `a` and the witness of the rounding `ar = RNE(a / 2^shift)`). An activation outside `[-Q, Q]` has no row.
+pub fn skip_round_row(spec: &LayerSpec, c: &super::kind::SrCols, shift: u32, row: usize, a: i32) -> Result<Vec<BaseField>, WitnessError> {
+    let bad = |what: &str| WitnessError::Requant { row, what: format!("skip connection: {what}") };
+    let q = spec.qmax() as i64;
+    let s = shift.clamp(1, super::spec::MAX_SKIP_ROUND as u32);
+    let ar = super::spec::skip_round(a, s) as i64;
+    let (rem, h) = (a as i64 - (ar << s), 1i64 << (s - 1));
+    let at = |col: usize| col - c.ar;
+    let mut cols = vec![BaseField::from(0u32); 1 + super::kind::SrCols::EXTRA];
+    cols[at(c.ar)] = BaseField::from(ar as i32);
+    cols[at(c.a)] = BaseField::from(a);
+    let mut put = |idx: &[usize; 2], v: i64| -> Result<(), WitnessError> {
+        let l = u32::try_from(v).ok().and_then(|v| limbs(v, 2)).ok_or_else(|| bad("an added activation is outside the range of the activations"))?;
+        (cols[at(idx[0])], cols[at(idx[1])]) = (BaseField::from(l[0]), BaseField::from(l[1]));
+        Ok(())
+    };
+    put(&c.lo, ar + q)?;
+    put(&c.hi, q - ar)?;
+    let tie = rem.abs() == h;
+    let hf = if tie { ar / 2 } else { 0 };
+    put(&c.hp, hf + q)?;
+    if !tie {
+        put(&c.v1, h - 1 + rem)?;
+        put(&c.v2, h - 1 - rem)?;
+    }
+    cols[at(c.e)] = BaseField::from(tie as u32);
+    cols[at(c.hf)] = BaseField::from(hf as i32);
+    Ok(cols)
+}
+
 /// The columns of the requantization component of one layer: `acc` and `out` are its row values (padding rows are `0, 0`).
 pub fn requant_row(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i32, hit: i32) -> Result<Vec<BaseField>, WitnessError> {
     requant_row_inner(spec, c, row, acc, out, hit, true)
@@ -487,9 +518,31 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                     let bq = &w.b_q[*layer];
                     cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(bq.get(r % n).copied().unwrap_or(0)))));
                 }
-                if let Some((src, _)) = skip {
+                if let Some((src, d)) = skip {
                     let a: &[i32] = if *src < 0 { &w.q_x0 } else { w.out.get(*src as usize).map_or(&[], |o| o.as_slice()) };
-                    cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(a.get(r).copied().unwrap_or(0)))));
+                    if *d >= 0 {
+                        cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(a.get(r).copied().unwrap_or(0)))));
+                    } else {
+                        // a negative shift: the row adds the rounded activation and proves the rounding (`SrCols`). Every row has
+                        // these columns, also a padding row (the rounding of 0: its limbs are not zero).
+                        let sc = super::kind::SrCols::of(spec);
+                        let mut table = vec![Vec::with_capacity(rows); 1 + super::kind::SrCols::EXTRA];
+                        for r in 0..rows {
+                            let v = if r < spec.matmul_rows() { a.get(r).copied().unwrap_or(0) } else { 0 };
+                            let row = match skip_round_row(spec, &sc, (-*d) as u32, r, v) {
+                                Ok(row) => row,
+                                Err(e) if checked => return Err(e),
+                                // unchecked: the activation and its rounding as they are, the witness of the rounding left zero
+                                Err(_) => {
+                                    let mut row = vec![BaseField::from(0u32); 1 + super::kind::SrCols::EXTRA];
+                                    (row[0], row[sc.a - sc.ar]) = (BaseField::from(super::spec::skip_round(v, (-*d) as u32)), BaseField::from(v));
+                                    row
+                                }
+                            };
+                            row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v));
+                        }
+                        cols.extend(table.into_iter().map(|col| column(rows, col)));
+                    }
                 }
                 cols
             }

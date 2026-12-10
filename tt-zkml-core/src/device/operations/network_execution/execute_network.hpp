@@ -109,8 +109,8 @@ struct NetworkResult {
  * `acc = b_q + x @ w`. Supported while `|b_q| < 2^23`. Empty: no layer has one.
  * @param skip_from `skip_from[l] = s`: layer l adds the output of layer s (after its activation; `s = -1`: the quantized input of the
  * network; `no_skip`: nothing) to its accumulator, before its own activation: `acc = b_q + a_s * 2^d + x @ w`, `d` the exponent of the
- * accumulator minus the exponent of `a_s`. Supported while `0 <= d <= 20` (the added activations are not finer than the accumulator; with
- * weights below 1 that is the normal case). `s` must be an earlier layer with as many output features as layer l; a layer that is added
+ * accumulator minus the exponent of `a_s`. Supported while `d <= 20`. For `d < 0` (the added activations are finer than the accumulator:
+ * large weights, or a source of much smaller values than the layer's input) they are rounded to it, `RNE(a_s / 2^-d)`, round half to even. `s` must be an earlier layer with as many output features as layer l; a layer that is added
  * by a layer other than the next one may have ReLU or no activation only, and at most two such saved outputs are alive at a time.
  * The accumulator output (`acc`) and the scaler of the requantization are those of the sum. Empty: no skip connections.
  *

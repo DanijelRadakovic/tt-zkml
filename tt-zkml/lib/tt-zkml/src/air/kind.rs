@@ -9,7 +9,7 @@ use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, RelationEntry, relation};
 
 use super::act::table_len;
-use super::spec::{ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, MAX_SKIP_SHIFT, Mode, acc_exponent, exponents, skip_shift};
+use super::spec::{ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, MAX_SKIP_ROUND, MAX_SKIP_SHIFT, Mode, acc_exponent, exponents, skip_shift};
 use crate::witness::float_parts;
 
 relation!(RangeLookup, 1);
@@ -119,6 +119,46 @@ pub fn tag_pre(layer: usize) -> u32 {
 /// The tag (in the tensor relation) of the quantized bias of a layer, on its way from its `Bias` component to the rows of its matmul.
 pub fn tag_b(layer: usize) -> u32 {
     (1 << 22) + layer as u32
+}
+
+/// Extra columns of a matmul row whose skip connection has a NEGATIVE shift (the source is finer than the accumulator): the row then
+/// adds `ar = RNE(a / 2^s)` instead of `a * 2^d`. `a` is the activation (read from the source tensor), `ar` the column the row adds.
+///
+/// The rounding is the one of the requantization, on small numbers: `a = ar * 2^s + rem`, `|rem| <= 2^(s-1) - 1` (the limb pairs `v1`,
+/// `v2` of `2^(s-1) - 1 +- rem`), or a tie (`e = 1`, `rem = +-2^(s-1)`) with an even `ar = 2 hf`. `ar` is in `[-Q, Q]` by the limb
+/// pairs `lo = ar + Q` and `hi = Q - ar` (`Q` the largest activation), so `ar * 2^s` (`s <= 11`) is far below the modulus and the
+/// equations hold in the integers; `hf + Q` is the limb pair `hp`, so `2 hf` cannot wrap either.
+///
+/// The columns are part of the matmul component, not a component of their own: the constants of a statement (and so a verifier's key)
+/// follow from the architecture alone, and whether a shift is negative depends on the exponents of a run. A matmul row has the
+/// constants the rounding needs (its indices and `real`) whatever the shift is.
+#[derive(Debug, Clone)]
+pub struct SrCols {
+    pub ar: usize,
+    pub a: usize,
+    pub e: usize,
+    pub hf: usize,
+    pub v1: [usize; 2],
+    pub v2: [usize; 2],
+    pub lo: [usize; 2],
+    pub hi: [usize; 2],
+    pub hp: [usize; 2],
+}
+
+impl SrCols {
+    /// The columns the rounding adds to a matmul row, after the column of the added value.
+    pub const EXTRA: usize = 13;
+
+    /// `ar`: the column of the value the row adds (the last column of a row without the rounding).
+    pub fn at(ar: usize) -> Self {
+        let f = ar + 1;
+        Self { ar, a: f, e: f + 1, hf: f + 2, v1: [f + 3, f + 4], v2: [f + 5, f + 6], lo: [f + 7, f + 8], hi: [f + 9, f + 10], hp: [f + 11, f + 12] }
+    }
+
+    /// Of a matmul row of `spec` (which has a skip connection).
+    pub fn of(spec: &LayerSpec) -> Self {
+        Self::at(2 * spec.k + 1 + spec.bias as usize)
+    }
 }
 
 /// Column indices of a bias component: one row per output feature, the bias `q = RNE(b * 2^k)` at the exponent `k` of the layer's
@@ -293,7 +333,9 @@ pub fn act_table_id(act: &Activation, layer: usize) -> u32 {
 pub enum Kind {
     /// `skip`: the layer whose output the layer adds (-1: the input of the network) and the shift `d` of those activations into the
     /// accumulator: `acc = x @ w + b + a * 2^d` (a column `b` if the layer has a bias, a column `a` if it has a skip connection).
-    Matmul { layer: usize, spec: LayerSpec, skip: Option<(i32, u32)> },
+    /// A negative `d`: the source is finer than the accumulator; the column is then the ROUNDED activation `RNE(a / 2^-d)`, added
+    /// as it is, and the row has the columns that prove the rounding ([`SrCols`]).
+    Matmul { layer: usize, spec: LayerSpec, skip: Option<(i32, i32)> },
     /// A float tensor and its quantization: `tid` is 0 for the input, `l + 1` for the weights of layer `l`; `kexp` the exponent of its scaler.
     /// `skips`: how many layers add this tensor through a skip connection (the input of the network only).
     Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32, skips: u32 },
@@ -335,7 +377,7 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     for (l, &spec) in specs.iter().enumerate() {
         // (the shift is clamped for a statement whose exponents are placeholders: the constants of a component do not depend on it, and
         // `validate_exponents` refuses a real statement outside the range)
-        let skip = spec.skip_from.map(|s| (s, skip_shift(specs, l).unwrap_or(0).clamp(0, MAX_SKIP_SHIFT) as u32));
+        let skip = spec.skip_from.map(|s| (s, skip_shift(specs, l).unwrap_or(0).clamp(-MAX_SKIP_ROUND, MAX_SKIP_SHIFT) as i32));
         kinds.push(Kind::Matmul { layer: l, spec, skip });
         kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0 });
         if spec.bias {
@@ -780,7 +822,7 @@ impl Kind {
 
     pub fn n_cols(&self) -> usize {
         match self {
-            Kind::Matmul { spec, skip, .. } => 2 * spec.k + 1 + spec.bias as usize + skip.is_some() as usize,
+            Kind::Matmul { spec, skip, .. } => 2 * spec.k + 1 + spec.bias as usize + skip.is_some() as usize + if skip.is_some_and(|(_, d)| d < 0) { SrCols::EXTRA } else { 0 },
             Kind::Bias { .. } => BCols::new().total,
             Kind::Tensor { kexp, .. } => self.qcols(*kexp).total,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
@@ -805,9 +847,16 @@ impl Kind {
                 if spec.bias {
                     uses.push(Use::Tensor { tag: tag_b(*layer), i: Src::Const(0), j: Src::Pre(1), value: Src::Col(2 * k + 1), num: Num::Pre(2) });
                 }
-                if let Some((src, _)) = skip {
+                if let Some((src, d)) = skip {
                     let col = 2 * k + 1 + spec.bias as usize;
-                    uses.push(Use::Tensor { tag: tag_x((*src + 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(col), num: Num::Pre(2) });
+                    // (a negative shift: what is read from the source is the activation `a`; the column the row adds is its rounding,
+                    // tied to it by the constraints of `SrCols`, whose limbs are looked up in the range table)
+                    let sc = SrCols::at(col);
+                    let read = if *d < 0 { sc.a } else { col };
+                    uses.push(Use::Tensor { tag: tag_x((*src + 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(read), num: Num::Pre(2) });
+                    if *d < 0 {
+                        uses.extend(sc.v1.iter().chain(&sc.v2).chain(&sc.lo).chain(&sc.hi).chain(&sc.hp).map(|&i| Use::Range { value: Src::Col(i), offset: 0 }));
+                    }
                 }
                 uses
             }
@@ -969,9 +1018,33 @@ impl Kind {
                     sum = sum + cols[2 * k + 1].clone();
                 }
                 if let Some((_, d)) = skip {
-                    sum = sum + cols[2 * k + 1 + spec.bias as usize].clone() * c(1u64 << (*d).min(MAX_SKIP_SHIFT as u32));
+                    // (d < 0: the column is the rounded activation, added as it is)
+                    sum = sum + cols[2 * k + 1 + spec.bias as usize].clone() * c(1u64 << (*d).clamp(0, MAX_SKIP_SHIFT as i32));
                 }
                 eval.add_constraint(cols[2 * k].clone() - sum);
+                if let Some((_, d)) = skip.filter(|(_, d)| *d < 0) {
+                    // ar = RNE(a / 2^s), see `SrCols`. Every constraint also holds on a padding row (a = ar = 0: the rounding of 0), where
+                    // nothing is read.
+                    let sc = SrCols::of(spec);
+                    let one = E::F::one();
+                    let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * c(LIMB_BASE as u64);
+                    let (a, ar, e, hf) = (cols[sc.a].clone(), cols[sc.ar].clone(), cols[sc.e].clone(), cols[sc.hf].clone());
+                    let s = ((-d) as u32).clamp(1, MAX_SKIP_ROUND as u32);
+                    let (h, q) = (c(1u64 << (s - 1)), c(spec.qmax() as u64));
+                    // R0: ar in [-Q, Q] by its limb pairs (so ar * 2^s cannot wrap, and rem is an integer)
+                    eval.add_constraint(pair(&sc.lo) - (ar.clone() + q.clone()));
+                    eval.add_constraint(pair(&sc.hi) - (q.clone() - ar.clone()));
+                    let rem = a - ar.clone() * c(1u64 << s);
+                    // R1: a tie (e = 1): rem = +-2^(s-1) and ar = 2 hf is even (hf + Q by its limb pair)
+                    eval.add_constraint(e.clone() * (e.clone() - one.clone()));
+                    eval.add_constraint(e.clone() * (rem.clone() - h.clone()) * (rem.clone() + h.clone()));
+                    eval.add_constraint(e.clone() * (ar - hf.clone() * c(2)));
+                    eval.add_constraint(pair(&sc.hp) - (hf + q));
+                    // R2: otherwise |rem| <= 2^(s-1) - 1
+                    let not_e = one.clone() - e;
+                    eval.add_constraint(not_e.clone() * (pair(&sc.v1) - (h.clone() - one.clone() + rem.clone())));
+                    eval.add_constraint(not_e * (pair(&sc.v2) - (h - one - rem)));
+                }
             }
             Kind::Bias { kexp, .. } => {
                 // One bias: q = RNE(float * 2^kexp) from the committed float (s, m, e'), see `BCols`.

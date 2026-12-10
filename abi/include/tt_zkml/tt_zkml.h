@@ -162,8 +162,8 @@ TTZK_API ttzk_status ttzk_model_create_ex(
  *
  * `skip_from`: the layer whose output (after its activation) is added before this layer's activation; -1 is the input of the network,
  * `TTZK_NO_SKIP` none. It must be an earlier layer with as many output features as this one; a layer that is added by a layer other than
- * the next one may have TTZK_ACT_RELU or TTZK_ACT_NONE only; at most two such outputs are kept at a time. A run where the added values are
- * finer than the accumulator fails (with weights below 1 they are not).
+ * the next one may have TTZK_ACT_RELU or TTZK_ACT_NONE only; at most two such outputs are kept at a time. Added values that are finer
+ * than the accumulator are rounded to it (round half to even); a run where they are more than 20 bits coarser fails.
  */
 typedef struct ttzk_layer_options {
     uint32_t bias;

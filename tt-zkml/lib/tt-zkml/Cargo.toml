@@ -81,3 +81,19 @@ required-features = ["forgery"]
 name = "r9_bias"
 path = "tests/r9_bias.rs"
 required-features = ["forgery"]
+
+[[test]]
+name = "r10_zero"
+path = "tests/r10_zero.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r11_tables"
+path = "tests/r11_tables.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r11_device"
+path = "tests/r11_device.rs"
+harness = false
+required-features = ["forgery"]

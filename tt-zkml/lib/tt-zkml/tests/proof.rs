@@ -126,6 +126,167 @@ fn main() {
             }
         }
     }
+    // An all-zero input in front of a bias or a skip connection (a batch of blank inputs). The scaler of an all-zero tensor is the mark
+    // 2^127, which counts as the exponent 0 in the chain of exponents: on the device (where the bias is quantized and the skip
+    // connection shifted), in the host's checks of the run, and in the proof. The three must agree, or the run is refused or the witness
+    // does not match the trace. Also the layers that are all zero because their input is (their `ko` is the mark as well).
+    {
+        let no = Option::None;
+        let cases: Vec<(Vec<u32>, Vec<Activation>, Vec<bool>, Vec<Option<i32>>, u32, Dtype, u64)> = vec![
+            (vec![64, 64, 32], vec![Relu, None], vec![true, true], vec![no, no], 32, Dtype::F32, 81),
+            (vec![64, 64, 64, 32], vec![Relu, None, None], vec![false, false, true], vec![no, no, no], 32, Dtype::Bf16, 82),
+            (vec![64, 64, 64, 64], vec![Relu, Relu, None], vec![false; 3], vec![no, no, Some(0)], 32, Dtype::F32, 83),
+            (vec![64, 64, 64, 64], vec![Relu, Relu, None], vec![false; 3], vec![Some(-1), no, no], 32, Dtype::F32, 84),
+            (vec![64, 64, 64, 64, 64], vec![Gelu, None, Tanh, Softmax], vec![true, false, true, true], vec![no, Some(-1), Some(1), no], 32, Dtype::F32, 85),
+            (vec![128, 128, 128, 128], vec![Relu, Relu, None], vec![true; 3], vec![no, no, Some(0)], 128, Dtype::F32, 86),
+        ];
+        for (dims, acts, bias, skips, batch, dtype, seed) in cases {
+            for bits in [7u32, 10] {
+                let mut net = Network::with_activations(dtype, &dims, &acts, batch, seed).with_bias_and_skips(&bias, &skips, seed);
+                if bits == 10 {
+                    net = net.wide();
+                }
+                net.input.iter_mut().for_each(|v| *v = 0.0);
+                let (trace, proof) = honest_proof_of(&device, &net, false);
+                assert_eq!(proof.specs[0].kx, 127, "the input is all zero: its scaler is the mark");
+                // the exponent of the output: the host's chain is the proof's
+                assert_eq!(trace.output_exponent as i64, tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1);
+                // without a bias everything stays zero; with one the output is not zero (a softmax output never is)
+                let nonzero = proof.output.iter().any(|&v| v != 0);
+                assert_eq!(nonzero, bias.iter().any(|b| *b) || acts.last() == Some(&Softmax), "{dims:?} {bits} bits: output {:?}", &proof.output[..8]);
+                // (not `forged_traces`: with a zero input another weight of the first layer gives the same accumulators, so a proof for
+                // that model is a proof of a true statement. What must fail: a trace with another accumulator, and another bias.)
+                let mut forged = trace.clone();
+                let last = forged.layers.len() - 1;
+                forged.layers[last].acc[0] ^= 1;
+                assert!(proof::prove(&net.model, &net.input, &forged).is_err(), "a proof was generated for another accumulator");
+                if let Some(l) = bias.iter().position(|b| *b) {
+                    let mut other = net.model.clone();
+                    other.biases[l][0] += 0.5;
+                    assert!(proof::verify(&proof, &PublicInputs::new(&other, &net.input).unwrap()).is_err(), "the proof verifies against another bias");
+                    assert!(proof::prove(&other, &net.input, &trace).is_err(), "a proof was generated for another bias");
+                }
+                // and it is not a proof for an input that is not zero
+                let mut other_input = net.input.clone();
+                other_input[0] = 1.0;
+                assert!(proof::verify(&proof, &PublicInputs::new(&net.model, &other_input).unwrap()).is_err(), "the proof verifies for another input");
+                if dims.len() == 3 {
+                    forged_proofs(&net, &proof);
+                }
+                println!("all-zero input, bias {bias:?}, skips {skips:?} {dims:?} batch {batch} {dtype:?} {bits} bits: ok");
+            }
+        }
+    }
+    // All-zero WEIGHTS of a layer with a bias (the mark of the weights; the input is not zero): the output of the layer is its bias at the
+    // exponent of its input, which the device, the host and the proof must chain alike. Also behind a skip connection, and on a batch
+    // and width for which the operation uses a grid of cores.
+    {
+        let no = Option::None;
+        let cases: Vec<(Vec<u32>, Vec<Activation>, Vec<bool>, Vec<Option<i32>>, usize, u32, u64)> = vec![
+            (vec![64, 64, 32], vec![Relu, None], vec![true, true], vec![no, no], 0, 32, 91),
+            (vec![64, 64, 64, 32], vec![Relu, None, None], vec![true, true, true], vec![no, no, no], 1, 32, 92),
+            (vec![64, 64, 64, 64], vec![Relu, Relu, None], vec![false, true, false], vec![no, Some(0), no], 1, 32, 93),
+            (vec![64, 64, 64, 64], vec![None, Gelu, Softmax], vec![true, true, true], vec![no, no, no], 0, 32, 94),
+            (vec![128, 128, 128, 128], vec![Relu, Relu, None], vec![true; 3], vec![no, Some(0), no], 1, 128, 95),
+        ];
+        for (dims, acts, bias, skips, zeroed, batch, seed) in cases {
+            for bits in [7u32, 10] {
+                let mut net = Network::with_activations(Dtype::F32, &dims, &acts, batch, seed).with_bias_and_skips(&bias, &skips, seed);
+                if bits == 10 {
+                    net = net.wide();
+                }
+                net.model.weights.iter_mut().flatten().for_each(|v| *v *= 0.25);
+                net.model.weights[zeroed].iter_mut().for_each(|v| *v = 0.0);
+                let (trace, proof) = honest_proof_of(&device, &net, false);
+                assert_eq!(proof.specs[zeroed].kw, 127, "the weights of layer {zeroed} are all zero: their scaler is the mark");
+                assert_eq!(trace.output_exponent as i64, tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1);
+                assert!(proof.output.iter().any(|&v| v != 0));
+                let mut other = net.model.clone();
+                other.biases[zeroed][0] += 0.5;
+                assert!(proof::verify(&proof, &PublicInputs::new(&other, &net.input).unwrap()).is_err(), "the proof verifies against another bias");
+                assert!(proof::prove(&other, &net.input, &trace).is_err(), "a proof was generated for another bias");
+                println!("all-zero weights of layer {zeroed}, bias {bias:?}, skips {skips:?} {dims:?} batch {batch} {bits} bits: ok");
+            }
+        }
+    }
+    // A skip connection whose source is FINER than the accumulator (a negative shift: large weights make the accumulator coarse): the
+    // device adds the rounded activations, RNE(a / 2^s), and the proof is of that rounding. The same run was refused until round 13.
+    // Weights scaled so that the shift is about -1, -3, -7 and far below -11 (where everything rounds to 0); the input of the network
+    // and an earlier layer as the source; with a bias; on a batch and width for which the operation uses a grid.
+    {
+        let no = Option::None;
+        let cases: Vec<(Vec<u32>, Vec<Activation>, Vec<bool>, Vec<Option<i32>>, Vec<f32>, u32, Dtype, u64)> = vec![
+            (vec![64, 64], vec![None], vec![false], vec![Some(-1)], vec![256.0], 32, Dtype::F32, 101),
+            (vec![64, 64], vec![Relu], vec![true], vec![Some(-1)], vec![1024.0], 32, Dtype::F32, 102),
+            (vec![64, 64], vec![None], vec![true], vec![Some(-1)], vec![16384.0], 32, Dtype::Bf16, 103),
+            (vec![64, 64], vec![None], vec![false], vec![Some(-1)], vec![4194304.0], 32, Dtype::F32, 104),
+            (vec![64, 64, 64, 64], vec![Relu, Relu, None], vec![true, false, true], vec![no, no, Some(0)], vec![1.0, 1.0, 2048.0], 32, Dtype::F32, 105),
+            (vec![64, 64, 64, 32], vec![None, Gelu, Softmax], vec![true, true, true], vec![Some(-1), no, no], vec![512.0, 1.0, 1.0], 32, Dtype::F32, 106),
+            (vec![128, 128, 128], vec![Relu, None], vec![true, true], vec![Some(-1), Some(0)], vec![1024.0, 4096.0], 128, Dtype::F32, 107),
+        ];
+        for (dims, acts, bias, skips, scale, batch, dtype, seed) in cases {
+            for bits in [7u32, 10] {
+                let mut net = Network::with_activations(dtype, &dims, &acts, batch, seed).with_bias_and_skips(&bias, &skips, seed);
+                if bits == 10 {
+                    net = net.wide();
+                }
+                for (w, f) in net.model.weights.iter_mut().zip(&scale) {
+                    w.iter_mut().for_each(|v| *v *= f);
+                }
+                let (trace, proof) = honest_proof_of(&device, &net, false);
+                let shifts: Vec<i64> = (0..proof.specs.len()).filter_map(|l| tt_zkml::air::spec::skip_shift(&proof.specs, l)).collect();
+                assert!(shifts.iter().any(|d| *d < 0), "{dims:?} {bits} bits: no negative shift ({shifts:?}): nothing is rounded");
+                assert_eq!(trace.output_exponent as i64, tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1);
+                forged_traces(&net, &trace);
+                if dims.len() == 3 {
+                    forged_proofs(&net, &proof); // (the helper edits the statement of two layers)
+                }
+                // another output is refused
+                let mut other = proof.clone();
+                other.output[0] += if other.output[0] > 0 { -1 } else { 1 };
+                assert!(proof::verify(&other, &net.public()).is_err(), "another output verifies");
+                // not a proof of the same weights without the skip connection
+                let mut plain = net.model.clone();
+                plain.layers.iter_mut().for_each(|l| l.skip_from = no);
+                assert!(proof::verify(&proof, &PublicInputs::new(&plain, &net.input).unwrap()).is_err(), "the proof verifies against the model without the skip connection");
+                println!("skip connection finer than the accumulator, shifts {shifts:?} {dims:?} batch {batch} {dtype:?} {bits} bits: ok");
+            }
+        }
+    }
+    // A skip connection from a source that the run marks as all zero has the shift 0, whatever the exponents are (a zero shifted by
+    // anything is zero): a network whose skip from the input needs a shift above 20 is refused by the host for an ordinary input and
+    // runs, and is proven, for a blank one. And a run whose accumulators need a requantization shift above the largest (20; 18 with
+    // 10-bit activations) is refused by the host with a message, not returned for the prover to refuse.
+    for bits in [7u32, 10] {
+        let no = Option::None;
+        let build = |scale: f32, act: Activation, skips: &[Option<i32>]| {
+            let mut net = Network::with_activations(Dtype::F32, &[64, 64, 64], &[act, None], 32, 97).with_bias_and_skips(&[false, false], skips, 97);
+            net.model.weights[1].iter_mut().for_each(|v| *v *= scale);
+            if bits == 10 { net.wide() } else { net }
+        };
+        let forward = |net: &Network| {
+            let mut model = Model::with_activation_bits(&device, &net.model.layers, net.model.dtype, net.model.activation_bits).unwrap();
+            model.load_parameters_with(&net.model.weights, &net.model.biases).unwrap();
+            model.forward(&net.input, net.batch)
+        };
+        // weights of about 2^-26: their exponent, and so the shift of a skip from the input of the network, is far above 20
+        let mut net = build(2f32.powi(-26), Relu, &[no, Some(-1)]);
+        let e = forward(&net).expect_err("a skip connection with a shift above 20 ran").to_string();
+        assert!(e.contains("skip connection") && e.contains("not supported"), "{e}");
+        net.input.iter_mut().for_each(|v| *v = 0.0);
+        let (trace, proof) = honest_proof_of(&device, &net, false);
+        assert_eq!(tt_zkml::air::spec::skip_shift(&proof.specs, 1), Some(0));
+        assert!(proof.output.iter().all(|&v| v == 0) && trace.output_values().iter().all(|&v| v == 0));
+        // a skip after a sigmoid with the largest shift: the added values alone need one bit more than the requantization has
+        // (every weight of layer 1 is 2^-14: their exponent is 20, and so is the shift after a sigmoid, whose results have the
+        // exponent 7 or 10; layer 0 is steep, so that the sigmoid reaches its largest value, which times 2^20 is beyond the range)
+        let mut net = build(1.0, Sigmoid, &[no, Some(0)]);
+        net.model.weights[0].iter_mut().for_each(|v| *v *= 8.0);
+        net.model.weights[1].iter_mut().for_each(|v| *v = 2f32.powi(-14));
+        let e = forward(&net).expect_err("a requantization shift above the largest ran without a message").to_string();
+        assert!(e.contains("requantization shift"), "{e}");
+        println!("a skip from an all-zero source, and a requantization shift above the largest, {bits} bits: ok");
+    }
     // ReLU layers whose most negative accumulator is larger in magnitude than the largest positive one: the scaler of the requantization is
     // the one of the raw accumulators (the constraints bound every raw accumulator by it), not of max(0, acc). Until 2026-12 the device used
     // max(0, acc) for a ReLU layer, and such a run could not be proven. With weights that are mostly negative the layers after the first

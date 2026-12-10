@@ -1,0 +1,32 @@
+rust	circuit: not constrained: ar + Q is its limb pair	NOT CAUGHT	-	NOT CAUGHT
+rust	circuit: not constrained: Q - ar is its limb pair	NOT CAUGHT	-	NOT CAUGHT
+rust	circuit: not constrained: the tie flag is a bit	NOT CAUGHT	-	NOT CAUGHT
+rust	circuit: not constrained: a tie has rem = +-2^(s-1)	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: not constrained: a tie has an even ar	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: not constrained: hf + Q is its limb pair	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: not constrained: no tie: 2^(s-1) - 1 + rem is its limb pair	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: not constrained: no tie: 2^(s-1) - 1 - rem is its limb pair	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: rem with half the unit (a - ar * 2^(s-1))	forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Prover("ConstraintsNotSatisfied")
+rust	circuit: the largest remainder one more (2^(s-1) instead of 2^(s-1) - 1)	a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding, forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Prover("ConstraintsNotSatisfied")
+rust	circuit: no range check of the v1 limbs	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: no range check of the v2 limbs	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: no range check of the lo limbs	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: no range check of the hi limbs	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: no range check of the hp limbs	skip_round_rows_exhaustive	-	NOT CAUGHT
+rust	circuit: the source is compared with the ROUNDED value (the activation column is free)	a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding, forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Verification("the lookups do not cancel: the tensors do not match the matmuls, the requantizations, the quantization o
+rust	circuit: the rounded value is added shifted by one bit	forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Prover("ConstraintsNotSatisfied")
+rust	prover: the floor instead of the rounding	forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[2] = -501, but q_x * q_w = -500")
+rust	prover: ties away from zero	forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[11] = 1677, but q_x * q_w = 1678")
+rust	prover: ties toward zero	forged_roundings_of_a_skip_connection_are_rejected, skip_round_rows_exhaustive, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[2] = -501, but q_x * q_w = -500")
+rust	prover: a shift above 20 is not refused	a_skip_from_an_all_zero_source_has_the_shift_zero, a_statement_with_a_shift_out_of_range_is_refused_not_clamped, unsupported_executions_are_refused	-	NOT CAUGHT
+rust	prover: a negative shift adds the activation unrounded	a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding, a_statement_with_a_shift_out_of_range_is_refused_not_clamped, forged_roundings_of_a_skip_connection_are_rejected, unsupported_executions_are_refused	-	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[0] = -5216, but q_x * q_w = -5204")
+cpp	device: ties round down (the lsb of the floor is not added)	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[2] = -500, but q_x * q_w = -501")
+cpp	device: the floor (half is not added)	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[2] = -500, but q_x * q_w = -501")
+cpp	device: the sign also on a rounded zero (minus zero)	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Error { status: 3, message: "forward: the accumulators of layer 0 are too large for this input: they need a requantiza
+cpp	device: the sign of the rounded value is dropped	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[2] = -473, but q_x * q_w = -501")
+cpp	device: 10 bits: the magnitude is not taken out of the mantissa field	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[0] = 222647, but q_x * q_w = -41513")
+cpp	device: a negative shift is sent as 0 (the old clamp: no rounding)	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[0] = -5204, but q_x * q_w = -5216")
+cpp	device: the rounding is not capped at 11 bits	-	SkipConnectionsFinerThanTheAccumulator	fails: called `Result::unwrap()` on an `Err` value: Witness("layer 0: accumulator[95] = 58466, but q_x * q_w = -7069")
+cpp	device and host: the shared function floors	-	SkipConnectionsFinerThanTheAccumulator	NOT CAUGHT
+cpp	host: a negative shift is refused again	-	NOT CAUGHT	fails: called `Result::unwrap()` on an `Err` value: Error { status: 3, message: "forward: the skip connection of layer 0 is not supported for this input: the added values
+cpp	host: a shift above 20 is not refused	-	NOT CAUGHT	fails: thread 'main' (683252) panicked at lib/tt-zkml/tests/proof.rs:274:31:

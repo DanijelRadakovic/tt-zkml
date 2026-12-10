@@ -1,0 +1,605 @@
+//! Round 10, independent review of ONE change: an all-zero tensor (mark 127 in `kx`, `kw`, `ko`) counts as the exponent 0 in the
+//! chain of exponents (`spec::chain_exponent`).
+//!
+//! Full proofs, no device. Honest witnesses from `NetworkWitness::simulate_full`; forgeries through `prove_unchecked` and by rewriting
+//! the statement (`specs`) of an honest proof.
+//!
+//! Tests whose comment starts with "FINDING" assert the CURRENT behaviour, which the reviewer considers worth a decision.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use tt_zkml::air::spec::*;
+use tt_zkml::device::{Dtype, Layer};
+use tt_zkml::proof::{self, ModelCommitment, Proof, ProveError, prove_unchecked, prove_witness};
+use tt_zkml::witness::*;
+
+const NO: Option<i32> = Option::None;
+
+fn floats(len: usize, seed: u32, lo: f32, hi: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(2654435761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            lo + ((s >> 8) as f32 / (1u32 << 24) as f32) * (hi - lo)
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct Net {
+    m: usize,
+    dims: Vec<usize>,
+    acts: Vec<Activation>,
+    skips: Vec<Option<i32>>,
+    x: Vec<f32>,
+    w: Vec<Vec<f32>>,
+    b: Vec<Vec<f32>>,
+}
+
+impl Net {
+    fn new(m: usize, dims: &[usize], acts: &[Activation], bias: &[bool], skips: &[Option<i32>], seed: u32) -> Self {
+        let layers = dims.len() - 1;
+        let x = floats(m * dims[0], seed, -1.0, 1.0);
+        let w = (0..layers).map(|l| floats(dims[l] * dims[l + 1], seed + 17 * (l as u32 + 1), -1.0, 1.0)).collect();
+        let b = (0..layers).map(|l| if bias[l] { floats(dims[l + 1], seed + 1000 + l as u32, -1.0, 1.0) } else { Vec::new() }).collect();
+        Self { m, dims: dims.to_vec(), acts: acts.to_vec(), skips: skips.to_vec(), x, w, b }
+    }
+
+    fn witness(&self, dtype: Dtype, bits: u32) -> Result<NetworkWitness, WitnessError> {
+        NetworkWitness::simulate_full(self.m, &self.dims, &self.acts, &self.x, &self.w, dtype, bits, &self.b, &self.skips)
+    }
+}
+
+/// The rule under review, written again here (not the library's function): the mark 127 is 0 in the chain.
+fn chain_ref(k: i32) -> i64 {
+    if k == 127 { 0 } else { k as i64 }
+}
+
+/// `RNE(b * 2^k)` in f64 (exact: a float times a power of two; independent of `quantize_float_bits`).
+fn rne_ref(b: f32, k: i64) -> i64 {
+    (b as f64 * 2f64.powi(k as i32)).round_ties_even() as i64
+}
+
+/// Everything that is derived from the exponents of an honest witness, recomputed from the definition with `chain_ref`: the exponent of
+/// every layer (its table), of every accumulator (the bias), the shift of every skip connection, and the values that follow.
+fn check_against_definition(w: &NetworkWitness, what: &str) {
+    let bits = w.specs[0].bits;
+    let fixed = |a: &Activation| matches!(a, Activation::Sigmoid | Activation::Tanh | Activation::Softmax);
+    let mut e_in = chain_ref(w.specs[0].kx);
+    let mut e_outs = vec![e_in]; // index 0: the input
+    for (l, s) in w.specs.iter().enumerate() {
+        let e_acc = e_in + chain_ref(s.kw);
+        assert_eq!(acc_exponent(&w.specs, l), e_acc, "{what}: layer {l}: the exponent of the accumulator");
+        let mut acc = matmul(s.m, s.k, s.n, w.x(l), &w.q_w[l]);
+        if s.bias {
+            let bq: Vec<i64> = w.b_float[l].iter().map(|&b| rne_ref(b, e_acc)).collect();
+            assert_eq!(w.b_q[l].iter().map(|&v| v as i64).collect::<Vec<_>>(), bq, "{what}: layer {l}: the bias at 2^{e_acc}");
+            acc.iter_mut().enumerate().for_each(|(i, a)| *a += bq[i % s.n] as i32);
+        }
+        if let Some(src) = s.skip_from {
+            // (a source that is all zero by its mark is added with the shift 0: the rule of round 12, written again here)
+            let marked = if src < 0 { w.specs[0].kx == 127 } else { w.specs[src as usize].ko == 127 && !matches!(w.specs[src as usize].act, Activation::Sigmoid | Activation::Softmax) };
+            let d = if marked { 0 } else { e_acc - e_outs[(src + 1) as usize] };
+            if marked {
+                let a: &[i32] = if src < 0 { &w.q_x0 } else { &w.out[src as usize] };
+                assert!(a.iter().all(|&v| v == 0), "{what}: layer {l}: a marked source that is not zero");
+            }
+            assert_eq!(skip_shift(&w.specs, l), Some(d), "{what}: layer {l}: the shift of the skip connection");
+            assert!((0..=20).contains(&d), "{what}: layer {l}: d = {d}");
+            let a: &[i32] = if src < 0 { &w.q_x0 } else { &w.out[src as usize] };
+            acc.iter_mut().zip(a).for_each(|(acc, a)| *acc += a << d);
+        }
+        assert_eq!(w.acc[l], acc, "{what}: layer {l}: the accumulators");
+        assert_eq!(s.ko == 127, acc.iter().all(|&a| a == 0), "{what}: layer {l}: ko is the mark exactly for zero accumulators");
+        let e = e_acc + chain_ref(s.ko);
+        assert_eq!(exponents(&w.specs)[l].0, e, "{what}: layer {l}: the exponent of the requantized values");
+        let pre: Vec<i32> = acc.iter().map(|&a| activate(a, s)).collect();
+        assert_eq!(w.out[l], s.act.apply_layer_bits(e, s.n, &pre, bits), "{what}: layer {l}: the output at the table of e = {e}");
+        e_in = if fixed(&s.act) { bits as i64 } else { e };
+        assert_eq!(exponents(&w.specs)[l].1, e_in, "{what}: layer {l}: the exponent of the output");
+        e_outs.push(e_in);
+    }
+}
+
+/// Simulates, checks against the definition, proves and verifies; one wrong output value is refused.
+fn proven(net: &Net, dtype: Dtype, bits: u32, what: &str) -> NetworkWitness {
+    let w = net.witness(dtype, bits).unwrap_or_else(|e| panic!("COMPLETENESS: {what}: no witness: {e}"));
+    w.check().unwrap_or_else(|e| panic!("COMPLETENESS: {what}: the witness fails its check: {e}"));
+    check_against_definition(&w, what);
+    let proof = prove_witness(&w).unwrap_or_else(|e| panic!("COMPLETENESS: {what}: no proof: {e}"));
+    let public = w.public_inputs();
+    proof::verify(&proof, &public).unwrap_or_else(|e| panic!("COMPLETENESS: {what}: the honest proof is refused: {e}"));
+    let mut forged = proof.clone();
+    let q = w.specs[0].qmax();
+    forged.output[0] = if forged.output[0] < q { forged.output[0] + 1 } else { forged.output[0] - 1 };
+    assert!(proof::verify(&forged, &public).is_err(), "SOUNDNESS BUG: {what}: another output is accepted");
+    w
+}
+
+/// The witness an honest prover would compute from the (forged) exponents and quantized tensors of `w`, from layer 0 on. `force_ko`:
+/// the requantization exponent of one layer is claimed instead of chosen.
+fn rebuild(w: &mut NetworkWitness, force_ko: Option<(usize, i32)>) {
+    let bits = w.specs[0].bits;
+    for l in 0..w.specs.len() {
+        if w.specs[l].bias {
+            let k = acc_exponent(&w.specs, l);
+            w.b_q[l] = w.b_float[l].iter().map(|v| quantize_float_bits(v.to_bits(), k).unwrap_or(0)).collect();
+        }
+        let sources: Vec<Vec<i32>> = std::iter::once(w.q_x0.clone()).chain(w.out.iter().cloned()).collect();
+        let refs: Vec<&[i32]> = sources.iter().map(|s| s.as_slice()).collect();
+        let acc = accumulate(&w.specs, l, refs[l], &w.q_w[l], &w.b_q[l], &refs);
+        w.specs[l].ko = match force_ko {
+            Some((fl, ko)) if fl == l => ko,
+            _ => choose_ko_for(&acc, bits),
+        };
+        let spec = w.specs[l];
+        w.pre[l] = acc.iter().map(|&a| activate(a, &spec)).collect();
+        w.out[l] = spec.act.apply_layer_bits(exponents(&w.specs)[l].0, spec.n, &w.pre[l], bits);
+        w.acc[l] = acc;
+    }
+}
+
+/// A forgery must not verify. Returns whether a proof was produced at all (a forgery that breaks a row constraint stops in the prover).
+fn refused(forged: Result<Proof, ProveError>, public: &PublicInputs, what: &str) -> bool {
+    match forged {
+        Err(ProveError::Prover(e)) => {
+            assert!(e.contains("ConstraintsNotSatisfied"), "{what}: {e}");
+            false
+        }
+        Err(e) => panic!("{what}: refused for another reason ({e}): the test would be vacuous"),
+        Ok(p) => {
+            match catch_unwind(AssertUnwindSafe(|| proof::verify(&p, public))) {
+                Err(_) => panic!("ROBUSTNESS BUG: the verifier panics on {what}"),
+                Ok(r) => assert!(r.is_err(), "SOUNDNESS BUG: the verifier accepted {what}"),
+            }
+            true
+        }
+    }
+}
+
+/// Every rewrite of one exponent of an honest proof is refused, without a panic. Returns the number of rewrites tried.
+fn every_other_exponent_is_refused(proof: &Proof, public: &PublicInputs, what: &str) -> usize {
+    let candidates = [-122, -20, -1, 0, 1, 6, 7, 9, 10, 40, 41, 100, 126, 127, 128, 254, i32::MAX];
+    let mut tried = 0;
+    let mut one = |p: Proof, name: String| {
+        match catch_unwind(AssertUnwindSafe(|| proof::verify(&p, public))) {
+            Err(_) => panic!("ROBUSTNESS BUG: {what}: the verifier panics on {name}"),
+            Ok(r) => assert!(r.is_err(), "SOUNDNESS BUG: {what}: the verifier accepts the statement with {name}"),
+        }
+        tried += 1;
+    };
+    for &c in &candidates {
+        if c != proof.specs[0].kx {
+            let mut p = proof.clone();
+            p.specs.iter_mut().for_each(|s| s.kx = c);
+            one(p, format!("kx = {c} (was {})", proof.specs[0].kx));
+        }
+        for l in 0..proof.specs.len() {
+            if c != proof.specs[l].kw {
+                let mut p = proof.clone();
+                p.specs[l].kw = c;
+                one(p, format!("kw[{l}] = {c} (was {})", proof.specs[l].kw));
+            }
+            if c != proof.specs[l].ko {
+                let mut p = proof.clone();
+                p.specs[l].ko = c;
+                one(p, format!("ko[{l}] = {c} (was {})", proof.specs[l].ko));
+            }
+        }
+    }
+    tried
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// The statement: which exponents are a statement at all
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+/// The mark has ONE spelling for each of the three exponents: `validate` refuses `kx`, `kw` above 127 and `ko` in 41 ..= 126 and above
+/// 127, so `chain_exponent` maps nothing but 127 to 0 on a statement that reaches the constraints (its `>= 127` is never more than
+/// `== 127` there).
+#[test]
+fn the_mark_has_one_spelling() {
+    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1) };
+    assert!(validate(&[spec(127, 127, 127)]).is_ok());
+    assert!(validate_exponents(&[spec(127, 127, 127)]).is_ok());
+    assert_eq!((acc_exponent(&[spec(127, 127, 127)], 0), skip_shift(&[spec(127, 127, 127)], 0), exponents(&[spec(127, 127, 127)])), (0, Some(0), vec![(0, 0)]));
+    for k in (128..300).chain([i32::MAX]) {
+        assert!(validate(&[spec(-3, k, 5)]).is_err(), "kw = {k}");
+        assert!(validate(&[spec(-3, 5, k)]).is_err(), "kx = {k}");
+        assert!(validate(&[spec(k, 5, 5)]).is_err(), "ko = {k}");
+    }
+    for ko in 7..127 {
+        assert!(validate(&[spec(ko, 5, 5)]).is_err(), "ko = {ko}");
+    }
+    for ko in 10..127 {
+        assert!(validate(&[LayerSpec { bits: 10, ..spec(ko, 5, 5) }]).is_err(), "wide ko = {ko}");
+    }
+    // 126 is a real exponent: it stays one in the chain (and, with the weights at 6, puts a bias out of its range: refused, no panic)
+    assert_eq!(acc_exponent(&[spec(-3, 6, 126)], 0), 132);
+    assert!(validate_exponents(&[spec(-3, 6, 126)]).is_err());
+    // the functions of the chain take any statement without a panic (a proof's `dequantized_output` calls them before any validation)
+    let wild = [spec(i32::MAX, i32::MIN, i32::MAX), spec(i32::MIN, i32::MAX, i32::MIN)];
+    let _ = (exponents(&wild), acc_exponent(&wild, 1), skip_shift(&wild, 1), validate_exponents(&wild));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Completeness: zero tensors in front of a bias, a skip connection, a table
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+fn all_acts() -> Vec<Activation> {
+    use Activation::*;
+    vec![None, Relu, Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.125), Softmax]
+}
+
+/// All-zero WEIGHTS on a layer with a bias (`kw = 127` with a real `ko`: the accumulator is the bias, at the exponent of the layer's
+/// input), under every activation, then a layer with a bias, then a layer that adds the output of the first one. 7 and 10 bits, fp32 and
+/// bf16. The existing tests have `kw = 127` only without a bias or a skip connection behind it.
+#[test]
+fn zero_weights_with_a_bias_under_every_activation_are_proven() {
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for dtype in [Dtype::F32, Dtype::Bf16] {
+            for act in all_acts() {
+                let what = format!("zero weights + bias, {act:?}, {bits} bits, {dtype:?}");
+                let mut net = Net::new(2, &[4, 4, 4, 4], &[act, Activation::None, Activation::None], &[true, true, false], &[NO, NO, Some(0)], 31);
+                net.w[0].iter_mut().for_each(|v| *v = 0.0);
+                let w = proven(&net, dtype, bits, &what);
+                assert_eq!(w.specs[0].kw, 127, "{what}");
+                assert!(w.specs[0].kx < 127 && w.specs[0].ko < 41, "{what}: the input and the accumulators are not zero");
+                assert_eq!(acc_exponent(&w.specs, 0), w.specs[0].kx as i64, "{what}");
+                assert!(w.output().iter().any(|&v| v != 0), "{what}");
+            }
+        }
+    }
+}
+
+/// An all-zero INPUT through a layer without a bias (an all-zero layer: `kx = 127`, `ko = 127`) under every activation, then a layer
+/// with a bias and the same activation (its table is selected by the chain), then a layer that adds the output of the all-zero layer.
+#[test]
+fn an_all_zero_layer_under_every_activation_then_a_bias_is_proven() {
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for act in all_acts() {
+            let what = format!("zero input, {act:?}, {bits} bits");
+            let mut net = Net::new(2, &[4, 4, 4, 4], &[act, act, Activation::None], &[false, true, false], &[NO, NO, Some(0)], 37);
+            net.x.iter_mut().for_each(|v| *v = 0.0);
+            let w = proven(&net, Dtype::F32, bits, &what);
+            assert_eq!((w.specs[0].kx, w.specs[0].ko), (127, 127), "{what}");
+            assert!(w.specs[0].kw < 127 && w.specs[1].ko < 41, "{what}");
+            // the source of the skip connection is all zero, or the constant of a sigmoid / a softmax at zero
+            assert!(w.out[0].iter().all(|&v| v == w.out[0][0]), "{what}");
+            assert!(w.output().iter().any(|&v| v != 0), "{what}");
+        }
+    }
+}
+
+/// `ko = 127` ALONE (input and weights are not zero, the accumulators cancel), then a bias and a skip connection from the all-zero
+/// layer and from the input; and all three marks at once in front of a bias.
+#[test]
+fn accumulators_that_cancel_and_all_three_marks_are_proven() {
+    use Activation::*;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for act in [None, Swish, Tanh] {
+            let what = format!("cancelling accumulators, {act:?}, {bits} bits");
+            let mut net = Net::new(2, &[4, 4, 4, 4], &[act, None, None], &[false, true, true], &[NO, Some(-1), Some(0)], 41);
+            net.x = vec![1.0, -1.0, 0.5, -0.5, 0.25, -0.25, 1.0, -1.0];
+            net.w[0] = vec![0.75; 16]; // every column the same: x @ w = (sum of the row of x) * 0.75 = 0
+            let w = proven(&net, Dtype::F32, bits, &what);
+            assert_eq!(w.specs[0].ko, 127, "{what}");
+            assert!(w.specs[0].kx < 127 && w.specs[0].kw < 127, "{what}");
+        }
+        // zero input, zero weights everywhere, a bias on the last layer only: kx, every kw and the first two ko are the mark
+        let mut net = Net::new(3, &[4, 4, 4, 3], &[Relu, Gelu, None], &[false, false, true], &[Some(-1), NO, NO], 43);
+        net.x.iter_mut().for_each(|v| *v = 0.0);
+        net.w.iter_mut().for_each(|w| w.iter_mut().for_each(|v| *v = 0.0));
+        let w = proven(&net, Dtype::F32, bits, "all marks");
+        assert!(w.specs.iter().all(|s| s.kx == 127 && s.kw == 127) && w.specs[0].ko == 127 && w.specs[1].ko == 127 && w.specs[2].ko < 41);
+        assert_eq!(acc_exponent(&w.specs, 2), 0);
+        assert_eq!(w.b_q[2], net.b[2].iter().map(|&b| rne_ref(b, 0) as i32).collect::<Vec<_>>(), "the bias in units of 1");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Soundness: the mark is proven, also next to a bias and a skip connection; a statement has one reading
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+/// The chain value of the mark, 0, is also a real exponent. A statement with a zero tensor and the same statement with the exponent 0
+/// written instead of the mark have the SAME derived constants (bias exponents, skip shifts, tables), so nothing of the change tells
+/// them apart: only the zero mode of the tensor / the requantization and the "largest element" rows do. Both directions, for each of
+/// `kx`, `kw`, `ko`, in networks with a bias and a skip connection on the layers concerned: by rewriting the statement of an honest
+/// proof, and by proving again as the liar would.
+#[test]
+fn the_mark_and_the_exponent_zero_are_not_interchangeable() {
+    use Activation::*;
+    let mut tried = 0;
+    let mut proofs = 0;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        // ---- the mark claimed as 0 ----
+        // kx = 127 (zero input), bias and skip from the input on layer 0
+        let mut zx = Net::new(2, &[4, 4, 3], &[None, Relu], &[true, true], &[Some(-1), NO], 51);
+        zx.x.iter_mut().for_each(|v| *v = 0.0);
+        // kw = 127 on a layer with a bias and a skip connection
+        let mut zw = Net::new(2, &[4, 4, 3], &[None, Relu], &[true, true], &[Some(-1), NO], 52);
+        zw.w[0].iter_mut().for_each(|v| *v = 0.0);
+        // ko = 127 on a layer with a bias (a zero bias) and a skip connection from a zero input
+        let mut zo = Net::new(2, &[4, 4, 3], &[None, Relu], &[true, true], &[Some(-1), NO], 53);
+        zo.x.iter_mut().for_each(|v| *v = 0.0);
+        zo.b[0].iter_mut().for_each(|v| *v = 0.0);
+        for (name, net) in [("zero input", &zx), ("zero weights", &zw), ("zero accumulators", &zo)] {
+            let what = format!("{name}, {bits} bits");
+            let w = proven(net, Dtype::F32, bits, &what);
+            let public = w.public_inputs();
+            let proof = prove_witness(&w).unwrap();
+            tried += every_other_exponent_is_refused(&proof, &public, &what);
+            // proving again with the mark written as 0 (every derived constant is the same; the values are the same)
+            let marks: Vec<(usize, u8)> = (0..w.specs.len())
+                .flat_map(|l| [(l, 0u8), (l, 1), (l, 2)])
+                .filter(|&(l, f)| [w.specs[l].kx, w.specs[l].kw, w.specs[l].ko][f as usize] == 127 && (f != 0 || l == 0))
+                .collect();
+            assert!(!marks.is_empty());
+            for (l, f) in marks {
+                let mut liar = w.clone();
+                match f {
+                    0 => liar.specs.iter_mut().for_each(|s| s.kx = 0),
+                    1 => liar.specs[l].kw = 0,
+                    _ => liar.specs[l].ko = 0,
+                }
+                assert_eq!(exponents(&liar.specs), exponents(&w.specs), "the chain does not tell the two statements apart");
+                let field = ["kx", "kw", "ko"][f as usize];
+                proofs += refused(prove_unchecked(&liar), &public, &format!("{what}: {field}[{l}] = 0 for an all-zero tensor")) as usize;
+            }
+        }
+        // ---- the exponent 0 claimed as the mark ----
+        // kx = 0 (largest input 100; with 10 bits 800), kw = 0 (largest weight 100), and ko = 0 on layer 0 for the third network
+        let big = if bits == BITS_WIDE { 800.0 } else { 100.0 };
+        let mut rx = Net::new(2, &[4, 4, 3], &[None, Relu], &[true, true], &[Some(-1), NO], 54);
+        rx.x.iter_mut().for_each(|v| *v *= big);
+        rx.x[0] = big;
+        let mut rw = Net::new(2, &[4, 4, 3], &[None, Relu], &[true, true], &[Some(-1), NO], 55);
+        rw.w[0].iter_mut().for_each(|v| *v *= 100.0);
+        rw.w[0][0] = 100.0;
+        // (x = [1, 0] is [64, 0] or [512, 0]; the weights [1/64, 1] are [1, 64]: the accumulator is 64 or 512, the largest that needs no shift)
+        let ro = Net {
+            m: 1,
+            dims: vec![2, 1, 1],
+            acts: vec![None, None],
+            skips: vec![NO, NO],
+            x: vec![1.0, 0.0],
+            w: vec![vec![1.0 / 64.0, 1.0], vec![0.5]],
+            b: vec![vec![], vec![0.25]],
+        };
+        for (name, net, f) in [("kx = 0", &rx, 0u8), ("kw = 0", &rw, 1), ("ko = 0", &ro, 2)] {
+            let what = format!("{name}, {bits} bits");
+            let w = proven(net, Dtype::F32, bits, &what);
+            let s0 = w.specs[0];
+            assert_eq!([s0.kx, s0.kw, s0.ko][f as usize], 0, "{what}: the tensor has the real exponent 0");
+            let public = w.public_inputs();
+            let proof = prove_witness(&w).unwrap();
+            tried += every_other_exponent_is_refused(&proof, &public, &what);
+            // the liar: the mark in the statement; (a) the true values, (b) zeros where the mark says zero and an honest rest,
+            // (c) for kx and kw also the floats zeroed (a correct proof of ANOTHER input or model)
+            let claim = |liar: &mut NetworkWitness| match f {
+                0 => liar.specs.iter_mut().for_each(|s| s.kx = 127),
+                1 => liar.specs[0].kw = 127,
+                _ => liar.specs[0].ko = 127,
+            };
+            let mut a = w.clone();
+            claim(&mut a);
+            proofs += refused(prove_unchecked(&a), &public, &format!("{what}: the mark for a tensor that is not zero (a)")) as usize;
+            let mut b = w.clone();
+            claim(&mut b);
+            match f {
+                0 => b.q_x0.iter_mut().for_each(|v| *v = 0),
+                1 => b.q_w[0].iter_mut().for_each(|v| *v = 0),
+                _ => {}
+            }
+            rebuild(&mut b, (f == 2).then_some((0, 127)));
+            assert_ne!(b.output(), w.output(), "{what}: the lie changes the output");
+            proofs += refused(prove_unchecked(&b), &public, &format!("{what}: the mark for a tensor that is not zero (b)")) as usize;
+            if f == 2 {
+                // the accumulators written as zero too: the requantization is content, the matmul is not
+                let mut c = b.clone();
+                c.acc[0].iter_mut().for_each(|v| *v = 0);
+                proofs += refused(prove_unchecked(&c), &public, &format!("{what}: zero accumulators claimed (c)")) as usize;
+            } else {
+                let mut c = b.clone();
+                if f == 0 {
+                    c.x0_float.iter_mut().for_each(|v| *v = 0.0);
+                } else {
+                    c.w_float[0].iter_mut().for_each(|v| *v = 0.0);
+                }
+                let p = prove_unchecked(&c).expect("an honest proof of another statement");
+                proof::verify(&p, &c.public_inputs()).expect("control: it verifies for the zeroed input / model");
+                proofs += refused(Ok(p), &public, &format!("{what}: a proof for the zeroed tensor (c)")) as usize;
+            }
+        }
+    }
+    println!("{tried} rewritten statements refused; {proofs} forged proofs reached the verifier and were refused");
+    assert!(proofs >= 4, "too few forgeries reached the verifier: {proofs}");
+}
+
+/// `ko = 127` on a layer whose input or weights are all zero but which has a BIAS (or a skip connection): the accumulators are not
+/// zero any more, and the mark must not be accepted for them (the output would be forced to zero).
+#[test]
+fn the_requantization_mark_is_refused_when_a_bias_or_a_skip_makes_the_accumulator_non_zero() {
+    use Activation::*;
+    let mut reached = 0;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        // zero weights + bias; zero input + bias; zero weights + skip from the input
+        let mut a = Net::new(2, &[4, 4, 3], &[None, None], &[true, false], &[NO, NO], 61);
+        a.w[0].iter_mut().for_each(|v| *v = 0.0);
+        let mut b = Net::new(2, &[4, 4, 3], &[Relu, None], &[true, false], &[NO, NO], 62);
+        b.x.iter_mut().for_each(|v| *v = 0.0);
+        let mut c = Net::new(2, &[4, 4, 3], &[None, None], &[false, false], &[Some(-1), NO], 63);
+        c.w[0].iter_mut().for_each(|v| *v = 0.0);
+        for (name, net) in [("zero weights + bias", &a), ("zero input + bias", &b), ("zero weights + skip", &c)] {
+            let what = format!("{name}, {bits} bits");
+            let w = proven(net, Dtype::F32, bits, &what);
+            assert!(w.specs[0].ko < 41 && w.acc[0].iter().any(|&v| v != 0), "{what}: the accumulators are not zero");
+            let public = w.public_inputs();
+            // the statement alone
+            let mut p = prove_witness(&w).unwrap();
+            p.specs[0].ko = 127;
+            assert!(proof::verify(&p, &public).is_err(), "SOUNDNESS BUG: {what}: ko = 127 accepted");
+            // the liar's witness: ko = 127, outputs zero, the rest honest; with the true accumulators, and with zero accumulators
+            let mut liar = w.clone();
+            rebuild(&mut liar, Some((0, 127)));
+            assert!(liar.out[0].iter().all(|&v| v == 0));
+            reached += refused(prove_unchecked(&liar), &public, &format!("{what}: ko = 127 with the true accumulators")) as usize;
+            let mut liar2 = liar.clone();
+            liar2.acc[0].iter_mut().for_each(|v| *v = 0);
+            reached += refused(prove_unchecked(&liar2), &public, &format!("{what}: ko = 127 with zero accumulators")) as usize;
+            // and with the bias dropped from the witness as well
+            if w.specs[0].bias {
+                let mut liar3 = liar2.clone();
+                liar3.b_q[0].iter_mut().for_each(|v| *v = 0);
+                reached += refused(prove_unchecked(&liar3), &public, &format!("{what}: ko = 127, no bias added")) as usize;
+            }
+        }
+    }
+    println!("{reached} forged proofs reached the verifier");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Limits (current behaviour)
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+/// FINDING (info, limit; not new): a tensor of tiny NON-zero floats (largest below `127 * 2^-127`) has the capped exponent 127 on the
+/// device and in `pot_exponent`, which is the mark. It was not provable before and is not now (the zero mode needs every float to be
+/// zero). What the change adds: the device and its host now count such a tensor as exponent 0 in the chain while they quantize it at
+/// `2^127` (before, 127 was a true exponent of it), so the `output_exponent` of such a run is 127 off. Refused by prover and verifier.
+#[test]
+fn finding_tiny_non_zero_tensors_carry_the_mark_and_are_refused() {
+    let tiny = 2f32.powi(-125);
+    assert_eq!(pot_exponent(tiny), 127);
+    let x = vec![1.0f32, -0.5, 0.25, 1.0];
+    let w0 = vec![tiny, -tiny, tiny, tiny];
+    let honest = NetworkWitness::simulate_full(2, &[2, 2], &[Activation::None], &x, &[w0.clone()], Dtype::F32, BITS_NARROW, &[vec![0.5, 0.25]], &[NO]).unwrap();
+    assert_eq!(honest.specs[0].kw, 127);
+    assert!(honest.q_w[0].iter().all(|&q| q.abs() == 4), "the device's values: tiny * 2^127 = 4, not 0");
+    // the chain says 0 for the weights although they were quantized at 2^127: the accumulator is NOT at the exponent `acc_exponent`
+    assert_eq!(acc_exponent(&honest.specs, 0), honest.specs[0].kx as i64);
+    assert!(honest.check().is_err());
+    assert!(prove_witness(&honest).is_err());
+    assert!(prove_unchecked(&honest).is_err());
+    // the verifier's side cannot even commit to such a model
+    let layer = Layer { in_features: 2, out_features: 2, activation: Activation::None, bias: true, skip_from: NO };
+    assert!(ModelCommitment::from_floats_full(Dtype::F32, vec![layer], &[w0.clone()], &[vec![0.5, 0.25]], BITS_NARROW).is_err());
+    // bf16 rounds nothing of this size to zero either (2^-125 is a bf16 value)
+    let bf = NetworkWitness::simulate_full(2, &[2, 2], &[Activation::None], &x, &[w0], Dtype::Bf16, BITS_NARROW, &[vec![0.5, 0.25]], &[NO]).unwrap();
+    assert!(bf.check().is_err());
+}
+
+/// Z1, FIXED: a skip connection that adds a tensor the statement marks as all zero has the shift 0 (`source_is_zero`): `0 * 2^d` is the
+/// same for every `d`. Before, its shift was held to `0 ..= 20` like any other, and a network that is proven for an ordinary input
+/// (`d = 12` here) was refused for the blank input (`d = 21`: the chain of the blank input has no `kx` to subtract).
+#[test]
+fn a_skip_from_an_all_zero_source_has_the_shift_zero() {
+    use Activation::*;
+    let mut seen = 0;
+    for j in 0..24 {
+        let mut net = Net::new(2, &[4, 4, 4], &[None, None], &[true, false], &[NO, Some(-1)], 71);
+        net.w[1].iter_mut().for_each(|v| *v *= 2f32.powi(-j));
+        let ordinary = net.witness(Dtype::F32, BITS_NARROW);
+        let mut blank = net.clone();
+        blank.x.iter_mut().for_each(|v| *v = 0.0);
+        // the blank input is a supported execution whatever the exponents are, and the shift of its skip connection is 0
+        let w = blank.witness(Dtype::F32, BITS_NARROW).unwrap_or_else(|e| panic!("weights 2^-{j}: the blank input is refused: {e}"));
+        assert!(source_is_zero(&w.specs, -1));
+        assert_eq!(skip_shift(&w.specs, 1), Some(0));
+        if j % 6 == 0 || ordinary.is_err() {
+            let proof = prove_witness(&w).unwrap();
+            proof::verify(&proof, &w.public_inputs()).unwrap();
+            let mut forged = proof.clone();
+            forged.output[0] += 1;
+            assert!(proof::verify(&forged, &w.public_inputs()).is_err());
+        }
+        // the ordinary input keeps its rule: a shift outside 0 ..= 20 is refused
+        match &ordinary {
+            Ok(o) => assert!((0..=20).contains(&skip_shift(&o.specs, 1).unwrap())),
+            Err(e) => {
+                assert!(e.to_string().contains("would be shifted by"), "{e}");
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0, "no network whose ordinary input is refused for its shift: the test does not show the difference");
+    // a layer as the source: all zero by its mark under an activation that keeps 0 (tanh), not under a sigmoid (1/2: a real tensor)
+    for (act, zero) in [(Tanh, true), (Relu, true), (Gelu, true), (Sigmoid, false)] {
+        let mut net = Net::new(2, &[4, 4, 4, 4], &[act, None, None], &[false, false, false], &[NO, NO, Some(0)], 72);
+        net.x.iter_mut().for_each(|v| *v = 0.0);
+        net.w[2].iter_mut().for_each(|v| *v *= 2f32.powi(-20));
+        match net.witness(Dtype::F32, BITS_NARROW) {
+            Ok(w) => {
+                assert_eq!((source_is_zero(&w.specs, 0), skip_shift(&w.specs, 2) == Some(0)), (zero, zero), "{act:?}");
+                proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).unwrap();
+            }
+            Err(e) => assert!(!zero && e.to_string().contains("would be shifted by"), "{act:?}: {e}"),
+        }
+    }
+}
+
+/// A statement cannot claim the mark of a source to get the shift 0 for a source that is not zero: the mark is proven. The honest
+/// proof of an ordinary input, its statement rewritten to the blank input's exponent, is refused.
+#[test]
+fn the_mark_of_a_source_cannot_be_claimed_for_the_shift() {
+    use Activation::*;
+    let net = Net::new(2, &[4, 4, 4], &[None, None], &[true, false], &[NO, Some(-1)], 71);
+    let w = net.witness(Dtype::F32, BITS_NARROW).unwrap();
+    let public = w.public_inputs();
+    let proof = prove_witness(&w).unwrap();
+    proof::verify(&proof, &public).unwrap();
+    let mut claimed = proof.clone();
+    claimed.specs.iter_mut().for_each(|s| s.kx = 127);
+    assert!(source_is_zero(&claimed.specs, -1));
+    assert!(proof::verify(&claimed, &public).is_err(), "SOUNDNESS: the mark of the input was claimed for an input that is not zero");
+    // and a witness that lies the same way has no proof that verifies
+    let mut liar = w.clone();
+    liar.specs.iter_mut().for_each(|s| s.kx = 127);
+    if let Ok(p) = prove_unchecked(&liar) {
+        assert!(proof::verify(&p, &public).is_err(), "SOUNDNESS: a proof with the claimed mark verifies");
+    }
+}
+
+/// FINDING (info, accuracy of the DEFINITION, not soundness): after an all-zero input the bias of the first layer is quantized at
+/// `2^kw` alone (the input contributes the exponent 0). With weights of magnitude 100 (`kw = 0`) the unit of the bias is 1: a bias of
+/// 0.4 is proven as 0 and the proven output of the blank input is all zero, where the network's own answer is 0.4. With an ordinary
+/// input (`kx = 7`) the same bias is 51 / 128.
+#[test]
+fn finding_the_bias_after_an_all_zero_input_has_the_resolution_of_the_weights_alone() {
+    let (m, k, n) = (2usize, 4usize, 3usize);
+    let mut w0 = floats(k * n, 81, -100.0, 100.0);
+    w0[0] = 100.0;
+    let b = vec![0.4f32, -0.4, 0.3];
+    let run = |x: &[f32]| NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], x, &[w0.clone()], Dtype::F32, BITS_NARROW, &[b.clone()], &[NO]).unwrap();
+    let blank = run(&vec![0.0; m * k]);
+    assert_eq!((blank.specs[0].kx, blank.specs[0].kw, blank.specs[0].ko), (127, 0, 127));
+    assert_eq!(blank.b_q[0], vec![0, 0, 0]);
+    assert!(blank.output().iter().all(|&v| v == 0));
+    proof::verify(&prove_witness(&blank).unwrap(), &blank.public_inputs()).unwrap();
+    let ordinary = run(&floats(m * k, 82, -1.0, 1.0));
+    assert_eq!((ordinary.specs[0].kx, ordinary.specs[0].kw), (7, 0));
+    assert_eq!(ordinary.b_q[0], vec![51, -51, 38]);
+}
+
+/// Z3 (it was refused between rounds 10 and 13): a statement that the OLD rule proved and the rule of the zero tensors refused. Layer 0 has non-zero input and weights and
+/// accumulators that cancel (`ko = 127` alone); layer 1 adds the input of the network. With weights of magnitude 2^54 and 2^66 the old
+/// chain gave `d = kw0 + 127 + kw1 = 19`; the new one gives `d = kw0 + kw1 = -108`. (Such weights are not a network anyone runs; the
+/// case shows that "only statements with a zero tensor change, and they only gain" is not exact: the mark used to stand for +127.)
+#[test]
+fn a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding() {
+    let x = vec![1.0f32, -1.0];
+    let w0 = vec![2f32.powi(54); 4]; // [2, 2]: both outputs are (1 - 1) * 2^54 = 0
+    let w1 = vec![2f32.powi(66), 2f32.powi(65), -(2f32.powi(66)), 2f32.powi(64)];
+    let acts = [Activation::None, Activation::None];
+    // without the skip connection: fine, and the exponents are what the comment says
+    let plain = NetworkWitness::simulate_full(1, &[2, 2, 2], &acts, &x, &[w0.clone(), w1.clone()], Dtype::F32, BITS_NARROW, &[], &[NO, NO]).unwrap();
+    let s = &plain.specs;
+    assert_eq!((s[0].kx, s[0].kw, s[0].ko, s[1].kw), (6, -48, 127, -60));
+    let old_d = (s[0].kx + s[0].kw + s[0].ko + s[1].kw - s[0].kx) as i64;
+    assert_eq!(old_d, 19, "the old chain: a supported shift");
+    // Since round 13 a negative shift is a rounding, so the statement has a proof again: the added activations, 108 bits finer than
+    // the accumulator, round to 0 (the shift of the rounding is capped at 11 bits, where every activation rounds to 0).
+    let w = NetworkWitness::simulate_full(1, &[2, 2, 2], &acts, &x, &[w0, w1], Dtype::F32, BITS_NARROW, &[], &[NO, Some(-1)]).unwrap();
+    assert_eq!(skip_shift(&w.specs, 1), Some(-108));
+    assert_eq!(w.acc[1], vec![0, 0], "0 @ w + RNE(a / 2^11) = 0");
+    proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).unwrap();
+}

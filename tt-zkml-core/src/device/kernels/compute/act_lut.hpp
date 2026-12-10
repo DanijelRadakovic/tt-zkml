@@ -447,7 +447,8 @@ inline void note_scaler(uint32_t cb) {
     ckernel::tensix_sync();
     invalidate_l1_cache();
     const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(reserved_bytes(cb));
-    state.last = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
+    // (the scaler 2^127 of an all-zero tensor counts as the exponent 0 in the chain: `chain_exponent`)
+    state.last = zkml::network::chain_exponent(static_cast<int32_t>((bits >> 23) & 0xff) - 127);
 }
 
 // Waits for the reader to have filled the table buffer (`tiles` tiles; the pack thread has no other way to know) and resets the state.
@@ -501,7 +502,9 @@ inline void note_saved(uint32_t slot) {
 }
 
 // Before the matmul of a layer with a skip connection: the shift `d` of the added activations to the math RISC-V, which builds the start
-// values (`acc_init_begin`). Clamped to the supported range (the host reports a run outside of it).
+// values (`acc_init_begin`). A negative d (the source is finer than the accumulator) is sent as it is, in two's complement: the math
+// RISC-V then rounds the added values (`acc_init_round_body`). Clamped to -max_skip_round .. max_skip_shift (beyond -11 every activation
+// rounds to 0; the host reports a run above 20).
 inline void skip_shift_to_math(uint32_t skip) {
     namespace net = zkml::network;
     if (skip == net::skip_none) {
@@ -509,7 +512,7 @@ inline void skip_shift_to_math(uint32_t skip) {
     }
     const int32_t e_src = skip == net::skip_input ? state.e : state.slot_e[skip - net::skip_slot_a];
     const int32_t d = state.e + state.kw - e_src;
-    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, static_cast<uint32_t>(d < 0 ? 0 : (d > net::max_skip_shift ? net::max_skip_shift : d)));
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, static_cast<uint32_t>(d < -net::max_skip_round ? -net::max_skip_round : (d > net::max_skip_shift ? net::max_skip_shift : d)));
 }
 
 // The bias of a layer, quantized at the exponent of its accumulator: the floats are row 0 of the `nt` tiles from tile `first` of the weight
@@ -615,7 +618,8 @@ inline void note_global_scaler(uint32_t cb) {
     ckernel::tensix_sync();
     invalidate_l1_cache();
     const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(reserved_bytes(cb));
-    state.last = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
+    // (the scaler 2^127 of an all-zero tensor counts as the exponent 0 in the chain: `chain_exponent`)
+    state.last = zkml::network::chain_exponent(static_cast<int32_t>((bits >> 23) & 0xff) - 127);
 }
 
 // The pack RISC-V's part of the softmax of a layer on a grid (see `SoftmaxSplit`). It leads: the other two RISC-Vs of the core

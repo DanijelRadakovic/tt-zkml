@@ -11,6 +11,9 @@
 //   mode 1   init = x[m][n] << S, from the Int32 sign-magnitude tiles of x (c_0): load, shift the magnitude, store
 //   mode 2   init = x[m][n] << S, from the 16-bit activation tiles (c_2: the FPU's integer type): copied to DST they arrive as the float
 //            2 * (1 + mag / 1024) with the sign (the type is laid over FP16), so the magnitude is its mantissa field >> 13
+//   mode 6   init = RNE(x[m][n] / 2^S) (round half to even of the magnitude), from the Int32 sign-magnitude tiles: a skip connection
+//            whose source is FINER than the accumulator (a negative shift)
+//   mode 7   the same from the 16-bit activation tiles
 //   mode 4   no matmul: the tile (m, n) of the weights (c_1, Int8) copied to DST and packed raw (what does an Int8 tile look like there?)
 //   mode 5   the same for the 16-bit activation tiles
 //
@@ -99,6 +102,43 @@ inline void init_from_act_body(uint32_t s) {
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
     }
 }
+// modes 6 and 7: the magnitude shifted RIGHT by s with round half to even, q = (m + 2^(s-1) - 1 + (floor(m / 2^s) & 1)) >> s, and the
+// sign only if q != 0 (no "minus zero"). 1 <= s <= 12 (the immediate of SFPIADD has 12 bits). `ACT`: the magnitude is the mantissa
+// field >> 13 of the float the activation datum became. The lsb of the floor is isolated with two shifts: no register for the constant 1.
+template <bool ACT>
+inline void init_round_body(uint32_t s) {
+    constexpr uint32_t SHIFT_IMM = 1, SHIFT_IMM_FROM_C = 1 | 4;
+    const uint32_t down = (0u - s) & 0xfff, half_less_one = ((1u << (s - 1)) - 1) & 0xfff;
+#pragma GCC unroll 32
+    for (int d = 0; d < 32; d++) {
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
+        TTI_SFPAND(0, p_sfpu::LREG4, p_sfpu::LREG1, 0);  // the sign
+        if constexpr (ACT) {
+            TTI_SFPAND(0, p_sfpu::LREG6, p_sfpu::LREG0, 0);                              // the mantissa field
+            TTI_SFPSHFT((0u - 13) & 0xfff, p_sfpu::LREG0, p_sfpu::LREG0, SHIFT_IMM);    // the magnitude (exact)
+        } else {
+            TTI_SFPAND(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);  // the magnitude
+        }
+        TT_SFPSHFT(down, p_sfpu::LREG0, p_sfpu::LREG2, SHIFT_IMM_FROM_C);               // floor(m / 2^s)
+        TTI_SFPSHFT(31, p_sfpu::LREG2, p_sfpu::LREG2, SHIFT_IMM);
+        TTI_SFPSHFT((0u - 31) & 0xfff, p_sfpu::LREG2, p_sfpu::LREG2, SHIFT_IMM);        // its lsb
+        TT_SFPIADD(half_less_one, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TT_SFPSHFT(down, p_sfpu::LREG0, p_sfpu::LREG0, SHIFT_IMM);                      // q
+        TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
+        TTI_SFPOR(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        TTI_SFPENCC(0, 0, 0, 0);
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
+    }
+}
+inline void init_round_tile(uint32_t idst, uint32_t s, bool act) {
+    if (act) {
+        _llk_math_eltwise_unary_sfpu_params_(init_round_body<true>, idst, VectorMode::None, s);
+    } else {
+        _llk_math_eltwise_unary_sfpu_params_(init_round_body<false>, idst, VectorMode::None, s);
+    }
+}
 inline void init_consts() {
     ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
     ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG4, 0x80000000u);
@@ -168,11 +208,17 @@ void kernel_main() {
             tile_regs_acquire();
             if (mode != 0) {
                 // the start value of the accumulator tiles of the block
-                const uint32_t src = mode == 1 ? c_x : (mode == 4 ? c_w : c_act);
+                const uint32_t src = (mode == 1 || mode == 6) ? c_x : (mode == 4 ? c_w : c_act);
                 reconfig_data_format_srca(src);
                 copy_init(src);
                 for (uint32_t i = 0; i < n; i++) {
                     copy_tile(src, o0 + i, i);  // K = N: tile (m, n) of x is tile m * KT + n
+                }
+                if (mode == 6 || mode == 7) {
+                    MATH((init_consts()));
+                    for (uint32_t i = 0; i < n; i++) {
+                        MATH((init_round_tile(i, S, mode == 7)));
+                    }
                 }
                 if (mode == 1 || mode == 2) {
                     MATH((init_consts()));
@@ -187,7 +233,7 @@ void kernel_main() {
             }
             reconfig_data_format<SrcOrder::Reverse>(c_act, c_w);  // in0 -> SrcB, in1 -> SrcA (Int8: turns the INT8 math on)
             matmul_init(c_act, c_w);
-            for (uint32_t kt = 0; kt < (mode >= 4 ? 0u : KT); kt++) {
+            for (uint32_t kt = 0; kt < ((mode == 4 || mode == 5) ? 0u : KT); kt++) {
                 for (uint32_t i = 0; i < n; i++) {
                     const uint32_t o = o0 + i, m = o / NT, c = o % NT;
                     matmul_tiles(c_act, c_w, m * KT + kt, kt * NT + c, i);

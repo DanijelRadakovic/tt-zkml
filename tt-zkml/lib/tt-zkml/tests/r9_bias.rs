@@ -450,23 +450,42 @@ fn finding_a_saturated_layer_with_a_bias_needs_a_shift_above_the_maximum() {
     }
 }
 
-/// FINDING (info, R9-B3): a network whose FIRST layer has a bias has no proof on an all-zero input (a blank image), whatever the bias:
-/// the input's exponent is then the placeholder 127, the accumulator's exponent `127 + kw` is outside `-122 ..= 127` for ordinary
-/// weights, and `validate_exponents` refuses the statement (the device host refuses the same run unless every bias is zero or tiny; with
-/// a zero bias the device runs and the prover refuses). Refused, not unsound.
+/// R9-B3, FIXED: a network whose first layer has a bias, on an all-zero input (a blank image). The exponent of an all-zero tensor is the
+/// mark 127, which now counts as 0 in the chain of exponents (`chain_exponent`): the accumulator has the exponent of the weights, the
+/// bias is quantized there, and the execution is proven. Before, the chain was 127 off and the statement was refused (as the device's
+/// host refused the run).
 #[test]
-fn finding_an_all_zero_input_of_a_layer_with_a_bias_has_no_proof() {
+fn an_all_zero_input_of_a_layer_with_a_bias_is_proven() {
     let (m, k, n) = (2usize, 4usize, 3usize);
     let w = floats(k * n, 9, -1.0, 1.0);
-    for b in [vec![0.1f32, -0.2, 0.3], vec![0.0; 3]] {
-        let zero = NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], &vec![0.0; m * k], &[w.clone()], Dtype::F32, BITS_NARROW, &[b.clone()], &[Option::None]);
-        assert!(zero.is_err()); // CURRENT behaviour
-        // control: the same network on another input, and the same input without the bias, are fine
-        let x = floats(m * k, 10, -1.0, 1.0);
-        NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], &x, &[w.clone()], Dtype::F32, BITS_NARROW, &[b], &[Option::None]).unwrap().check().unwrap();
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for b in [vec![0.1f32, -0.2, 0.3], vec![0.0; 3]] {
+            let zero = NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], &vec![0.0; m * k], &[w.clone()], Dtype::F32, bits, &[b.clone()], &[Option::None]).unwrap();
+            zero.check().unwrap();
+            let s = zero.specs[0];
+            assert_eq!(s.kx, 127, "the input is all zero");
+            assert_eq!(acc_exponent(&zero.specs, 0), s.kw as i64, "the accumulator has the exponent of the weights");
+            // the accumulator of every row is the bias at that exponent
+            let want: Vec<i32> = b.iter().map(|v| quantize_float_bits(v.to_bits(), s.kw as i64).unwrap()).collect();
+            assert_eq!(zero.b_q[0], want);
+            assert!(zero.acc[0].chunks(n).all(|row| row == want));
+            let proof = prove_witness(&zero).unwrap();
+            proof::verify(&proof, &zero.public_inputs()).unwrap();
+            // and it is a statement like any other: another output is refused
+            if want.iter().any(|&v| v != 0) {
+                let mut forged = proof.clone();
+                forged.output[0] += 1;
+                assert!(proof::verify(&forged, &zero.public_inputs()).is_err());
+            }
+        }
+        // a deeper network: the bias only on the last layer, so that the layers before it are all zero as well (their `ko` is the mark)
+        let ws = vec![floats(k * k, 11, -1.0, 1.0), floats(k * k, 12, -1.0, 1.0), floats(k * n, 13, -1.0, 1.0)];
+        let deep = NetworkWitness::simulate_full(m, &[k, k, k, n], &[Activation::Relu, Activation::None, Activation::None], &vec![0.0; m * k], &ws, Dtype::F32, bits,
+            &[vec![], vec![], vec![0.25, -0.5, 0.125]], &[Option::None; 3]).unwrap();
+        assert_eq!((deep.specs[0].ko, deep.specs[1].ko), (127, 127));
+        assert!(deep.output().iter().any(|&v| v != 0), "the output is the bias");
+        proof::verify(&prove_witness(&deep).unwrap(), &deep.public_inputs()).unwrap();
     }
-    let plain = NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], &vec![0.0; m * k], &[w], Dtype::F32, BITS_NARROW, &[], &[]).unwrap();
-    proof::verify(&prove_witness(&plain).unwrap(), &plain.public_inputs()).unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------

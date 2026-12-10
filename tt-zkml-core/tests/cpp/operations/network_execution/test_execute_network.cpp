@@ -64,7 +64,9 @@ NetModel host_model(
     const std::vector<float>& slopes = {}) {
     NetModel net;
     const int32_t kx = zkml::reference::pot_k(zkml::reference::absmax(x), 8);
-    int64_t e = kx;  // the exponent of the activations
+    // (in the chain of exponents an all-zero tensor, whose scaler is 2^127, counts as 0: zkml::network::chain_exponent)
+    const auto chain = [](int32_t k) { return static_cast<int64_t>(zkml::network::chain_exponent(k)); };
+    int64_t e = chain(kx);  // the exponent of the activations
     net.scaler_x = std::ldexp(1.0f, kx);
     std::vector<int32_t> qx = zkml::reference::pot_quantize(x, kx, 8);
     uint32_t K = K0;
@@ -117,7 +119,7 @@ NetModel host_model(
             lm.out[i] = (acc[i] < 0 && q != 0) ? static_cast<uint8_t>(0x80 | q) : static_cast<uint8_t>(q);
         }
         // A table activation: every requantized value r becomes T[r], the table of the exponent e = e_in + kw + ko of the layer.
-        e += kw + ko;
+        e += chain(kw) + chain(ko);
         net.exponents.push_back(e);
         if (acts[l] == Activation::Softmax) {
             // row by row: the table of exp of the exponent, the integer sum and the division (common/activation.hpp)
@@ -431,6 +433,12 @@ struct NetExtras {
     std::vector<int32_t> skip_from;
     float bias_range = 1.0f;
     bool* unsupported = nullptr;
+    /// per layer: not 0 makes the weights of the layer all zero (their scaler is then the mark 2^127)
+    std::vector<uint32_t> zero_weights = {};
+    /// per layer: a factor for its weights (large weights make the accumulator coarser than what a skip connection adds)
+    std::vector<float> weight_scale = {};
+    /// set if a skip connection of the run has a negative shift (its added values are rounded)
+    bool* rounded = nullptr;
 };
 static size_t run_net(
     uint32_t bits, MeshDevice* dev, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
@@ -458,6 +466,15 @@ static size_t run_net(
     uint32_t K = K0;
     for (size_t l = 0; l < Ns.size(); l++) {
         ws.push_back(fmt(uniform(static_cast<size_t>(K) * Ns[l], seed + 11 * static_cast<uint32_t>(l + 1), -1.f, 1.f)));
+        if (l < extras.zero_weights.size() && extras.zero_weights[l] != 0) {
+            std::fill(ws.back().begin(), ws.back().end(), 0.f);
+        }
+        if (l < extras.weight_scale.size() && extras.weight_scale[l] != 1.f) {
+            for (auto& v : ws.back()) {
+                v *= extras.weight_scale[l];
+            }
+            ws.back() = fmt(ws.back());
+        }
         if (has_bias(l)) {
             // [K + 32, N]: the weights, the bias, and 31 rows the operation must not read
             biases[l] = fmt(uniform(Ns[l], seed + 1000 + static_cast<uint32_t>(l), -extras.bias_range, extras.bias_range));
@@ -482,10 +499,14 @@ static size_t run_net(
     const int32_t kx = zkml::reference::pot_k(zkml::reference::absmax(x), bits + 1);
     bad += scalers[0] != std::ldexp(1.0f, kx);
     std::vector<int32_t> q = zkml::reference::pot_quantize(x, kx, bits + 1);
-    int64_t e = kx;  // the exponent of the activations: selects the table of a table activation
+    // (in the chain of exponents an all-zero tensor, whose scaler is 2^127, counts as 0: zkml::network::chain_exponent)
+    const auto chain = [](int32_t k) { return static_cast<int64_t>(zkml::network::chain_exponent(k)); };
+    int64_t e = chain(kx);  // the exponent of the activations: selects the table of a table activation
     // the outputs of the layers and their exponents, for the skip connections (index 0: the input of the network)
     std::vector<std::vector<int32_t>> outs = {q};
     std::vector<int64_t> out_e = {e};
+    // (a source that the run marks as all zero is added with any shift: source_is_zero of spec.rs)
+    std::vector<bool> zero_out = {kx >= zkml::network::zero_tensor_exponent};
     if (extras.unsupported != nullptr) {
         *extras.unsupported = false;
     }
@@ -509,7 +530,7 @@ static size_t run_net(
             for (uint32_t j = 0; j < N; j++) {
                 uint32_t fbits;
                 std::memcpy(&fbits, &biases[l][j], 4);
-                const int64_t bq = zkml::network::quantize_float_bits(fbits, static_cast<int32_t>(e + kw));
+                const int64_t bq = zkml::network::quantize_float_bits(fbits, static_cast<int32_t>(e + chain(kw)));
                 if (std::llabs(bq) >= (int64_t{1} << zkml::network::bias_magnitude_bits) && extras.unsupported != nullptr) {
                     *extras.unsupported = true;
                 }
@@ -520,12 +541,17 @@ static size_t run_net(
         }
         if (skip_of(l) != zkml::prim::no_skip) {
             const auto& src = outs[skip_of(l) + 1];
-            const int64_t d = e + kw - out_e[skip_of(l) + 1];
-            if ((d < 0 || d > zkml::network::max_skip_shift) && extras.unsupported != nullptr) {
+            const int64_t d = e + chain(kw) - out_e[skip_of(l) + 1];
+            if (!zero_out[skip_of(l) + 1] && d > zkml::network::max_skip_shift && extras.unsupported != nullptr) {
                 *extras.unsupported = true;
             }
+            if (extras.rounded != nullptr && d < 0 && !zero_out[skip_of(l) + 1]) {
+                *extras.rounded = true;
+            }
             for (size_t i = 0; i < acc.size(); i++) {
-                acc[i] += static_cast<int64_t>(src[i]) * (int64_t{1} << std::clamp<int64_t>(d, 0, zkml::network::max_skip_shift));
+                // (a source finer than the accumulator is rounded to it)
+                acc[i] += d < 0 ? zkml::network::skip_round(src[i], static_cast<uint32_t>(std::min<int64_t>(-d, zkml::network::max_skip_round)))
+                                : static_cast<int64_t>(src[i]) * (int64_t{1} << std::min<int64_t>(d, zkml::network::max_skip_shift));
             }
         }
         if (extras.unsupported != nullptr && *extras.unsupported) {
@@ -540,7 +566,7 @@ static size_t run_net(
             if (got != acc[i] && bad_acc++ < 4 && std::getenv("NET_DEBUG") != nullptr) {
                 std::printf("DBG layer %zu acc[%zu] (row %zu col %zu): device %lld, reference %lld, difference %lld, e %lld kw %d, added value %d, d %lld\n", l, i, i / N, i % N, (long long)got,
                             (long long)acc[i], (long long)(got - acc[i]), (long long)e, kw, skip_of(l) != zkml::prim::no_skip ? outs[skip_of(l) + 1][i] : 0,
-                            skip_of(l) != zkml::prim::no_skip ? (long long)(e + kw - out_e[skip_of(l) + 1]) : -1ll);
+                            skip_of(l) != zkml::prim::no_skip ? (long long)(e + chain(kw) - out_e[skip_of(l) + 1]) : -1ll);
             }
         }
         if (std::getenv("NET_DEBUG") != nullptr) {
@@ -593,7 +619,7 @@ static size_t run_net(
             }
             q[i] = static_cast<int32_t>(v < 0 ? -m : m);
         }
-        e += kw + ko;
+        e += chain(kw) + chain(ko);
         if (const auto lut = zkml::prim::lut_of(acts[l]); lut && *lut != zkml::activation::Lut::Softmax) {
             const float slope = l < slopes.size() ? slopes[l] : 0.f;
             if (wide) {
@@ -620,6 +646,7 @@ static size_t run_net(
         }
         outs.push_back(q);
         out_e.push_back(e);
+        zero_out.push_back(ko >= zkml::network::zero_tensor_exponent && acts[l] != Activation::Sigmoid && acts[l] != Activation::Softmax);
         K = N;
     }
     const auto out = r.output_values();
@@ -731,6 +758,94 @@ TEST_F(ExecuteNetwork, SkipConnections) {
             0u);
         // a layer wider than one DST block, more tile rows
         EXPECT_EQ(run_skip(bits, dev(), DataType::FLOAT32, 128, 256, {256, 256, 256}, {A::ReLU, A::None, A::ReLU}, 407, {1, 0, 1}, {-1, no, 0}), 0u);
+    }
+}
+
+// An all-zero input, and layers whose output is all zero, in front of a bias or a skip connection. The scaler of an all-zero tensor is
+// the mark 2^127, which counts as the exponent 0 in the chain of exponents (`zkml::network::chain_exponent`): before that the chain was
+// 127 off after such a tensor, no bias could be quantized there and no skip connection shifted, and these runs were refused.
+TEST_F(ExecuteNetwork, ZeroTensorsBeforeABiasOrASkipConnection) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    const int32_t no = zkml::prim::no_skip;
+    const auto zero_input = [&](uint32_t bits, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
+                                const std::vector<uint32_t>& bias, const std::vector<int32_t>& skip, std::optional<G> grid = std::nullopt) {
+        bool unsupported = false;
+        const size_t bad = run_net(bits, dev(), dtype, M, K0, Ns, acts, seed, 0.f, 0.f, grid, {}, {bias, skip, 1.0f, &unsupported});
+        EXPECT_FALSE(unsupported) << "an all-zero input must be a supported run";
+        return bad;
+    };
+    for (const uint32_t bits : {7u, 10u}) {
+        SCOPED_TRACE("bits " + std::to_string(bits));
+        // a bias on the first layer (the output is the bias), and on every layer
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {32}, {A::None}, 601, {1}, {}), 0u);
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {64, 96, 32}, {A::ReLU, A::ReLU, A::None}, 602, {1, 1, 1}, {}), 0u);
+        EXPECT_EQ(zero_input(bits, DataType::BFLOAT16, 64, 64, {64, 32}, {A::ReLU, A::None}, 603, {1, 1}, {}), 0u);
+        // the bias only on the last layer: the two layers before it are all zero too
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {64, 64, 32}, {A::ReLU, A::None, A::None}, 604, {0, 0, 1}, {}), 0u);
+        // skip connections without any bias (everything stays zero, but the run is a supported one): from the input, and over two layers
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {64}, {A::None}, 605, {}, {-1}), 0u);
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 606, {}, {no, no, 0}), 0u);
+        // a bias and skip connections, table activations and a softmax
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {64, 64, 64, 64}, {A::Gelu, A::None, A::Tanh, A::Softmax}, 607, {1, 0, 1, 1}, {no, -1, 1, no}), 0u);
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 32, 64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 608, {0, 1, 0}, {-1, no, 0}), 0u);
+        // on a grid of cores
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 64, 64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 609, {1, 1, 1}, {no, no, 0}, G{2, 2}), 0u);
+        // on a grid, the bias only on the last layer: the layers before it are all zero (the mark of a requantization on a grid)
+        EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 64, 64, {64, 64, 64}, {A::ReLU, A::None, A::None}, 610, {0, 0, 1}, {no, no, no}, G{2, 2}), 0u);
+        // All-zero WEIGHTS of a layer (the mark of the weights), with an input that is not zero: the layer's output is its bias, at the
+        // exponent of its input. The first layer, a later one, with a skip connection, with a table activation behind it; on a grid.
+        const auto zero_weights = [&](uint32_t M, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed, const std::vector<uint32_t>& bias,
+                                      const std::vector<int32_t>& skip, const std::vector<uint32_t>& zw, std::optional<G> grid = std::nullopt) {
+            bool unsupported = false;
+            const size_t bad = run_net(bits, dev(), DataType::FLOAT32, M, 64, Ns, acts, seed, -1.f, 1.f, grid, {}, {bias, skip, 1.0f, &unsupported, zw});
+            EXPECT_FALSE(unsupported) << "all-zero weights must be a supported run";
+            return bad;
+        };
+        EXPECT_EQ(zero_weights(32, {64, 32}, {A::ReLU, A::None}, 611, {1, 1}, {}, {1, 0}), 0u);
+        EXPECT_EQ(zero_weights(32, {64, 64, 32}, {A::ReLU, A::None, A::None}, 612, {1, 1, 1}, {}, {0, 1, 0}), 0u);
+        EXPECT_EQ(zero_weights(32, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 613, {0, 1, 0}, {no, 0, no}, {0, 1, 0}), 0u);  // (it adds its own input: the shift is 0)
+        EXPECT_EQ(zero_weights(32, {64, 64, 64}, {A::None, A::Gelu, A::Softmax}, 614, {1, 1, 1}, {}, {1, 0, 0}), 0u);
+        EXPECT_EQ(zero_weights(32, {64, 64, 32}, {A::ReLU, A::None, A::None}, 615, {0, 0, 0}, {}, {0, 1, 0}), 0u);  // (no bias: everything after it is zero)
+        EXPECT_EQ(zero_weights(64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 616, {1, 1, 1}, {no, 0, no}, {0, 1, 0}, G{2, 2}), 0u);
+    }
+}
+
+// A skip connection whose source is FINER than the accumulator (a negative shift: large weights make the accumulator coarse): the added
+// values are rounded to the accumulator's exponent, RNE(a / 2^s), s up to 11 bits (beyond which every activation rounds to 0). Until
+// round 13 such a run was refused. Weights scaled by 2^8 to 2^22 give shifts from about -1 to far below -11; the layer's own input, a
+// saved earlier layer and the input of the network as the source; with a bias; 7 and 10 bits, f32 and bf16, one core and a grid.
+TEST_F(ExecuteNetwork, SkipConnectionsFinerThanTheAccumulator) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    const int32_t no = zkml::prim::no_skip;
+    const auto run = [&](uint32_t bits, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
+                         const std::vector<uint32_t>& bias, const std::vector<int32_t>& skip, const std::vector<float>& scale, std::optional<G> grid = std::nullopt) {
+        bool unsupported = false, rounded = false;
+        const size_t bad = run_net(bits, dev(), dtype, M, K0, Ns, acts, seed, -1.f, 1.f, grid, {}, {bias, skip, 1.0f, &unsupported, {}, scale, &rounded});
+        EXPECT_FALSE(unsupported) << "a negative shift must be a supported run";
+        EXPECT_TRUE(rounded) << "the test data has no negative shift: nothing was rounded";
+        return bad;
+    };
+    for (const uint32_t bits : {7u, 10u}) {
+        SCOPED_TRACE("bits " + std::to_string(bits));
+        // layer 0 adds the input of the network, for every size of the shift
+        for (const float scale : {256.f, 512.f, 1024.f, 4096.f, 16384.f, 65536.f, 262144.f, 4194304.f}) {
+            SCOPED_TRACE("weights times " + std::to_string(scale));
+            EXPECT_EQ(run(bits, DataType::FLOAT32, 32, 64, {64}, {A::None}, 701, {}, {-1}, {scale}), 0u);
+            EXPECT_EQ(run(bits, DataType::FLOAT32, 32, 64, {64}, {A::ReLU}, 702, {1}, {-1}, {scale}), 0u);
+        }
+        // a later layer adds a saved earlier layer, and the input of the network; with a bias; bf16
+        EXPECT_EQ(run(bits, DataType::FLOAT32, 32, 64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 703, {}, {no, no, 0}, {1.f, 1.f, 2048.f}), 0u);
+        EXPECT_EQ(run(bits, DataType::FLOAT32, 64, 64, {64, 64, 64, 32}, {A::ReLU, A::None, A::ReLU, A::None}, 704, {1, 1, 1, 1}, {no, -1, 1, no}, {1.f, 1024.f, 512.f, 1.f}), 0u);
+        EXPECT_EQ(run(bits, DataType::BFLOAT16, 32, 64, {64, 64}, {A::ReLU, A::None}, 705, {1, 1}, {no, 0}, {1.f, 4096.f}), 0u);
+        // one layer with a negative shift and one with a positive one; a table activation and a softmax around them
+        EXPECT_EQ(run(bits, DataType::FLOAT32, 32, 64, {64, 64, 64, 64}, {A::None, A::Gelu, A::None, A::Softmax}, 706, {1, 0, 1, 1}, {-1, no, 1, no}, {1024.f, 1.f, 1.f, 1.f}), 0u);
+        // wider than one block of the matmul, more tile rows
+        EXPECT_EQ(run(bits, DataType::FLOAT32, 96, 256, {256, 256}, {A::ReLU, A::None}, 707, {1, 0}, {-1, 0}, {2048.f, 512.f}), 0u);
+        // on grids of cores
+        EXPECT_EQ(run(bits, DataType::FLOAT32, 64, 64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 708, {1, 1, 1}, {-1, no, 0}, {1024.f, 1.f, 4096.f}, G{2, 2}), 0u);
+        EXPECT_EQ(run(bits, DataType::FLOAT32, 64, 128, {128, 128}, {A::ReLU, A::None}, 709, {}, {-1, 0}, {512.f, 16384.f}, G{2, 4}), 0u);
     }
 }
 

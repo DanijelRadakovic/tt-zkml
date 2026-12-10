@@ -47,17 +47,28 @@ int main(int argc, char** argv) {
     std::printf("| M x K x N | values | mode | S | accumulators wrong (of M x N) | largest |acc| |\n|---|---|---|---|---|---|\n");
     int rc = 0;
     for (const auto& [M, K, N] : shapes) {
-        for (const char* pattern : {"random", "extremes"})
-        for (const auto& [mode, S] : std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {1, 0}, {1, 7}, {1, 16}, {2, 0}, {2, 5}, {2, 13}, {2, 16}, {4, 0}, {5, 0}}) {
-            if (mode >= 4 && (M != K || std::strcmp(pattern, "random") || M != 32)) {
+        for (const char* pattern : {"random", "extremes", "every value"})
+        for (const auto& [mode, S] : std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {1, 0}, {1, 7}, {1, 16}, {2, 0}, {2, 5}, {2, 13}, {2, 16}, {4, 0}, {5, 0},
+                 // a rounded right shift of the start value: every shift the operation uses
+                 {6, 1}, {6, 2}, {6, 3}, {6, 4}, {6, 5}, {6, 6}, {6, 7}, {6, 8}, {6, 9}, {6, 10}, {6, 11},
+                 {7, 1}, {7, 2}, {7, 3}, {7, 4}, {7, 5}, {7, 6}, {7, 7}, {7, 8}, {7, 9}, {7, 10}, {7, 11}}) {
+            // (every value: the start values run through -1023 .. 1023 several times; with the rounded shifts only, on one shape)
+            if (!std::strcmp(pattern, "every value") && (mode < 6 || M != 64)) {
+                continue;
+            }
+            if (mode >= 6 && std::strcmp(pattern, "every value") && M != 32) {
+                continue;
+            }
+            if ((mode == 4 || mode == 5) && (M != K || std::strcmp(pattern, "random") || M != 32)) {
                 continue;
             }
             const uint32_t mt = M / 32, kt = K / 32, nt = N / 32;
             std::mt19937 rng(99 + M + K + N);
             std::uniform_int_distribution<int32_t> dx(-1023, 1023), dw(-127, 127), coin(0, 1);
             std::vector<int32_t> X(size_t(M) * K), W(size_t(K) * N);
+            size_t at_x = 0;
             for (auto& v : X) {
-                v = !std::strcmp(pattern, "extremes") ? (coin(rng) ? 1023 : -1023) : dx(rng);
+                v = !std::strcmp(pattern, "extremes") ? (coin(rng) ? 1023 : -1023) : !std::strcmp(pattern, "every value") ? int32_t(at_x++ % 2047) - 1023 : dx(rng);
                 if (!std::strcmp(pattern, "relu")) {
                     v = std::max(v, 0);
                 }
@@ -78,6 +89,18 @@ int main(int argc, char** argv) {
                 for (uint32_t i = 0; i < M; i++) {
                     for (uint32_t j = 0; j < N; j++) {
                         acc[size_t(i) * N + j] += int64_t(X[size_t(i) * K + j]) * (int64_t(1) << S);  // K = N
+                    }
+                }
+            }
+            if (mode == 6 || mode == 7) {
+                // round half to even of the magnitude, the sign kept
+                for (uint32_t i = 0; i < M; i++) {
+                    for (uint32_t j = 0; j < N; j++) {
+                        const int64_t x = X[size_t(i) * K + j], mag = std::llabs(x), half = int64_t(1) << (S - 1);
+                        int64_t q = mag >> S;
+                        const int64_t rem = mag & ((int64_t(1) << S) - 1);
+                        q += (rem > half || (rem == half && (q & 1))) ? 1 : 0;
+                        acc[size_t(i) * N + j] += x < 0 ? -q : q;
                     }
                 }
             }
@@ -164,7 +187,7 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> ro, ra;
             distributed::EnqueueReadMeshBuffer(cq, ro, bo, true);
             distributed::EnqueueReadMeshBuffer(cq, ra, ba, true);
-            if (mode >= 4) {
+            if (mode == 4 || mode == 5) {
                 std::printf("mode %u raw words of tile (0, 0), with the value the tile holds:\n", mode);
                 for (uint32_t c = 0; c < 12; c++) {
                     std::printf("  %s[0][%u] = %5d -> 0x%08x\n", mode == 4 ? "w" : "x", c, mode == 4 ? W[c] : X[c], ra[at(0, c, nt)]);

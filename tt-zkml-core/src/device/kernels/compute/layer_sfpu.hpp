@@ -352,6 +352,47 @@ inline void acc_init_body(std::uint32_t shift) {
     }
 }
 
+// The start value for a skip connection whose source is FINER than the accumulator (a negative shift, `s = -d` in 1 .. 11): the
+// magnitude is shifted RIGHT with round half to even,
+//   q = (m + 2^(s-1) - 1 + (floor(m / 2^s) & 1)) >> s
+// and the sign is kept only if q != 0 (no "minus zero"). benchmarks/acc_init, modes 6 and 7: exact for every activation and every
+// shift, from both tile formats. `WIDE`: the magnitude is first taken out of the mantissa field (>> 13, exact). The lsb of the floor is
+// isolated with two shifts, so no register holds the constant 1 (LReg6 belongs to the requantizers). Same registers as acc_init_body.
+template <bool BIAS, bool WIDE>
+inline void acc_init_round_body(std::uint32_t s) {
+    constexpr std::uint32_t SHIFT_IMM = 1, SHIFT_IMM_FROM_C = 1 | 4;
+    constexpr std::uint32_t CAST = 3;
+    const std::uint32_t down = (0u - s) & 0xfff, half_less_one = ((1u << (s - 1)) - 1) & 0xfff;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) {
+        constexpr std::uint32_t bias_off = 64 * ACC_INIT_BIAS_TILE;
+        const std::uint32_t bias_addr = bias_off + 2 * (d & 1);
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
+        TTI_SFPAND(0, p_sfpu::LREG4, p_sfpu::LREG1, 0);  // the sign
+        TTI_SFPAND(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);  // the magnitude (the mantissa field)
+        if constexpr (WIDE) {
+            TTI_SFPSHFT((0u - 13) & 0xfff, p_sfpu::LREG0, p_sfpu::LREG0, SHIFT_IMM);
+        }
+        TT_SFPSHFT(down, p_sfpu::LREG0, p_sfpu::LREG2, SHIFT_IMM_FROM_C);                // floor(m / 2^s)
+        TTI_SFPSHFT(31, p_sfpu::LREG2, p_sfpu::LREG2, SHIFT_IMM);
+        TTI_SFPSHFT((0u - 31) & 0xfff, p_sfpu::LREG2, p_sfpu::LREG2, SHIFT_IMM);         // its lsb
+        TT_SFPIADD(half_less_one, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TT_SFPSHFT(down, p_sfpu::LREG0, p_sfpu::LREG0, SHIFT_IMM);                       // q
+        TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
+        TTI_SFPOR(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        TTI_SFPENCC(0, 0, 0, 0);
+        if constexpr (BIAS) {
+            TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, CAST);
+            TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, bias_addr);
+            TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+            TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, CAST);
+        }
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2 * d);
+    }
+}
+
 // Before the first `acc_init_tile` of a layer (and after anything else that used LReg4 or LReg5). `WIDE`: 10-bit activations.
 template <bool WIDE>
 inline void acc_init_constants() {
@@ -359,9 +400,19 @@ inline void acc_init_constants() {
     ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG5, WIDE ? 0x007fffffu : 0x7fffffffu);
 }
 
-// The start value of DST tile `idst` (0..2 with a bias): `d` the shift of the skip connection, if any.
+// The start value of DST tile `idst` (0..2 with a bias): `d` the shift of the skip connection, if any (two's complement: a negative
+// one is a rounding, `acc_init_round_body`).
 template <bool WIDE>
 inline void acc_init_tile(std::uint32_t idst, bool skip, bool bias, std::uint32_t d) {
+    if (skip && static_cast<std::int32_t>(d) < 0) {
+        const std::uint32_t s = 0u - d;
+        if (bias) {
+            _llk_math_eltwise_unary_sfpu_params_(acc_init_round_body<true, WIDE>, idst, VectorMode::RC, s);
+        } else {
+            _llk_math_eltwise_unary_sfpu_params_(acc_init_round_body<false, WIDE>, idst, VectorMode::RC, s);
+        }
+        return;
+    }
     const std::uint32_t shift = WIDE ? d - 13 : d;
     // (the bias of DST tile i is in DST tile ACC_INIT_BIAS_TILE + i)
     if (skip && bias) {

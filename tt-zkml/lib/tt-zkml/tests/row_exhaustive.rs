@@ -951,6 +951,98 @@ fn malformed_committed_floats_have_no_accepted_row() {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------
+// The rounding of the activations a skip connection adds (a source finer than the accumulator)
+
+/// A matmul row whose skip connection has a negative shift: an activation `a` and what the row adds for it, `ar = RNE(a / 2^s)`
+/// (`SrCols`). One input with `x = w = 0`, so the accumulator of the row is what it adds. For both widths, every shift `1 ..= 11`,
+/// EVERY activation of the range and a few beyond it, candidates for `ar` around the true value, at the ends of the range and where
+/// `ar * 2^s` would pass the modulus, every tie flag (also values that are not bits), deviations of `hf`, an accumulator that is not
+/// `ar`, and the limb groups written both ways (`put`: zeros, or the whole value in one limb, for a value that has no limbs): an accepted
+/// real row has `acc = ar = RNE(a / 2^s)` and reads `a` once; a padding row reads and yields nothing; every honest row is accepted.
+#[test]
+fn skip_round_rows_exhaustive() {
+    use tt_zkml::air::kind::SrCols;
+    use tt_zkml::air::spec::skip_round;
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    let (i, j) = (1u32, 3u32);
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        let q: i64 = if bits == BITS_WIDE { 1023 } else { 127 };
+        for s in 1..=11u32 {
+            let spec = LayerSpec { m: 2, k: 1, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits, bias: false, skip_from: Some(-1) };
+            let kind = Kind::Matmul { layer: 1, spec, skip: Some((-1, -(s as i32))) };
+            let c = SrCols::of(&spec);
+            let h = 1i64 << (s - 1);
+            for a in -q - 3..=q + 3 {
+                let truth = skip_round(a as i32, s) as i64;
+                let mut ars: Vec<i64> = vec![truth - 2, truth - 1, truth, truth + 1, truth + 2, 0, q, -q, q + 1, -q - 1, a >> s, -((-a) >> s)];
+                // where ar * 2^s would differ from the true product by the modulus
+                for k in [-2i64, -1, 1, 2] {
+                    let wrapped = k * P + a;
+                    if wrapped % (1i64 << s) == 0 {
+                        ars.push(wrapped >> s);
+                    }
+                    ars.push(truth + k * (1i64 << (31 - s)));
+                }
+                ars.retain(|v| v.abs() <= (P - 1) / 2);
+                ars.sort();
+                ars.dedup();
+                let mut honest_accepted = false;
+                for &ar in &ars {
+                    for e in [0i64, 1, 2, P - 1] {
+                        let rem = f(a) - f(ar) * f(1 << s);
+                        let half_of = f(ar) * BaseField::from(2u32).inverse();
+                        // (acc: what the row adds, and for the true rounding also another accumulator, which the matmul constraint refuses)
+                        for (hf, raw, acc) in [(half_of, false, ar), (f(0), false, ar), (f(ar), false, ar), (f(truth / 2), false, ar), (half_of, true, ar), (half_of, false, a)] {
+                            for real in [1u32, 0] {
+                                let row = || {
+                                    // x, w, acc, then ar and the columns of the rounding
+                                    let mut cols = vec![BaseField::from(0u32); 3 + 1 + SrCols::EXTRA];
+                                    cols[2] = f(acc);
+                                    (cols[c.ar], cols[c.a], cols[c.e], cols[c.hf]) = (f(ar), f(a), f(e), hf);
+                                    put(&mut cols, &c.lo, f(ar) + f(q));
+                                    put(&mut cols, &c.hi, f(q) - f(ar));
+                                    put(&mut cols, &c.hp, hf + f(q));
+                                    put(&mut cols, &c.v1, f(h - 1) + rem);
+                                    put(&mut cols, &c.v2, f(h - 1) - rem);
+                                    cols
+                                };
+                                let cols = if raw { with_raw_limbs(row) } else { row() };
+                                let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(real)];
+                                let interface = [
+                                    oracle.tensor(tag_x(1), i, 0, f(0)),
+                                    oracle.tensor(tag_w(1), 0, j, f(0)),
+                                    oracle.tensor(tag_acc(1), i, j, f(acc)),
+                                    oracle.tensor(tag_x(0), i, j, f(a)),
+                                ];
+                                count.candidates += 1;
+                                let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
+                                count.accepted += 1;
+                                refuse_limbs_outside_the_table(&oracle, &kind, &pre, &[], &cols, &interface, &[
+                                    ("skip round lo", &c.lo[..]), ("skip round hi", &c.hi[..]), ("skip round hp", &c.hp[..]), ("skip round v1", &c.v1[..]), ("skip round v2", &c.v2[..]),
+                                ]);
+                                let ctx = format!("{bits} bits, shift {s}, a {a}, ar {ar}, acc {acc}, e {e}, real {real}, raw limbs {raw}");
+                                for (n, num) in nums.iter().enumerate() {
+                                    let want = if n == 2 { -(real as i64) } else { real as i64 };
+                                    assert_eq!(field_int(*num), Some(want), "a real row uses every tuple once (the activation is read, not its rounding): {ctx}");
+                                }
+                                assert!((0..=1).contains(&e), "SOUNDNESS: a row with a tie flag that is not a bit is accepted: {ctx}");
+                                assert_eq!((ar, acc), (truth, truth), "SOUNDNESS: a row that does not add RNE(a / 2^s) is accepted: {ctx}");
+                                honest_accepted |= real == 1;
+                            }
+                        }
+                    }
+                }
+                assert!(honest_accepted, "COMPLETENESS: the honest row of a = {a} is not accepted ({bits} bits, shift {s})");
+            }
+        }
+    }
+    println!("skip round rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 1000);
+    assert_limb_groups_were_tried(&["skip round lo", "skip round hi", "skip round hp", "skip round v1", "skip round v2"]);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------
 // Bias rows and matmul rows with a bias and a skip connection
 
 /// One row of a bias component: the committed float `(s, m, e')` of a bias and its quantization `q` at the exponent of the accumulator.
@@ -1170,10 +1262,13 @@ fn matmul_rows_with_bias_and_skip() {
     let mut count = Count::default();
     let k = 2usize;
     let (i, j) = (1u32, 3u32);
-    for (has_bias, skip) in [(true, Some((-1i32, 0u32))), (true, Some((-1, 7))), (true, Some((-1, 20))), (true, Option::None), (false, Some((-1, 5))), (false, Option::None)] {
+    // (a negative shift, where the row adds a rounded activation: `skip_round_rows_exhaustive`)
+    for (has_bias, skip) in
+        [(true, Some((-1i32, 0i32))), (true, Some((-1, 7))), (true, Some((-1, 20))), (true, Option::None), (false, Some((-1, 5))), (false, Option::None)]
+    {
         let spec = LayerSpec { m: 2, k, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 10, bias: has_bias, skip_from: skip.map(|s| s.0) };
         let kind = Kind::Matmul { layer: 1, spec, skip };
-        let d = skip.map_or(0, |s| s.1);
+        let d = skip.map_or(0, |s| s.1.max(0));
         let xs = [[0i64, 0], [1, -1], [1023, 1023], [-1023, 77]];
         let ws = [[0i64, 0], [127, 127], [-127, 3]];
         let bs: Vec<i64> = if has_bias { vec![0, 1, -1, 12345, (1 << 23) - 1, -(1 << 23) + 1, (1 << 28) + 5] } else { vec![0] };
