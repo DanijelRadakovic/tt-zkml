@@ -94,6 +94,34 @@ TEST_F(ModelApi, Rejected) {
     EXPECT_NO_THROW(model.forward(uniform(32 * 32, 2, -1.f, 1.f), 32));
 }
 
+// Skip connections: a model that would need a third saved output at a time is refused when it is made, with a message that names the
+// outputs (it used to reach an internal assertion of the operation at the first forward pass). Two saved outputs are fine.
+TEST_F(ModelApi, SkipConnectionsNeedAtMostTwoSavedOutputs) {
+    const auto net = [](const std::vector<int32_t>& skips) {
+        std::vector<zkml::LayerSpec> layers;
+        for (const int32_t s : skips) {
+            zkml::LayerSpec l{32, 32, zkml::Activation::ReLU};
+            l.skip_from = s;
+            layers.push_back(l);
+        }
+        return layers;
+    };
+    const int32_t no = zkml::no_skip;
+    // the input and the outputs of layers 0 and 1 are all three still to be added when layer 3 runs
+    try {
+        zkml::Model model(*device_, net({no, no, no, -1, 0, 1}));
+        FAIL() << "a model that needs three saved outputs was accepted";
+    } catch (const std::invalid_argument& e) {
+        const std::string what = e.what();
+        EXPECT_NE(what.find("more than two saved outputs"), std::string::npos) << what;
+        EXPECT_NE(what.find("the output of layer 1"), std::string::npos) << what;
+        EXPECT_NE(what.find("the input of the network"), std::string::npos) << what;
+    }
+    // two at a time, one after the other, and a layer that adds its own input (no copy): accepted
+    EXPECT_NO_THROW(zkml::Model(*device_, net({no, no, -1, 0, 3, 2, 4})));
+    EXPECT_NO_THROW(zkml::Model(*device_, net({-1, 0, 1, 2, 3})));
+}
+
 TEST_F(ModelApi, TableActivations) {
     // The model builds the lookup tables once; its trace is the one of the operation, and the exponent of the output follows the activations.
     const uint32_t M = 32;

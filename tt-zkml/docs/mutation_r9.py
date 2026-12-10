@@ -9,6 +9,8 @@ src/proof.rs. Then the tests run, and a mutation is CAUGHT if a test fails:
     rows    the row-level tests of the component in row_exhaustive (the real constraint code on candidate rows; for the 10-bit
             components all the tests named `wide_*`)
 A polynomial constraint is switched off by multiplying it by zero (so that its variables stay used); a lookup by removing its `Use`.
+(The patterns of the skip connections were brought up to the code of round 13, where a negative shift became a rounding:
+docs/mutation_r13.py has the mutations of that rounding. The results file of this script is the run of round 9.)
 The sources are restored at the end, and at the start of the next run if this one is killed (the originals are kept next to the results).
 """
 import os
@@ -99,17 +101,17 @@ text("bias", "verifier: the bias flag is not compared with the model", "proof.rs
 text("bias", "model id: without the bias flag", "proof.rs", "                hasher.update(&(l.bias as u32).to_le_bytes());\n", "")
 
 # ---- skip connections ----
-SKIPTERM = "                    sum = sum + cols[2 * k + 1 + spec.bias as usize].clone() * c(1u64 << (*d).min(MAX_SKIP_SHIFT as u32));\n"
+SKIPTERM = "                    sum = sum + cols[2 * k + 1 + spec.bias as usize].clone() * c(1u64 << (*d).clamp(0, MAX_SKIP_SHIFT as i32));\n"
 text("skip", "matmul: the activation is not added", U, SKIPTERM, "                    let _ = d;\n", "matmul_rows")
-text("skip", "matmul: the activation is shifted by d / 2", U, "c(1u64 << (*d).min(MAX_SKIP_SHIFT as u32))", "c(1u64 << ((*d).min(MAX_SKIP_SHIFT as u32) / 2))", "matmul_rows")
-SREAD = "uses.push(Use::Tensor { tag: tag_x((*src + 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(col), num: Num::Pre(2) });"
-text("skip", "matmul: the activation is not read (no lookup)", U, SREAD, "let _ = (src, col);", "matmul_rows")
+text("skip", "matmul: the activation is shifted by d / 2", U, "c(1u64 << (*d).clamp(0, MAX_SKIP_SHIFT as i32))", "c(1u64 << ((*d).clamp(0, MAX_SKIP_SHIFT as i32) / 2))", "matmul_rows")
+SREAD = "uses.push(Use::Tensor { tag: tag_x((*src + 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(read), num: Num::Pre(2) });"
+text("skip", "matmul: the activation is not read (no lookup)", U, SREAD, "let _ = (src, read);", "matmul_rows")
 text("skip", "matmul: reads column 0 of the source", U, SREAD, SREAD.replace("j: Src::Pre(1)", "j: Src::Const(0)"), "matmul_rows")
 text("skip", "matmul: reads batch row 0 of the source", U, SREAD, SREAD.replace("i: Src::Pre(0)", "i: Src::Const(0)"), "matmul_rows")
 text("skip", "matmul: reads the layer's own input instead of the source", U, SREAD, SREAD.replace("tag_x((*src + 1) as usize)", "tag_x(*layer)"), "matmul_rows")
 text("skip", "layout: the readers of a layer's output are not counted", U, " + skips_of(l as i32);", ";", "matmul_rows")
 text("skip", "layout: the readers of the input are not counted", U, "skips: skips_of(-1) }", "skips: 0 }", "matmul_rows")
-text("skip", "statement: the shift is not checked to be in 0..=20", "air/spec.rs", "if !(0..=MAX_SKIP_SHIFT).contains(&d) {", "if false {")
+text("skip", "statement: the shift is not checked to be at most 20", "air/spec.rs", "if d > MAX_SKIP_SHIFT {", "if false && d > MAX_SKIP_SHIFT {")
 text("skip", "verifier: validate_exponents is not called", "proof.rs", "    spec::validate_exponents(&proof.specs).map_err(|e| ProveError::Verification(e.to_string()))?;\n", "")
 text("skip", "statement: a source may be the layer itself or later", "air/spec.rs", "if src < -1 || src >= l as i32 {", "if src < -1 {")
 text("skip", "statement: the width of the source is not checked", "air/spec.rs", "            if width != s.n {", "            if false && width != s.n {")

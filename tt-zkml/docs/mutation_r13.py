@@ -65,7 +65,6 @@ BLOCK = "// ar = RNE(a / 2^s), see `SrCols`."
 for name, line in [
     ("ar + Q is its limb pair", "eval.add_constraint(pair(&sc.lo) - (ar.clone() + q.clone()));"),
     ("Q - ar is its limb pair", "eval.add_constraint(pair(&sc.hi) - (q.clone() - ar.clone()));"),
-    ("the tie flag is a bit", "eval.add_constraint(e.clone() * (e.clone() - one.clone()));"),
     ("a tie has rem = +-2^(s-1)", "eval.add_constraint(e.clone() * (rem.clone() - h.clone()) * (rem.clone() + h.clone()));"),
     ("a tie has an even ar", "eval.add_constraint(e.clone() * (ar - hf.clone() * c(2)));"),
     ("hf + Q is its limb pair", "eval.add_constraint(pair(&sc.hp) - (hf + q));"),

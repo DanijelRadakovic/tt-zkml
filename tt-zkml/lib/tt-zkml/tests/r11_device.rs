@@ -22,7 +22,9 @@
 //
 // A test program without the libtest harness (the device context is thread-affine). Environment:
 //   R11_NETWORKS   random networks (default 24)       R11_SEED   seed of the generator (default 11)
-//   R11_PARTS      which parts run, a subset of "edges,tables,softmax,random" (default: all)
+//   R11_PARTS      which parts run, a subset of "edges,tables,softmax,random,large" (default: all)
+//   R11_LARGE      networks per kind of the part "large" (default 4): deep ones (9 to 40 layers with a bias and skip connections),
+//                  large batches (256 to 512), and grids above 4 x 4 (up to 8 x 8). Round 11 had left these three out.
 //   R11_PROVE      "all" (default): a STARK for every run; "some": the witness check for every run, a STARK for one run in four
 use std::collections::BTreeMap;
 
@@ -37,7 +39,7 @@ use Activation::*;
 
 fn main() {
     let device = Device::open(0).unwrap();
-    let parts = std::env::var("R11_PARTS").unwrap_or_else(|_| "edges,tables,softmax,random".into());
+    let parts = std::env::var("R11_PARTS").unwrap_or_else(|_| "edges,tables,softmax,random,large".into());
     let mut st = Stats { prove_all: std::env::var("R11_PROVE").map_or(true, |v| v != "some"), ..Stats::default() };
     if parts.contains("edges") {
         edge_cases(&device, &mut st);
@@ -51,7 +53,14 @@ fn main() {
     if parts.contains("random") {
         let n: usize = std::env::var("R11_NETWORKS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
         let seed: u64 = std::env::var("R11_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(11);
-        random_networks(&device, &mut st, n, seed);
+        random_networks(&device, &mut st, n, seed, Shape::Ordinary);
+    }
+    if parts.contains("large") {
+        let n: usize = std::env::var("R11_LARGE").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let seed: u64 = std::env::var("R11_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(11);
+        for shape in [Shape::Deep, Shape::LargeBatch, Shape::WideGrid] {
+            random_networks(&device, &mut st, n, seed + 1000, shape);
+        }
     }
     drop(device);
     st.report();
@@ -692,15 +701,44 @@ fn two_slots_suffice(skips: &[Option<i32>]) -> bool {
     true
 }
 
-fn random_net(rng: &mut Rng, index: usize) -> Net {
+/// What a random network looks like: as in round 11 (1 to 8 layers, batches up to 128, widths up to 256), or one of the three kinds
+/// that round left out.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shape {
+    Ordinary,
+    /// 9 to 40 layers of small widths
+    Deep,
+    /// batches of 256 to 512 rows, 1 to 4 layers
+    LargeBatch,
+    /// 8 tile rows and 8 tile columns everywhere: grids of up to 8 x 8 cores
+    WideGrid,
+}
+
+fn random_net(rng: &mut Rng, index: usize, shape: Shape) -> Net {
     let bits = rng.pick(&[7u32, 10]);
     let dtype = rng.pick(&[Dtype::F32, Dtype::Bf16]);
-    let batch = rng.pick(&[32u32, 32, 64, 64, 128]);
-    let depth = 1 + rng.below(8);
-    let mut dims = vec![32 * (1 + rng.below(8)) as u32];
+    let batch = match shape {
+        Shape::Ordinary => rng.pick(&[32u32, 32, 64, 64, 128]),
+        Shape::Deep => rng.pick(&[32u32, 64]),
+        Shape::LargeBatch => rng.pick(&[256u32, 384, 512]),
+        Shape::WideGrid => 256,
+    };
+    let depth = match shape {
+        Shape::Ordinary => 1 + rng.below(8),
+        Shape::Deep => 9 + rng.below(32),
+        Shape::LargeBatch => 1 + rng.below(4),
+        Shape::WideGrid => 1 + rng.below(3),
+    };
+    let widest = match shape {
+        Shape::Ordinary => 8,
+        Shape::Deep | Shape::LargeBatch => 4,
+        Shape::WideGrid => 8,
+    };
+    let width = |rng: &mut Rng| if shape == Shape::WideGrid { 256 } else { 32 * (1 + rng.below(widest)) as u32 };
+    let mut dims = vec![width(rng)];
     for _ in 0..depth {
         let prev = *dims.last().unwrap();
-        dims.push(if rng.chance(0.6) { prev } else { 32 * (1 + rng.below(8)) as u32 });
+        dims.push(if rng.chance(if shape == Shape::Deep { 0.8 } else { 0.6 }) { prev } else { width(rng) });
     }
     let acts_pool = [None, None, Relu, Relu, Relu, Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1), LeakyRelu(0.3), Softmax];
     let acts: Vec<Activation> = (0..depth).map(|_| rng.pick(&acts_pool)).collect();
@@ -726,7 +764,7 @@ fn random_net(rng: &mut Rng, index: usize) -> Net {
     let layers: Vec<Layer> = (0..depth)
         .map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l], bias: rng.chance(0.5), skip_from: skips[l] })
         .collect();
-    let mut net = Net::new(&format!("random #{index}"), dtype, bits, batch, layers);
+    let mut net = Net::new(&format!("random {shape:?} #{index}"), dtype, bits, batch, layers);
     // Amplitudes: small weights keep the exponent of an accumulator at or above the exponent of what a skip connection adds. Drawn until
     // the simulation supports the execution; one network in seven keeps its first draw (the refusals are tested too).
     let keep_first = rng.chance(1.0 / 7.0);
@@ -743,15 +781,20 @@ fn random_net(rng: &mut Rng, index: usize) -> Net {
     net
 }
 
-fn random_networks(device: &Device, st: &mut Stats, n: usize, seed: u64) {
-    println!("---- {n} random networks, seed {seed} ----");
-    let mut rng = Rng(seed);
+fn random_networks(device: &Device, st: &mut Stats, n: usize, seed: u64, shape: Shape) {
+    println!("---- {n} random networks ({shape:?}), seed {seed} ----");
+    let mut rng = Rng(seed ^ (shape as u64) << 32);
     for index in 0..n {
-        let net = random_net(&mut rng, index);
+        let net = random_net(&mut rng, index, shape);
         // one core, and a grid: rows that divide the tile rows of the batch, columns that divide every layer's tile columns
         let mt = net.batch / 32;
         let common = net.model.layers.iter().fold(0u32, |g, l| gcd(g, l.out_features / 32));
-        let grids: Vec<(u32, u32)> = (1..=4u32).flat_map(|r| (1..=4u32).map(move |c| (r, c))).filter(|&(r, c)| r * c > 1 && mt % r == 0 && common % c == 0).collect();
+        // (WideGrid: only grids with more than 4 rows or columns, up to 8 x 8)
+        let most = if shape == Shape::WideGrid { 8u32 } else { 4 };
+        let grids: Vec<(u32, u32)> = (1..=most)
+            .flat_map(|r| (1..=most).map(move |c| (r, c)))
+            .filter(|&(r, c)| r * c > 1 && mt % r == 0 && common % c == 0 && (shape != Shape::WideGrid || r > 4 || c > 4))
+            .collect();
         let desc: Vec<String> =
             net.model.layers.iter().map(|l| format!("{:?}{}{}", l.activation, if l.bias { "+b" } else { "" }, l.skip_from.map_or(String::new(), |s| format!("+s{s}")))).collect();
         println!("  #{index}: {}", desc.join(" "));

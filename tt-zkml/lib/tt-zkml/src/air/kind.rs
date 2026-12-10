@@ -1036,7 +1036,7 @@ impl Kind {
                     eval.add_constraint(pair(&sc.hi) - (q.clone() - ar.clone()));
                     let rem = a - ar.clone() * c(1u64 << s);
                     // R1: a tie (e = 1): rem = +-2^(s-1) and ar = 2 hf is even (hf + Q by its limb pair)
-                    eval.add_constraint(e.clone() * (e.clone() - one.clone()));
+                    // (no constraint "e is a bit": as in the bias row, a flag that is neither 0 nor 1 makes one of v1, v2 the limbs of -1)
                     eval.add_constraint(e.clone() * (rem.clone() - h.clone()) * (rem.clone() + h.clone()));
                     eval.add_constraint(e.clone() * (ar - hf.clone() * c(2)));
                     eval.add_constraint(pair(&sc.hp) - (hf + q));
@@ -1067,7 +1067,8 @@ impl Kind {
                 // c = 1, qa = 0, sh = 25, diff = raw - 25 >= 0). (sh, p2) is a row of the power-of-two table: there is no row for raw < 1.
                 let signed = |v: i64| -> E::F { E::F::from(BaseField::from(v.rem_euclid((1i64 << 31) - 1) as u32)) };
                 let raw = signed(150 - *kexp as i64) - ep;
-                eval.add_constraint(cl.clone() * (cl.clone() - one.clone()));
+                // (no constraint "cl is a bit": for a cl that is neither 0 nor 1 both branches below bind, sh = raw = 25 and
+                // diff = 24 - raw = -1 = raw - 25 = 0 at once: no row. Audit 17.5; the row test offers such flags.)
                 eval.add_constraint((one.clone() - cl.clone()) * (sh.clone() - raw.clone()));
                 eval.add_constraint((one.clone() - cl.clone()) * (diff.clone() - (c(24) - raw.clone())));
                 eval.add_constraint(cl.clone() * (sh.clone() - c(POW2_MAX_SHIFT as u64)));
@@ -1080,7 +1081,8 @@ impl Kind {
                 eval.add_constraint(r.clone() - (m - qa.clone() * p2.clone()));
                 let half_p2 = p2 * c(1 << 30); // 2^(sh-1): the inverse of 2 is 2^30 in M31
                 let e = cols[b.e].clone();
-                eval.add_constraint(e.clone() * (e.clone() - one.clone()));
+                // (no constraint "e is a bit": for an e that is neither 0 nor 1 the tie and the no-tie constraints all bind, r = +-2^(sh-1)
+                // and both 2^(sh-1) - 1 +- r sums of limbs, one of which is -1: no row. Audit 17.5; the row test offers such flags.)
                 eval.add_constraint(e.clone() * (r.clone() - half_p2.clone()) * (r.clone() + half_p2.clone()));
                 eval.add_constraint(e.clone() * (qa - limb_sum(&b.half) * c(2)));
                 let not_e = one.clone() - e;

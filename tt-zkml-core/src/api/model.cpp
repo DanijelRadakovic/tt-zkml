@@ -196,6 +196,35 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype, uint
                 "layer " + std::to_string(l) + ": the output of layer " + std::to_string(s) + " is added by a later layer, so it may have ReLU or no activation only");
         }
     }
+    // The outputs that later layers add are kept on the device until their last reader, and it has room for two at a time (a layer that
+    // adds its own input needs no copy). The slots are given in the order of the sources, as the operation gives them
+    // (`NetworkPlan::make`), which would stop a model that needs a third with an internal error.
+    {
+        const int32_t count = static_cast<int32_t>(layers_.size());
+        std::vector<int32_t> last_use(layers_.size() + 1, -1);  // index s + 1: the last layer that adds the output of layer s (-1: the input)
+        for (int32_t l = 0; l < count; l++) {
+            const int32_t s = layers_[l].skip_from;
+            if (s != no_skip && s != l - 1) {
+                last_use[s + 1] = l;
+            }
+        }
+        int32_t busy_until[2] = {-1, -1}, held[2] = {-2, -2};
+        for (int32_t s = -1; s < count; s++) {
+            if (last_use[s + 1] < 0) {
+                continue;
+            }
+            const int slot = busy_until[0] <= s ? 0 : (busy_until[1] <= s ? 1 : 2);
+            if (slot == 2) {
+                const auto name = [](int32_t src) { return src < 0 ? std::string("the input of the network") : "the output of layer " + std::to_string(src); };
+                throw std::invalid_argument(
+                    "the skip connections need more than two saved outputs at a time: " + name(s) + " (added by layer " + std::to_string(last_use[s + 1]) +
+                    ") would be the third, while " + name(held[0]) + " and " + name(held[1]) + " are still to be added (until layers " +
+                    std::to_string(busy_until[0]) + " and " + std::to_string(busy_until[1]) + ")");
+            }
+            busy_until[slot] = last_use[s + 1];
+            held[slot] = s;
+        }
+    }
     for (size_t l = 0; l < layers_.size(); l++) {
         const auto& s = layers_[l];
         if (s.in_features == 0 || s.out_features == 0 || s.in_features % 32 != 0 || s.out_features % 32 != 0) {

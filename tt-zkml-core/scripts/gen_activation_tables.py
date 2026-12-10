@@ -187,9 +187,9 @@ def wide_files(here, note):
         rs += [f"    [ // e = {W_SOFTMAX_E_MIN + i}", rows(t, "        "), "    ],"]
     cpp += ["};", "// clang-format on", "", "}  // namespace zkml::activation_tables::wide", ""]
     rs += ["];", ""]
-    with open(os.path.join(here, "..", "src", "common", "activation_tables_wide.hpp"), "w") as f:
+    with open(os.path.join(here, "..", "src", "common", "activation_tables_wide.hpp"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(cpp))
-    with open(os.path.join(here, "..", "..", "tt-zkml", "lib", "tt-zkml", "src", "air", "act_tables_wide.rs"), "w") as f:
+    with open(os.path.join(here, "..", "..", "tt-zkml", "lib", "tt-zkml", "src", "air", "act_tables_wide.rs"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(rs))
     print(f"wide: checksum 0x{h:016X}, {len(KINDS)} kinds x {n_e} exponents x {n} entries; softmax 0x{hs:016X}, {n_se} exponents")
 
@@ -305,9 +305,9 @@ def main():
 
     out_cpp = os.path.join(here, "..", "src", "common", "activation_tables.hpp")
     out_rs = os.path.join(here, "..", "..", "tt-zkml", "lib", "tt-zkml", "src", "air", "act_tables.rs")
-    with open(out_cpp, "w") as f:
+    with open(out_cpp, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(cpp))
-    with open(out_rs, "w") as f:
+    with open(out_rs, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(rs))
     print(f"checksum 0x{h:016X}, {len(KINDS)} kinds x {n_e} exponents")
     wide_files(here, note)
