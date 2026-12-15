@@ -5,7 +5,7 @@
 //     luminair-bench eval <batch> <model directory> <data directory> [batches]         its accuracy on the test set
 //
 // `default`: LuminAIR as it is (stwo's default parameters: blow-up 2, 3 queries, 5 bits of proof of work). `matched`: the same prover and
-// verifier with the parameters of tt-zkml (blow-up 4, 64 queries, 16 bits).
+// verifier with the parameters of tt-zkml (blow-up 4, 118 queries, 16 bits).
 
 #[path = "../../common/net.rs"]
 mod net;
@@ -78,7 +78,7 @@ fn main() {
         std::process::exit(2);
     }
     let matched = args[0] == "matched";
-    let config = if matched { PcsConfig { pow_bits: 16, fri_config: FriConfig::new(0, 2, 64) } } else { PcsConfig::default() };
+    let config = if matched { PcsConfig { pow_bits: 16, fri_config: FriConfig::new(0, 2, 118) } } else { PcsConfig::default() };
     let n = net::net_from_args(&args[1..]);
 
     // The graph: x [batch, K0], per layer a weight [K, N], matmul, ReLU on every layer but the last (which may have a softmax: luminal's,

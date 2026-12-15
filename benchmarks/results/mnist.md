@@ -1,6 +1,6 @@
 # Trained MNIST networks: tt-zkml against LuminAIR
 
-- AMD Ryzen 7 7700X 8-Core Processor, load 14.43 12.47 8.21, 2026-12-08T22:22Z, batch 32, 312 batches
+- AMD Ryzen 7 7700X 8-Core Processor, load 7.98 6.87 5.25, 2026-12-15T12:20Z, batch 32, 312 batches
 - mlp_128_64: 800-128-64-32 (3 layers), 97.24 % in 32-bit floats
 - mlp_256_128: 800-256-128-32 (3 layers), 97.95 % in 32-bit floats
 - deep_8: 800, 7 x 64, 32 (8 layers), 97.56 % in 32-bit floats
@@ -37,10 +37,10 @@
 
 | Network | Multiply-adds | tt-zkml: forward | LuminAIR: forward | tt-zkml: prove | LuminAIR: prove | LuminAIR / tt-zkml | tt-zkml: verify | tt-zkml: proof | tt-zkml: memory | LuminAIR: memory |
 |---|---|---|---|---|---|---|---|---|---|---|
-| mlp_128_64 | 3.60 M | 0.20 ms | 485 ms | 1.06 s | 12.75 s | 12.0x | 38 ms | 2.5 MiB | 1.1 GiB | 14.7 GiB |
-| mlp_256_128 | 7.73 M | 0.27 ms | 964 ms | 2.12 s | 25.60 s | 12.1x | 60 ms | 2.8 MiB | 2.1 GiB | 29.4 GiB |
-| deep_8 | 2.49 M | 0.19 ms | 314 ms | 734 ms | 10.50 s | 14.3x | 33 ms | 3.1 MiB | 0.8 GiB | 14.7 GiB |
-| deep_32 | 5.64 M | 0.35 ms | 647 ms | 1.45 s | 21.82 s | 15.1x | 103 ms | 7.0 MiB | 1.4 GiB | 29.5 GiB |
-| deep_128 | 18.22 M | 0.93 ms | - | 4.64 s | - | - | 185 ms | 22.5 MiB | 3.9 GiB | - |
-| deep_512 | 68.55 M | 3.41 ms | - | 16.05 s | - | - | 743 ms | 84.4 MiB | 14.0 GiB | - |
-| deep_1000 | 132.51 M | 9.22 ms | - | 31.55 s | - | - | 1.72 s | 163.1 MiB | 26.7 GiB | - |
+| mlp_128_64 | 3.60 M | 0.18 ms | 447 ms | 952 ms | 10.33 s | 10.8x | 40 ms | 4.3 MiB | 1.1 GiB | 14.7 GiB |
+| mlp_256_128 | 7.73 M | 0.25 ms | 952 ms | 1.89 s | 20.63 s | 10.9x | 58 ms | 4.9 MiB | 2.1 GiB | 29.4 GiB |
+| deep_8 | 2.49 M | 0.19 ms | 298 ms | 717 ms | 10.47 s | 14.6x | 40 ms | 5.4 MiB | 0.8 GiB | 14.7 GiB |
+| deep_32 | 5.64 M | 0.33 ms | 635 ms | 1.48 s | 21.12 s | 14.3x | 120 ms | 12.2 MiB | 1.4 GiB | 29.5 GiB |
+| deep_128 | 18.22 M | 0.93 ms | - | 4.48 s | - | - | 232 ms | 39.3 MiB | 3.9 GiB | - |
+| deep_512 | 68.55 M | 3.56 ms | - | 16.36 s | - | - | 1.00 s | 147.6 MiB | 14.0 GiB | - |
+| deep_1000 | 132.51 M | 9.98 ms | - | 31.25 s | - | - | 2.09 s | 285.1 MiB | 26.7 GiB | - |

@@ -243,12 +243,14 @@ finite before and after the dtype's rounding (G6). Constraint degrees are at mos
 
 ## 6. Assumptions and limits
 
-* stwo's DEEP-ALI + FRI soundness holds with the verifier-chosen parameters (blowup 4, 64 queries, 16 bits of proof of work for the queries and 16 for
-  the out-of-domain point), and the lifted-Merkle PCS binds columns of mixed sizes. Security estimates (round 3 corrected the earlier "about 80 bits
-  proven"): about 144 bits under the conjectured capacity-level soundness of FRI, which is disputed; under proven analyses about 66 bits with a concrete
-  proximity parameter (80 bits is the unattainable limit of the Johnson bound), about 59 bits in the unique-decoding regime, and a commit-phase term of
-  about 2^-58 at the largest supported domain, which proof of work does not improve. The LogUp error is at most about 2^-93 at the lookup budget and the
-  DEEP error about 2^-97. More queries or a larger blowup are needed for a proven level above 64 bits.
+* stwo's DEEP-ALI + FRI soundness holds with the verifier-chosen parameters (blowup 4, 118 queries since 2026-12-10, section 22; 16 bits of proof
+  of work for the queries and 16 for the out-of-domain point), and the lifted-Merkle PCS binds columns of mixed sizes. Security estimates: the
+  query phase has about 96 bits in the unique-decoding regime (`118 * log2(8/5) + 16`), which is the analysis the parameters are chosen for;
+  about 252 bits under the conjectured capacity-level soundness of FRI, which is disputed. The terms that the queries do not change: the LogUp
+  error at most about 2^-93 at the lookup budget, the DEEP error about 2^-97, and the commit phase, which under unique decoding is only
+  estimated (about 2^-89 for an ordinary statement, section 22) and under the Johnson-bound analysis was about 2^-58 at the largest supported
+  domain. With 64 queries, the setting of rounds 3 to 13, the query phase had about 59 bits under unique decoding and about 66 with a concrete
+  proximity parameter. 128 proven bits are out of reach of a 124-bit field.
 * The Fiat-Shamir transcript is Blake2s with the statement mixed in first.
 * Supported ranges: `kx, kw in [-122, 127]` (every finite f32), a quantization shift of at least 1 for every non-zero float, `K <= 8192`, right shift of the requantization at most 20,
   at most 1024 layers (64 until 2026-12, sections 14.4 and 16), every tensor at most `2^24` elements, fewer than p range lookups in total (G4), finite public floats before and after the dtype's
@@ -1195,3 +1197,81 @@ Closed: the open item "a negative shift is refused, not rounded" of the work on 
 seen in round 10 (a layer with all-zero weights and a skip connection from a finer source: a residual block whose last layer is
 zero). Left: a shift above 20 is refused (C1, R9W-2); the rounding costs at most half a unit of the accumulator per added value,
 which is below what the requantization of the layer discards in every case but a left shift.
+
+## 21. Cleanups after round 13
+
+Five small things that the rounds above had left (2026-12-10). No independent review.
+
+* **Three constraints that the others imply are gone**: in the bias row that `cl` and that `e` are bits, in the rounding of a skip
+  connection that the tie flag is a bit (sections 17.5 and 20.4: a flag that is neither 0 nor 1 makes both branches bind, and then
+  there is no row). A comment stands where each was. The row tests offer such flags (2, -1 and 2 at once) and accept none of them, as
+  before. The three other constraints of the bias row that section 17.5 calls redundant for soundness (`m` is its limb sum, and the
+  two details of the clamped shift) STAY: without them other malformed or non-normalized committed floats would have a row, which is
+  not a change for a cleanup. `mutation_r13.py` has the tie flag's mutation no more.
+* **`gen_activation_tables.py` writes its four files with a fixed encoding and line ending** (finding T1 of section 18.2). Run in a
+  plain C locale, where it failed on the copyright sign: the four table files are byte for byte the committed ones.
+* **A model that needs a third saved output for its skip connections is refused when it is made**, with a message that names the
+  outputs (`Model`'s constructor; it reached an internal assertion of the operation, with a backtrace, at the first forward pass).
+  `SkipConnectionsNeedAtMostTwoSavedOutputs` in `test_model_api.cpp`.
+* **The device against the circuit, for what round 11 had left out** (section 18.1): `tests/r11_device.rs` has a part `large` with
+  three more kinds of random networks: 9 to 40 layers with a bias and skip connections, batches of 256 to 512 rows, and 8 tile rows
+  and columns everywhere on grids above 4 x 4 (up to 8 x 8). Run with 12 networks of each kind: 72 runs, 58 proved and verified, 14
+  refused by the host (a bias too large for the input), no mismatch; 12 of the runs on grids above 4 x 4. By default the part has 4
+  networks of each kind (694 runs in all: 645 proved, 49 refused, no mismatch).
+* **`mutation_r9.py` runs again**: seven of its patterns were those of the matmul before round 13.
+
+All suites after the five: the C++ device suites (52, 5 and 12 tests), the C ABI (5), Python (12), the Rust suite with the three
+device programs.
+
+## 22. The proven security level: 118 queries
+
+2026-12-10. No independent review; the security figures are an analysis on paper, not something a test can show.
+
+**The decision.** `N_QUERIES` in `proof.rs` goes from 64 to 118; the blow-up (4) and the proof of work (16 bits) stay.
+
+**Why 118.** With 64 queries only the CONJECTURED soundness of FRI gave more than 100 bits; the proven analyses gave 59 (unique decoding)
+to 66 (a concrete proximity parameter). In the unique-decoding regime a query catches a word farther than `(1 - rate) / 2 = 3/8` from the
+code with probability 3/8, so each query is worth `log2(8/5) = 0.678` bits: 118 queries give 80 bits, 96 with the proof of work. More
+queries would buy nothing, because the other terms are bounded by the field of 124 bits: lookups about 2^-93, the out-of-domain point
+about 2^-97, and the commit phase. For the commit phase under unique decoding there is only an ESTIMATE here, `columns * domain / 2^124`,
+about 2^-89 for an ordinary statement and less for a larger one; it was not derived rigorously and nobody checked it. So: the query
+phase has 96 proven bits, the proof as a whole about 89 at best, and the commit-phase term is the open point.
+
+**What it costs** (`docs/security_cost.sh`, results in `docs/security_cost.txt`; `examples/security_cost.rs`; four networks, release
+build, measured 2026-12-10 on a Ryzen 7 7700X; `security_cost.txt` is that run), against 64 queries:
+
+| Setting | query phase, proven | proving time | prover memory | proof size | verification (with key) |
+|---|---|---|---|---|---|
+| blow-up 4, 64 queries (before) | 59 bits | 1 | 1 | 1 | 1 |
+| blow-up 4, 90 queries | 77 bits | 1.00 to 1.13 | 1.00 | 1.34 to 1.37 | 1.17 to 1.26 |
+| **blow-up 4, 118 queries (chosen)** | 96 bits | 0.97 to 1.34 | 1.00 | 1.71 to 1.76 | 1.33 to 1.46 |
+| blow-up 8, 97 queries | 96.5 bits | 1.24 to 1.42 | 1.77 to 1.93 | 1.45 to 1.48 | 1.22 to 1.35 |
+
+The largest of the four (batch 64, four layers of 512): 7.30 s, 7.63 GiB, 3.16 MiB, 25.7 ms before; 7.63 s, 7.60 GiB, 5.40 MiB, 34.2 ms
+with 118 queries. The 1.34 in the proving time is the smallest network (153 ms to 206 ms); the three larger ones are within 5 %.
+Blow-up 8 gives the same level with smaller proofs but nearly twice the prover's memory, and memory is what limits the size of a
+network, so it was not taken.
+
+**What changes for a user.** The parameters are mixed into the transcript and into the model's identifier, so proofs, verifying keys
+and commitment identifiers made before the change are not accepted after it, and the other way round. `max_proof_bytes` follows the
+constant. The numbers in `benchmarks/` were measured again with 118 queries (LuminAIR "matched" at 118 too).
+
+## 23. A card state in which the 10-bit kernels compute wrong values (open)
+
+2026-12-15, on a machine taken over as it was (a Blackhole p150b). Not explained.
+
+* **What was seen.** With 10-bit activations, every run on a grid of cores came back with wrong values on all cores but the first, and
+  the 10-bit softmax on one core was wrong too: `tests/proof.rs` stopped at its first 10-bit softmax, `tests/r11_device.rs` had 98
+  mismatches (all of them 10 bits on a grid), and 8 networks of the Modulus benchmark failed in the prover. 7-bit runs, also on grids,
+  and 10-bit runs on one core without a softmax were right. It was the same at every run. The wrong values were in whole tile rows 0
+  to 3 and 16 to 23 (single iterations of an SFPU sweep), in the requantized output and, with random weights, in the accumulators.
+* **Nothing wrong was accepted.** The prover refuses a trace that is not the integer computation ("output[i] = .., but the
+  requantization gives ..").
+* **A reset of the card (`tt-smi -r 0`) removed it.** After it: `proof.rs` passes, `r11_device.rs` 694 runs, 645 proved, 49 refused,
+  no finding, the whole Rust suite passes, and the state did not come back after that suite and 35 minutes of benchmark runs. The
+  kernel binaries were the same before and after (the JIT cache had only hits).
+* **What that means.** The 10-bit kernels depend on some state of the Tensix coprocessor that a reset sets and that a program launch
+  does not, and that something run on the card before had changed on the cores other than the first. Which state is not known: the
+  reset removed the evidence. One candidate, not confirmed: the kernels use `ADDR_MOD_7` in 23 places and never set it (they rely on
+  tt-metal's SFPU initialization). To do: find the state (set the candidates to other values on purpose, before a run) and make the
+  kernels set what they need.

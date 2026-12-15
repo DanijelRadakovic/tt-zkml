@@ -90,13 +90,21 @@ const LOG_BLOWUP_FACTOR: u32 = 2;
 const LOG_LAST_LAYER_DEGREE_BOUND: u32 = 0;
 
 const POW_BITS: u32 = 16;
-const N_QUERIES: usize = 64;
+const N_QUERIES: usize = 118;
 const FOLD_STEP: u32 = 1;
 
-/// The commitment parameters for traces of at most `2^max_log_size` rows: blowup 4, 64 queries and 16 bits of proof of work. Security: about
-/// 64 * 2 + 16 = 144 bits under the conjectured (capacity-level) FRI soundness, which is disputed; under proven analyses it is far lower: 80 bits is the
-/// limit of the Johnson bound that no concrete parameter reaches, about 66 bits with a concrete proximity parameter, about 59 bits in the
-/// unique-decoding regime, and the commit-phase term at the largest supported domain is about 2^-58 (see docs/audit.md).
+/// The commitment parameters for traces of at most `2^max_log_size` rows: blowup 4, 118 queries and 16 bits of proof of work.
+///
+/// Security (docs/audit.md, section 22). The queries are chosen for the PROVEN analysis in the unique-decoding regime: a query catches a
+/// word that is farther than (1 - 1/4) / 2 from the code with probability 3/8, so 118 queries give 118 * log2(8/5) = 80 bits, and
+/// 96 with the proof of work. (64 queries, the setting until 2026-12-10, gave 59.) The other terms of that analysis do not depend on
+/// the queries but on the field, which has 124 bits: the lookups about 2^-93, the out-of-domain point about 2^-97, and the commit
+/// phase, which is ESTIMATED, not derived, at (columns * domain) / 2^124: about 2^-89 for an ordinary statement, less for a larger
+/// one. So the proof as a whole has about 89 proven bits at best, and more queries would not raise it. Under the conjectured
+/// (capacity-level) soundness of FRI, which is disputed, the queries alone would be 118 * 2 + 16 bits.
+/// What 118 queries cost against 64 (measured, docs/security_cost.txt): proofs 1.7 times larger, verification 1.3 to 1.5 times slower,
+/// the prover's time and memory unchanged. A blow-up of 8 with 97 queries gives the same level with proofs 15 % smaller, but nearly
+/// twice the prover's memory, which is what limits the size of a network.
 ///
 /// The model tree (tree 0, stwo's "preprocessed" tree) is lifted to the size of the largest weight tensor only, so that the model commitment does not
 /// depend on the batch size or on anything else of a particular proof.

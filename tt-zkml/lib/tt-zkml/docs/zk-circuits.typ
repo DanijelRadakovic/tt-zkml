@@ -557,7 +557,7 @@ The verifier's work is proportional to the input and the output, not to the mode
 + the number of commitments and sampled columns is that of the statement; the lookup elements are drawn after the base trace and the claimed sums are mixed into the transcript
   before the interaction trace is committed;
 + $sum_c "claimed"_c + P = 0$ (it is bound to the per-row LogUp constraints by the framework, and must vanish for each relation: they have independent random elements);
-+ the stwo verification (composition polynomial at the out-of-domain point, FRI, proof of work) succeeds with the verifier's parameters: blowup 4, 64 queries, 16 bits of proof of work.
++ the stwo verification (composition polynomial at the out-of-domain point, FRI, proof of work) succeeds with the verifier's parameters: blowup 4, 118 queries, 16 bits of proof of work.
 
 = Supported ranges and the integer bounds that prevent wrap-around
 
