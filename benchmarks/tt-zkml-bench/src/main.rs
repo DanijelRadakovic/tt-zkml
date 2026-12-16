@@ -6,6 +6,9 @@
 //
 // ACT_BITS=10 in the environment: activations of 10 bits and a sign instead of 7 (the weights stay at 7).
 // NO_PROVE=1: the forward pass and the precision only, for a network whose proof does not fit the memory.
+// DUMP_NET=<directory>: also write the network (without padding), its input and the float reference there, for float_vs_zk/ttnn_float.py.
+// POWER_SECS=<seconds>: also run the forward pass in a loop for that long and sample the power of the cards (float_vs_zk/README.md);
+//     the CPU time of the loop and of the proof is reported too.
 
 #[path = "../../common/net.rs"]
 mod net;
@@ -15,6 +18,77 @@ use tt_zkml::modelfile::ModelFile;
 use tt_zkml::proof::{self, ModelCommitment, VerifyingKey};
 use tt_zkml::witness::PublicInputs;
 use tt_zkml::{device, Activation, Device, Dtype, Layer, Model};
+
+/// The power sensors of the cards (hwmon devices named `blackhole`, microwatts, a resolution of 1 W), in the order of their names.
+fn power_sensors() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir("/sys/class/hwmon")
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| std::fs::read_to_string(p.join("name")).map(|n| n.trim() == "blackhole").unwrap_or(false))
+        .map(|p| p.join("power1_input"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Samples every sensor every 50 ms until `stop` is set: the mean of each, in watts.
+fn sample_power(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<Vec<f64>> {
+    std::thread::spawn(move || {
+        let sensors = power_sensors();
+        let (mut sum, mut n) = (vec![0f64; sensors.len()], 0u32);
+        loop {
+            for (s, p) in sum.iter_mut().zip(&sensors) {
+                *s += std::fs::read_to_string(p).ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0) / 1e6;
+            }
+            n += 1;
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        sum.iter().map(|s| s / n as f64).collect()
+    })
+}
+
+/// `f` while the power is sampled: its result and the mean of every sensor.
+fn with_power<T>(f: impl FnOnce() -> T) -> (T, Vec<f64>) {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h = sample_power(stop.clone());
+    let r = f();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    (r, h.join().unwrap())
+}
+
+/// The CPU time of this process so far, of all its threads, in ms (user and system, from /proc: clock ticks of 10 ms).
+fn cpu_ms() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    let t = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (t(11) + t(12)) * 10.0
+}
+
+fn watts(v: &[f64]) -> String {
+    v.iter().map(|w| format!("{w:.2}")).collect::<Vec<_>>().join("/")
+}
+
+/// `DUMP_NET`: the network as `net::trained_net` reads it, with `input.f32`, `reference.f64` (the outputs that count) and the batch.
+fn dump_net(dir: &str, n: &net::Net) {
+    let dir = std::path::Path::new(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let dims = n.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+    let meta = format!("dims {dims}\nlast {}\noutputs {}\nbatch {}\n", if n.softmax { "softmax" } else { "none" }, n.outputs, n.batch);
+    std::fs::write(dir.join("meta.txt"), meta).unwrap();
+    for (l, w) in n.weights.iter().enumerate() {
+        std::fs::write(dir.join(format!("w{l}.f32")), f32s(w)).unwrap();
+    }
+    for (l, b) in n.biases.iter().enumerate() {
+        std::fs::write(dir.join(format!("b{l}.f32")), f32s(b)).unwrap();
+    }
+    std::fs::write(dir.join("input.f32"), f32s(&n.input)).unwrap();
+    std::fs::write(dir.join("reference.f64"), n.used(&n.reference()).iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+}
 
 fn layers_of(n: &net::Net) -> Vec<Layer> {
     (0..n.layers())
@@ -91,6 +165,11 @@ fn main() {
     }
     let dtype = if args[0] == "bf16" { Dtype::Bf16 } else { Dtype::F32 };
     let n = net::net_from_args(&args[1..]);
+    if let Ok(dir) = std::env::var("DUMP_NET") {
+        // (a generated network: without the padding that only tt-zkml needs)
+        let plain: Vec<String> = args[1..].iter().enumerate().map(|(i, a)| if i == 2 { a.split('+').filter(|p| !p.starts_with("pad")).collect::<Vec<_>>().join("+") } else { a.clone() }).collect();
+        dump_net(&dir, &net::net_from_args(&plain));
+    }
     let layers = layers_of(&n);
     let model_file = ModelFile { dtype, layers, weights: n.weights.clone(), activation_bits: activation_bits(), biases: n.biases.clone() };
 
@@ -113,18 +192,49 @@ fn main() {
     }
     runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let forward_ms = runs[runs.len() / 2];
+    // The power: the cards at rest (the device open, nothing running), then the forward pass in a loop.
+    let mut power: Vec<(&str, String)> = Vec::new();
+    let mut extra: Vec<(&str, f64)> = Vec::new();
+    let power_secs: f64 = std::env::var("POWER_SECS").ok().map(|s| s.parse().expect("POWER_SECS")).unwrap_or(0.0);
+    if power_secs > 0.0 {
+        let ((), idle) = with_power(|| std::thread::sleep(std::time::Duration::from_secs_f64(3.0)));
+        let c0 = cpu_ms();
+        let ((count, loop_ms, loop_cpu), busy) = with_power(|| {
+            let (t, mut count) = (Instant::now(), 0u32);
+            while t.elapsed().as_secs_f64() < power_secs {
+                trace = model.forward(&n.input, n.batch as u32).unwrap();
+                count += 1;
+            }
+            (count, net::ms(t), cpu_ms() - c0)
+        });
+        extra.push(("loop_execute_ms", loop_ms / count as f64));
+        extra.push(("loop_cpu_ms", loop_cpu / count as f64));
+        power.push(("idle_w", watts(&idle)));
+        power.push(("execute_w", watts(&busy)));
+    }
 
     if std::env::var("NO_PROVE").is_ok() {
         let out = trace.dequantized_output();
         let p = net::precision(&n.used(&n.reference()), &n.used(&out), n.batch);
-        net::report(&system(dtype), &n, &[("setup_ms", load_ms), ("first_run_ms", first_ms), ("execute_ms", forward_ms)], &p);
+        let mut fields = vec![("setup_ms", load_ms), ("first_run_ms", first_ms), ("execute_ms", forward_ms)];
+        fields.extend(extra);
+        power.iter().for_each(|(k, v)| println!("power {k} {v}"));
+        net::report(&system(dtype), &n, &fields, &p);
         drop(model);
         drop(dev);
         return;
     }
-    let t = Instant::now();
-    let proof = proof::prove(&model_file, &n.input, &trace).unwrap();
-    let prove_ms = net::ms(t);
+    let c0 = cpu_ms();
+    // (the time inside: the sampling thread ends up to 50 ms after the proof)
+    let ((proof, prove_ms), prove_w) = with_power(|| {
+        let t = Instant::now();
+        let proof = proof::prove(&model_file, &n.input, &trace).unwrap();
+        (proof, net::ms(t))
+    });
+    if power_secs > 0.0 {
+        extra.push(("prove_cpu_ms", cpu_ms() - c0));
+        power.push(("prove_w", watts(&prove_w)));
+    }
     let bytes = proof.to_bytes();
 
     // The verifier's side: the commitment of the model (once per model), a key (once per model and batch size), then a verification.
@@ -140,22 +250,20 @@ fn main() {
     let verify_key_ms = net::ms(t);
 
     let out = trace.dequantized_output();
-    assert_eq!(out, proof.dequantized_output());
+    assert_eq!(out, proof.output);
     let p = net::precision(&n.used(&n.reference()), &n.used(&out), n.batch);
-    net::report(
-        &system(dtype),
-        &n,
-        &[
-            ("setup_ms", load_ms + commit_ms),
-            ("first_run_ms", first_ms),
-            ("execute_ms", forward_ms),
-            ("prove_ms", prove_ms),
-            ("verify_ms", verify_ms),
-            ("verify_with_key_ms", verify_key_ms),
-            ("proof_kib", bytes.len() as f64 / 1024.0),
-        ],
-        &p,
-    );
+    let mut fields = vec![
+        ("setup_ms", load_ms + commit_ms),
+        ("first_run_ms", first_ms),
+        ("execute_ms", forward_ms),
+        ("prove_ms", prove_ms),
+        ("verify_ms", verify_ms),
+        ("verify_with_key_ms", verify_key_ms),
+        ("proof_kib", bytes.len() as f64 / 1024.0),
+    ];
+    fields.extend(extra);
+    power.iter().for_each(|(k, v)| println!("power {k} {v}"));
+    net::report(&system(dtype), &n, &fields, &p);
     drop(model);
     drop(dev);
 }

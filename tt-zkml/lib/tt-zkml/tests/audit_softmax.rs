@@ -249,7 +249,7 @@ fn a5_too_many_features_are_refused() {
         assert!(VerifyingKey::new(&model, 1).is_err());
         let mut forged = proof.clone();
         forged.specs[0].n = n as usize;
-        forged.output = vec![0; 2 * n as usize];
+        forged.output = vec![0.0; 2 * n as usize];
         let inputs = PublicInputs { model: model.clone(), input: public.input.clone() };
         assert!(proof::verify(&forged, &inputs).is_err());
         assert!(proof::verify(&proof, &inputs).is_err());
@@ -376,7 +376,7 @@ fn a10_the_exponent_after_a_softmax() {
     assert_eq!(exps[0].1, 7);
     assert_eq!(exps[1].0, 7 + w.specs[1].kw as i64 + w.specs[1].ko as i64);
     let proof = prove_witness(&w).unwrap();
-    let got = proof.dequantized_output();
+    let got = proof.output.clone();
     // the float network
     let (s0, s1) = (w.specs[0], w.specs[1]);
     let mut want = Vec::new();

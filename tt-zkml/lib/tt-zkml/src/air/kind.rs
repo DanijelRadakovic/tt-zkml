@@ -361,6 +361,53 @@ pub enum Kind {
     ActTable { aid: u32, act: Activation, bits: u32 },
     /// The softmax of the requantized values of a layer: one row per row of the batch. `eidx`: the table of exp of the layer's exponent.
     Softmax { layer: usize, spec: LayerSpec, consumers: u32, eidx: u32 },
+    /// The output of the network as floats ([`OutCols`]): one row per output element. It reads the integer `o` of the last layer
+    /// and yields the float `o * 2^-eout`, which is the PUBLIC output of the statement. `spec`: the last layer; `eout`: the exponent
+    /// of its output ([`exponents`]); `tag`: of the float relation ([`tag_fout`]).
+    Output { spec: LayerSpec, eout: i32, tag: u32 },
+}
+
+/// The tag of the public output floats in the float relation: behind the input (0) and the weights of the layers (`l + 1`).
+pub fn tag_fout(layers: usize) -> u32 {
+    layers as u32 + 1
+}
+
+/// The columns of an output row: the integer output `o` of the network and the float it stands for, `o * 2^-E` (`E` the exponent of
+/// the output, a constant of the statement), as the triple `(s, m, e')` of [`crate::witness::float_parts`]: the value is
+/// `(-1)^s * m * 2^(e' - 150)` with a 24-bit significand.
+///
+/// ```text
+///   sg (sg - 1) = 0                a = (1 - 2 sg) o               the sign and the magnitude
+///   z_k (z_k - 1) = 0, sum z_k = 1                                k = 0 .. bits: the number of bits of a (0: a = 0)
+///   u1 = a - sum_{k>=1} z_k 2^(k-1) >= 0                          2^(k-1) <= a
+///   u2 = sum_{k>=1} z_k (2^k - 1) - a >= 0                        a <= 2^k - 1     (k = 0: both give a = 0)
+///   sg z_0 = 0                                                    a zero is +0.0
+///   m = a * sum_{k>=1} z_k 2^(24-k)                               the significand, normalized: 2^23 <= m < 2^24, or 0
+///   e' = z_0 + sum_{k>=1} z_k (126 + k - E)                       the biased exponent (1 for a zero, as float_parts has it)
+/// ```
+///
+/// `u1` and `u2` are limb pairs of the range table (below `2^15`: no wrap, so the two bounds hold in the integers and `a` has
+/// exactly `k` bits). The row consumes `(o)` from the tensor relation, where the last layer yields its output once, and yields
+/// `(sg, m, e')` to the float relation, where the verifier consumes the public floats. `E` is in a range in which every such float
+/// is a normal one ([`super::spec::out_exponent_min`] `..=` [`super::spec::OUT_EXPONENT_MAX`], `validate_exponents`).
+#[derive(Debug, Clone)]
+pub struct OutCols {
+    pub o: usize,
+    pub sg: usize,
+    pub a: usize,
+    pub m: usize,
+    pub ep: usize,
+    pub u1: [usize; 2],
+    pub u2: [usize; 2],
+    /// `bits + 1` flags.
+    pub z: Vec<usize>,
+    pub total: usize,
+}
+
+impl OutCols {
+    pub fn of(bits: u32) -> Self {
+        Self { o: 0, sg: 1, a: 2, m: 3, ep: 4, u1: [5, 6], u2: [7, 8], z: (9..9 + bits as usize + 1).collect(), total: 10 + bits as usize }
+    }
 }
 
 /// A preprocessed column: constants of the statement.
@@ -403,6 +450,10 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
             continue;
         }
         kinds.push(Kind::Requant { layer: l, spec, consumers, act });
+    }
+    // the public output: the floats the integers of the last layer stand for
+    if let Some(last) = specs.last() {
+        kinds.push(Kind::Output { spec: *last, eout: exps[specs.len() - 1].1.clamp(-1000, 1000) as i32, tag: tag_fout(specs.len()) });
     }
     kinds.push(Kind::Table);
     kinds.push(Kind::Pow2Table);
@@ -761,6 +812,7 @@ impl Kind {
             Kind::Pow2Table => POW2_LOG_SIZE,
             Kind::ActTable { act, bits, .. } => log_rows(act.n_tables_bits(*bits) * table_len(*bits)),
             Kind::Softmax { spec, .. } => log_rows(spec.m),
+            Kind::Output { spec, .. } => log_rows(spec.matmul_rows()),
         }
     }
 
@@ -780,6 +832,7 @@ impl Kind {
             Kind::Pow2Table => "tt_zkml_pow2".to_string(),
             Kind::ActTable { aid, .. } => format!("tt_zkml_act{aid}"),
             Kind::Softmax { layer, .. } => format!("tt_zkml_l{layer}_softmax"),
+            Kind::Output { .. } => "tt_zkml_output".to_string(),
         }
     }
 
@@ -793,6 +846,7 @@ impl Kind {
             Kind::Pow2Table => &["sh", "p2"],
             Kind::ActTable { .. } => &["e", "r", "out"],
             Kind::Softmax { .. } => &["i", "real", "mult"],
+            Kind::Output { .. } => &["i", "j", "real"],
         };
         names.iter().map(|n| format!("{}_{n}", self.prefix())).collect()
     }
@@ -863,6 +917,10 @@ impl Kind {
             Kind::Softmax { spec, consumers, .. } => {
                 vec![build(&|r| if r < spec.m { r as u32 } else { 0 }), build(&|r| (r < spec.m) as u32), build(&|r| if r < spec.m { *consumers } else { 0 })]
             }
+            Kind::Output { spec, .. } => {
+                let real = spec.matmul_rows();
+                vec![build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }), build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }), build(&|r| (r < real) as u32)]
+            }
         };
         ids.into_iter().zip(values).map(|(id, values)| PreCol { id, log_size, values }).collect()
     }
@@ -875,6 +933,7 @@ impl Kind {
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => 1,
             Kind::Softmax { spec, .. } => SmCols::of(spec).total,
+            Kind::Output { spec, .. } => OutCols::of(spec.bits).total,
         }
     }
 
@@ -1020,6 +1079,16 @@ impl Kind {
             Kind::Table => vec![Use::RangeYield { value: Src::Pre(0), num: Num::NegCol(0) }],
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
             Kind::ActTable { aid, .. } => vec![Use::ActYield { aid: *aid, e: Src::Pre(0), r: Src::Pre(1), out: Src::Pre(2), num: Num::NegCol(0) }],
+            Kind::Output { spec, tag, .. } => {
+                let c = OutCols::of(spec.bits);
+                // the integer output is read once (the last layer yields it once); the float is yielded once, to the verifier
+                let mut uses = vec![
+                    Use::Tensor { tag: tag_x((*tag - 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(c.o), num: Num::Pre(2) },
+                    Use::Float { tag: *tag, i: Src::Pre(0), j: Src::Pre(1), s: Src::Col(c.sg), m: Src::Col(c.m), ep: Src::Col(c.ep), num: Num::NegPre(2) },
+                ];
+                uses.extend(c.u1.iter().chain(&c.u2).map(|&i| Use::Range { value: Src::Col(i), offset: 0 }));
+                uses
+            }
             Kind::Softmax { layer, spec, eidx, .. } => {
                 let c = SmCols::of(spec);
                 let aid = act_table_id(&spec.act, *layer);
@@ -1144,6 +1213,41 @@ impl Kind {
                 eval.add_constraint(not_e * (limb_sum(&b.v2) - (half_p2 - one - r)));
             }
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => {}
+            Kind::Output { spec, eout, .. } => {
+                // The float `o * 2^-E` of an integer output `o`, as (sign, significand, biased exponent): see `OutCols`.
+                let oc = OutCols::of(spec.bits);
+                let one = E::F::one();
+                let signed = |v: i64| -> E::F { E::F::from(BaseField::from(v.rem_euclid((1i64 << 31) - 1) as u32)) };
+                let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * c(LIMB_BASE as u64);
+                let (o, sg, a, m, ep) = (cols[oc.o].clone(), cols[oc.sg].clone(), cols[oc.a].clone(), cols[oc.m].clone(), cols[oc.ep].clone());
+                // O1, O2: the sign and the magnitude
+                eval.add_constraint(sg.clone() * (sg.clone() - one.clone()));
+                eval.add_constraint(a.clone() - (one.clone() - sg.clone() * c(2)) * o);
+                // O3: one flag z_k is set: k is the number of bits of the magnitude
+                let (mut flags, mut lo, mut hi, mut scale, mut e_of) = (E::F::zero(), E::F::zero(), E::F::zero(), E::F::zero(), E::F::zero());
+                for (k, &zi) in oc.z.iter().enumerate() {
+                    let z = cols[zi].clone();
+                    eval.add_constraint(z.clone() * (z.clone() - one.clone()));
+                    flags = flags + z.clone();
+                    if k == 0 {
+                        // O4: a zero is +0.0, whose biased exponent is written as 1
+                        eval.add_constraint(sg.clone() * z.clone());
+                        e_of = e_of + z;
+                    } else {
+                        lo = lo + z.clone() * c(1u64 << (k - 1));
+                        hi = hi + z.clone() * c((1u64 << k) - 1);
+                        scale = scale + z.clone() * c(1u64 << (24 - k));
+                        e_of = e_of + z * signed(126 + k as i64 - *eout as i64);
+                    }
+                }
+                eval.add_constraint(flags - one);
+                // O5, O6: 2^(k-1) <= a <= 2^k - 1 (k = 0: a = 0), both differences by their limb pairs
+                eval.add_constraint(pair(&oc.u1) - (a.clone() - lo));
+                eval.add_constraint(pair(&oc.u2) - (hi - a.clone()));
+                // O7, O8: the significand, normalized to 24 bits, and the biased exponent
+                eval.add_constraint(m - a * scale);
+                eval.add_constraint(ep - e_of);
+            }
             Kind::Softmax { spec, .. } => {
                 // One row of the batch. With mx the largest r_j, d_j = mx - r_j, E_j = exp_table[d_j] (a lookup), S = sum E_j:
                 //   out_j = min(q_j, 127),  q_j = floor((256 E_j + S) / (2 S)).
@@ -1455,12 +1559,12 @@ impl FrameworkEval for NetEval {
 
 /// The part of the LogUp sum the verifier computes itself, from what it knows:
 ///
-/// * the public output tensor (the last requantization yields it once),
+/// * the public output, as floats (the output component yields the float tuple of every element once),
 /// * the "largest accumulator" rows (every requantization with a hit consumes one, the public side yields one),
 /// * the public float input (`input`: as the device sees it): the quantization of the input consumes the float tuple `(tag, i, j, s, m, e')` of its
 ///   element and the public side yields it. The weights are not here: they are the committed model (tree 0), which the constraints read directly,
 /// * the "largest float" rows of every non-zero float tensor.
-pub fn public_sum(specs: &[LayerSpec], output: &[i32], input: &[f32], lookups: &Lookups) -> SecureField {
+pub fn public_sum(specs: &[LayerSpec], output: &[f32], input: &[f32], lookups: &Lookups) -> SecureField {
     let tensor = |tag: u32, i: u32, j: u32, v: BaseField| -> SecureField {
         lookups.tensor_elements().combine::<BaseField, SecureField>(&[BaseField::from(tag), BaseField::from(i), BaseField::from(j), v]).inverse()
     };
@@ -1474,8 +1578,9 @@ pub fn public_sum(specs: &[LayerSpec], output: &[i32], input: &[f32], lookups: &
     let last = specs.len() - 1;
     let n = specs[last].n;
     let mut sum = SecureField::zero();
+    // (the output component yields the float of every output element; the integers stay inside the proof)
     for (r, &v) in output.iter().enumerate() {
-        sum += tensor(tag_x(last + 1), (r / n) as u32, (r % n) as u32, BaseField::from(v));
+        sum += float(tag_fout(specs.len()), r / n, r % n, v);
     }
     for (l, spec) in specs.iter().enumerate() {
         if spec.mode() != Mode::Zero {

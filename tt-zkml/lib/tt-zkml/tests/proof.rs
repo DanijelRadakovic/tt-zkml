@@ -167,7 +167,7 @@ fn main() {
                 // the exponent of the output: the host's chain is the proof's
                 assert_eq!(trace.output_exponent as i64, tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1);
                 // without a bias everything stays zero; with one the output is not zero (a softmax output never is)
-                let nonzero = proof.output.iter().any(|&v| v != 0);
+                let nonzero = proof.output.iter().any(|&v| v != 0.0);
                 assert_eq!(nonzero, bias.iter().any(|b| *b) || acts.last() == Some(&Softmax), "{dims:?} {bits} bits: output {:?}", &proof.output[..8]);
                 // (not `forged_traces`: with a zero input another weight of the first layer gives the same accumulators, so a proof for
                 // that model is a proof of a true statement. What must fail: a trace with another accumulator, and another bias.)
@@ -235,7 +235,7 @@ fn main() {
                 let (trace, proof) = honest_proof_of(&device, &net, false);
                 assert_eq!(proof.specs[zeroed].kw, 127, "the weights of layer {zeroed} are all zero: their scaler is the mark");
                 assert_eq!(trace.output_exponent as i64, tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1);
-                assert!(proof.output.iter().any(|&v| v != 0));
+                assert!(proof.output.iter().any(|&v| v != 0.0));
                 let mut other = net.model.clone();
                 other.biases[zeroed][0] += 0.5;
                 assert!(proof::verify(&proof, &PublicInputs::new(&other, &net.input).unwrap()).is_err(), "the proof verifies against another bias");
@@ -278,7 +278,8 @@ fn main() {
                 }
                 // another output is refused
                 let mut other = proof.clone();
-                other.output[0] += if other.output[0] > 0 { -1 } else { 1 };
+                let d = if other.output[0] > 0.0 { -1 } else { 1 };
+                other.bump_output(0, d);
                 assert!(proof::verify(&other, &net.public()).is_err(), "another output verifies");
                 // not a proof of the same weights without the skip connection
                 let mut plain = net.model.clone();
@@ -311,7 +312,7 @@ fn main() {
         net.input.iter_mut().for_each(|v| *v = 0.0);
         let (trace, proof) = honest_proof_of(&device, &net, false);
         assert_eq!(tt_zkml::air::spec::skip_shift(&proof.specs, 1), Some(0));
-        assert!(proof.output.iter().all(|&v| v == 0) && trace.output_values().iter().all(|&v| v == 0));
+        assert!(proof.output.iter().all(|&v| v == 0.0) && trace.output_values().iter().all(|&v| v == 0));
         // a skip after a sigmoid with the largest shift (every weight of layer 1 is 2^-14: their exponent is 20, and so is the shift
         // after a sigmoid, whose results have the exponent 7 or 10; layer 0 is steep, so that the sigmoid reaches its largest value).
         // The added values alone need a requantization shift of 21. With 7 bits that is supported since 2026-12-15 (the largest is
@@ -340,7 +341,7 @@ fn main() {
         // few of the 7 bits)
         let trace = net.run(&device);
         let proof = proof::prove(&net.model, &net.input, &trace).unwrap();
-        assert_eq!(proof.output, trace.output_values());
+        assert_eq!(proof.quantized_output().as_deref(), Some(&trace.output_values()[..]));
         proof::verify(&proof, &net.public()).unwrap();
         for layer in &trace.layers {
             let acc = layer.acc_values();
@@ -385,8 +386,25 @@ fn main() {
         let depth = tt_zkml::air::spec::MAX_LAYERS;
         let dims: Vec<u32> = (0..=depth).map(|l| if l % 2 == 0 { 32 } else { 64 }).collect();
         let t0 = std::time::Instant::now();
-        let net = Network::new(Dtype::Bf16, &dims, 32, 41);
-        let (_, proof) = honest_proof_of(&device, &net, false);
+        // With weights in [-1, 1) the values of this network grow by about 2^2.45 a layer and leave the range of an f32 (the exponent
+        // of the output is far below -121): the output is then not a tensor of floats, and since round 17 (the output of a proof is
+        // the floats) such a run is refused by the prover with a message. The same network with every layer scaled by a power of two
+        // (exact: the quantized weights are the same, only the exponents move) ends near the exponent 0 and is proven.
+        let mut net = Network::new(Dtype::Bf16, &dims, 32, 41);
+        let trace = net.run(&device);
+        let grown = -(trace.output_exponent as i64);
+        assert!(grown > 1000, "the unscaled network no longer leaves the range of an f32 ({grown})");
+        let e = proof::prove(&net.model, &net.input, &trace).expect_err("an output outside the range of an f32 was proven").to_string();
+        assert!(e.contains("exponent of the output") && e.contains("float"), "{e}");
+        println!("{depth} layers, ReLU, output of about 2^{grown}: refused ({e})");
+        let (g, n) = (grown as usize, depth as usize);
+        for (l, w) in net.model.weights.iter_mut().enumerate() {
+            let s = ((l + 1) * g / n - l * g / n) as i32;
+            w.iter_mut().for_each(|v| *v *= 2f32.powi(-s));
+        }
+        let (trace, proof) = honest_proof_of(&device, &net, false);
+        assert!(trace.output_exponent.abs() <= 8, "the scaled network ends at the exponent {}", trace.output_exponent);
+        assert!(proof.output.iter().all(|v| v.is_finite()) && proof.output.iter().any(|&v| v != 0.0));
         println!("{depth} layers, ReLU: ok ({} proof bytes, {:.1} s)", proof.bytes.len(), t0.elapsed().as_secs_f32());
         let cycle = [Relu, Sigmoid, Swish, LeakyRelu(0.1), Tanh, None, Gelu, Softmax];
         let acts: Vec<Activation> = (0..depth).map(|l| if l + 1 == depth { Softmax } else { cycle[l % cycle.len()] }).collect();
@@ -533,7 +551,9 @@ fn honest_proof_of(device: &Device, net: &Network, accurate: bool) -> (Trace, Pr
     let trace = net.run(device);
     let proof = proof::prove(&net.model, &net.input, &trace).unwrap();
     // the statement is the device's: its output and its scalers
-    assert_eq!(proof.output, trace.output_values());
+    // the statement is the device's: its output as floats (the integers at the exponent the device reports), and its scalers
+    assert_eq!(proof.quantized_output().as_deref(), Some(&trace.output_values()[..]));
+    assert_eq!(proof.output, trace.dequantized_output(), "the proven floats are the device's dequantized output");
     assert_eq!(proof.specs.len(), trace.layers.len());
     for (spec, lt) in proof.specs.iter().zip(&trace.layers) {
         assert_eq!(2f32.powi(spec.kw), lt.scaler_w);
@@ -551,7 +571,7 @@ fn honest_proof_of(device: &Device, net: &Network, accurate: bool) -> (Trace, Pr
     // the dequantized output: the same from the trace and from the proof, and close to the float network on the CPU
     // (bit for bit: in a very deep random network the values leave the range of an f32, and both sides are then the same inf and NaN)
     let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-    assert_eq!(bits(proof.dequantized_output()), bits(trace.dequantized_output()));
+    assert_eq!(bits(proof.output.clone()), bits(trace.dequantized_output()));
     assert_eq!(tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1, trace.output_exponent as i64, "the exponent of the output");
     if !accurate {
         let again = Proof::from_bytes(&proof.to_bytes()).unwrap();
@@ -652,7 +672,8 @@ fn forged_proofs(net: &Network, proof: &Proof) {
 
     // the public statement
     let mut forged = proof.clone();
-    forged.output[1] = if forged.output[1] == 5 { 6 } else { 5 };
+    let q = forged.quantized_output().unwrap()[1];
+    forged.bump_output(1, if q == 5 { 1 } else { 5 - q });
     rejected(&forged, &public, "another output");
     for edit in [
         |p: &mut Proof| p.specs[0].ko -= 1,
@@ -736,7 +757,8 @@ fn forged_activations(net: &Network, proof: &Proof) {
     }
     // an output that is not the table entry (here: one value changed by one unit) is not the output of the proof
     let mut forged = proof.clone();
-    forged.output[1] += if forged.output[1] < 127 { 1 } else { -1 };
+    let q = forged.quantized_output().unwrap()[1];
+    forged.bump_output(1, if q < 127 { 1 } else { -1 });
     rejected(&forged, &public, "a changed output");
 }
 

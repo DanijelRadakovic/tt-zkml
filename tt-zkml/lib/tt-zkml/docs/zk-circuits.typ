@@ -34,7 +34,7 @@ network computes on the verifier's own model and input. The proof system is a Ci
 $FF_p$, $p = 2^31 - 1$, with LogUp lookups between the components.
 
 *Statement.* For the verifier's model, given as a *commitment* (the layers with their activations, the dtype, and a 32-byte root $C$ that commits to the float
-weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for the prover's per-layer exponents $(k_x, k_(w,l), k_(o,l))$ and public output $Y$, the proof shows:
+weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for the prover's per-layer exponents $(k_x, k_(w,l), k_(o,l))$ and public output $Y$ (a tensor of floats, see @output), the proof shows:
 
 + $q^x_0 = op("rne")(X dot 2^(k_x))$ and $q^w_l = op("rne")(W_l dot 2^(k_(w,l)))$, where $op("rne")$ is round-half-to-even and each $k$ is the *largest*
   exponent with $op("absmax") dot 2^k <= 127$ ($k = 127$ means "all zero");
@@ -72,6 +72,7 @@ The softmax (section 8) was audited in a sixth round.
   [`Pow2Table`], [shift $1 dots 25$], [the powers of two $2^s$ (multiplicities)],
   [`ActTable`], [exponent and value $r$], [the lookup tables of one table activation, for every exponent (multiplicities)],
   [`Softmax`($l$)], [row of the batch], [takes the requantized values of a softmax layer, proves their softmax, yields it as the next layer's $x$],
+  [`Output`], [element of the output], [consumes the integer $o$ of the last layer, proves that the float $Y = o dot 2^(-E)$ has the parts $(s, m, e')$, yields them to the public side],
 )
 
 = Conventions
@@ -526,6 +527,51 @@ $"rem"_0 = 18358 > 2S - 1 = 15491$, so $"rb"_0$ has none.
 *Cost.* The component is wide: $15 N$ columns and $12 N$ lookups per row of the batch. A softmax over 32 classes adds little; over 1024 classes at a
 batch of 64 the proof of a 64-256-1024 network is about 12.8 MB and takes about 3 s to generate (0.15 s to verify).
 
+= Component `Output`: the output as floats <output>
+
+The public output of a proof is not the integers of the last layer but the floats they stand for: $Y_(i j) = o_(i j) dot 2^(-E)$, with $E$ the exponent of
+the output (the sum of the exponents of the statement along the layers; a number the verifier computes from the statement). The step from $o$ to
+$Y$ is a component of the proof, so a verifier neither converts anything nor trusts a conversion: it holds the floats, and the proof is about them.
+
+Because $|o| <= 2^b - 1$ ($b = 7$ or $10$ bits) and the scale is a power of two, $Y$ is an exact float: no rounding is involved. Let $a = |o|$ have $k$ bits
+($2^(k-1) <= a < 2^k$, $k = 0$ for $a = 0$). In the notation of the `Tensor` component, $v = (-1)^s dot m dot 2^(e' - 150)$ with a 24-bit significand, the float of $o$ is
+$ s = [o < 0], quad m = a dot 2^(24 - k), quad e' = 126 + k - E quad (k >= 1), wide (s, m, e') = (0, 0, 1) quad (o = 0) $
+($m dot 2^(e' - 150) = a dot 2^(-E)$, and $2^(23) <= m < 2^(24)$: a normal float). A zero is $+0$.
+
+*The range of $E$.* The float must be a normal one for every $k$ in $1 dots b$: $1 <= 126 + k - E <= 254$, so $b - 128 <= E <= 126$ ($-121 dots 126$ with 7 bits,
+$-118 dots 126$ with 10). A statement whose $E$ is outside is refused by the prover and by the verifier (`validate_output_exponent`): the outputs of such a
+network would be subnormal or beyond the largest float, and they have no proof.
+
+*Preprocessed*: `i`, `j`, `real`. *Trace* ($10 + b$ columns): $o, s, a, m, e', u_1[2], u_2[2], z_0 dots z_b$ ($z_k = 1$ says "$a$ has $k$ bits").
+
+*Lookups of a row.*
+#ctable((auto, 1fr),
+  [use], [meaning],
+  [`Tensor`$(x_L, i, j, o)$, mult $+"real"$], [consumes the output of the last layer (what the public side consumed before): $o$ is the circuit's output of this element],
+  [`Float`$("fout", i, j, s, m, e')$, mult $-"real"$], [yields the parts of the float; the public side consumes the parts of the verifier's $Y_(i j)$, so they are equal],
+  [$op("Limbs")(u_1), op("Limbs")(u_2)$], [two limb pairs (4 `Range` lookups): $u_1, u_2 >= 0$],
+)
+
+*Constraints* (every row, also padding: a padding row is the row of $o = 0$):
+#ctable((auto, 1fr, 1fr),
+  [], [Constraint], [Meaning],
+  [O1], [$s (s - 1) = 0$], [the sign is a bit],
+  [O2], [$a - (1 - 2 s) o = 0$], [$a = plus.minus o$],
+  [O3], [$z_k (z_k - 1) = 0$ for every $k$; $sum_k z_k - 1 = 0$], [exactly one bit length is chosen],
+  [O4], [$s dot z_0 = 0$], [a zero has the sign $0$: there is no $-0$ (it would be another float of the same value)],
+  [O5], [$sum u_1 - (a - sum_(k >= 1) z_k 2^(k-1)) = 0$], [$a >= 2^(k-1)$ ($a >= 0$ for $k = 0$): with $op("Limbs")$, and so $a$ is a small non-negative integer, not a wrapped one],
+  [O6], [$sum u_2 - (sum_(k >= 1) z_k (2^k - 1) - a) = 0$], [$a <= 2^k - 1$ ($a <= 0$ for $k = 0$): with O5, $k$ is the bit length of $a$, and $a = 0$ exactly when $z_0 = 1$],
+  [O7], [$m - a dot sum_(k >= 1) z_k 2^(24 - k) = 0$], [the significand is $a$ shifted to 24 bits (degree 2); $0$ for a zero],
+  [O8], [$e' - z_0 - sum_(k >= 1) z_k (126 + k - E) = 0$], [the biased exponent ($E$ is a constant of the statement); $1$ for a zero],
+)
+
+*Why this is the float.* O2 with O5 and O6 makes $a$ an integer in $[0, 2^b - 1]$ with $o = plus.minus a$ (two limbs hold at most $2^(16)$, so nothing wraps
+modulo $p$), and $k$ its bit length. For $a > 0$ both signs give different values of $o$, so $s$ is the sign of $o$; for $a = 0$ O4 fixes $s = 0$. O7 and O8 then
+give the one normalized triple of the value $o dot 2^(-E)$. Every triple a row can yield is thus a function of $o$, and $o$ is the value the last layer
+yielded for this element. On the public side, a float has exactly one triple (the verifier computes it from the bits of $Y_(i j)$), so the proof verifies for
+exactly one tensor of floats. The test `output_rows_exhaustive` tries, for every $o$ and several $E$, every assignment of the columns in a neighbourhood of
+the honest row: only the honest row satisfies O1-O8.
+
 = Tables
 
 *Range table* (component `Table`, preprocessed $v_i = min(i, 254)$ for $i = 0 dots 255$; trace: $mu_i$): yields `Range`$(v_i)$ with multiplicity $-mu_i$. All uses of `Range` in the whole
@@ -537,19 +583,19 @@ $("sh", p_2)$ of every quantized float: $p_2$ is exactly $2^("sh")$ and $1 <= "s
 = The public part and the verifier
 
 The verifier adds to the claimed sums of the components the part it can compute itself, with $h_T, h_F$ the combinations of the `Tensor` and `Float` relations:
-$ P = sum_((i, j)) 1 / h_T(x_L, i, j, Y_(i j)) #h(0.4em) - #h(0.4em) sum_(l : k_(o,l) != 127) 1 / h_T("hit"_l, 0, 0, 0)
+$ P = sum_((i, j)) 1 / h_F("fout", i, j, s, m, e')_(Y) #h(0.4em) - #h(0.4em) sum_(l : k_(o,l) != 127) 1 / h_T("hit"_l, 0, 0, 0)
   #h(0.4em) - #h(0.4em) sum_((i, j)) 1 / h_F(0, i, j, s, m, e')_(X) #h(0.4em) - #h(0.4em) [k_x != 127] / h_T("fhit"_0, 0, 0, 0)
   #h(0.4em) - #h(0.4em) sum_l [k_(w,l) != 127] / h_T("fhit"_(l+1), 0, 0, 0) $
-(the $(s, m, e')$ come from the verifier's own input floats, rounded to bf16 first for a bf16 model). The terms mean: the last `Requant` yields the output once and the public side
-consumes it (so the circuit's output is $Y$); every "largest" counter is checked to be exactly one; the quantization of the input consumes the float tuple of its element and the
+(the $(s, m, e')$ come from the verifier's own input floats, rounded to bf16 first for a bf16 model, and from the output floats $Y$ of the proof). The terms mean: the component
+`Output` consumes the integers of the last layer and yields the parts of their floats once, and the public side consumes the parts of $Y$ (so the floats of the circuit's output are $Y$, @output); every "largest" counter is checked to be exactly one; the quantization of the input consumes the float tuple of its element and the
 public side yields it (so the quantized input is the quantization of exactly the verifier's floats). The weights do not appear: they are bound by the root of tree 0.
 The verifier's work is proportional to the input and the output, not to the model. `verify` returns `Ok` only if:
 
 + the statement is the verifier's: the layers, activations (with the slope of a leaky ReLU, compared bit for bit) and shapes ($m, k, n$) equal those of the model commitment and the batch size of the key (only the exponents $k_x, k_w, k_o$ come from the proof);
   the root of tree 0 is the model commitment $C$ and the root of tree 3 is the one the verifier computed for these shapes (the verifying key; it is
   built only after the cheaper checks have passed, or taken from the verifier's own cache);
-  the floats are finite as given and after the dtype's rounding (a NaN would round to $-0$ in bf16); the public output is in $[-127, 127]$ (checked without
-  integer overflow: $-2^(31)$ is $-1$ in $FF_p$); the total number of range lookups of the statement is below $p$ (LogUp only proves counts modulo $p$);
+  the floats are finite as given and after the dtype's rounding (a NaN would round to $-0$ in bf16); the public output is as many finite floats as the last layer
+  has elements, and the exponent of the output is in the range in which they are normal floats (@output); the total number of range lookups of the statement is below $p$ (LogUp only proves counts modulo $p$);
 + the proof file is well formed before anything is computed with it: its size is within the bound of the statement, its bytes are the canonical
   binary serialization (no trailing data, no other spelling), the parameters it states are the verifier's, every field element is reduced (below $p$: stwo's
   arithmetic assumes it), the last FRI layer has the size of the parameters, and its shape is that of the statement (trees, sampled values per column,

@@ -368,7 +368,9 @@ fn bias_edge_cases_prove_and_verify() {
 
 /// The accumulator's exponent at both ends of the range `validate_exponents` allows for a layer with a bias, -122 and 127: honest proofs
 /// verify (the shift of a float is then as large as 271, resp. the padding rows have the shift 22), and one step outside is refused by the
-/// prover, not proven wrongly.
+/// prover, not proven wrongly. (Since 2026-12-16 the output of a statement is a float: a layer whose accumulators are at 2^122 cannot be
+/// the last one, its outputs would pass the largest f32. Such a network is refused for the exponent of its output; with a second layer
+/// that scales the values down it is proven.)
 #[test]
 fn bias_at_the_extreme_exponents_of_the_accumulator() {
     let (m, k, n) = (2usize, 3usize, 3usize);
@@ -385,10 +387,20 @@ fn bias_at_the_extreme_exponents_of_the_accumulator() {
     for (i, (sx, sw, b, want)) in cases.into_iter().enumerate() {
         let x: Vec<f32> = floats(m * k, 3, -1.0, 1.0).iter().enumerate().map(|(i, v)| if i == 0 { sx } else { v * sx }).collect();
         let w: Vec<f32> = floats(k * n, 4, -1.0, 1.0).iter().enumerate().map(|(i, v)| if i == 0 { sw } else { v * sw }).collect();
-        let sim = NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], &x, &[w], Dtype::F32, BITS_NARROW, &[b], &[Option::None]);
+        let sim = NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], &x, &[w.clone()], Dtype::F32, BITS_NARROW, &[b.clone()], &[Option::None]);
         match want {
             Some(kexp) => {
-                let wit = sim.unwrap_or_else(|e| panic!("case {i}: {e}"));
+                let wit;
+                if kexp < 0 {
+                    // the outputs of this layer are beyond the floats: not a network, as its last layer
+                    let e = sim.err().expect("outputs beyond the largest float are a statement").to_string();
+                    assert!(e.contains("exponent of the output"), "case {i}: {e}");
+                    let down: Vec<f32> = floats(n * n, 5, -1.0, 1.0).iter().map(|v| v * 2f32.powi(-64)).collect();
+                    wit = NetworkWitness::simulate_full(m, &[k, n, n], &[Activation::None, Activation::None], &x, &[w, down], Dtype::F32, BITS_NARROW, &[b, vec![]], &[Option::None, Option::None])
+                        .unwrap_or_else(|e| panic!("case {i}: {e}"));
+                } else {
+                    wit = sim.unwrap_or_else(|e| panic!("case {i}: {e}"));
+                }
                 assert_eq!(acc_exponent(&wit.specs, 0), kexp, "case {i}");
                 wit.check().unwrap();
                 proof::verify(&prove_witness(&wit).unwrap(), &wit.public_inputs()).unwrap();
@@ -456,7 +468,7 @@ fn a_saturated_layer_with_a_large_bias_is_proven() {
             let proof = prove_witness(&large).unwrap();
             proof::verify(&proof, &large.public_inputs()).unwrap();
             let mut forged = proof.clone();
-            forged.output[0] += 1;
+            forged.bump_output(0, 1);
             assert!(proof::verify(&forged, &large.public_inputs()).is_err());
         }
     }
@@ -487,7 +499,7 @@ fn an_all_zero_input_of_a_layer_with_a_bias_is_proven() {
             // and it is a statement like any other: another output is refused
             if want.iter().any(|&v| v != 0) {
                 let mut forged = proof.clone();
-                forged.output[0] += 1;
+                forged.bump_output(0, 1);
                 assert!(proof::verify(&forged, &zero.public_inputs()).is_err());
             }
         }

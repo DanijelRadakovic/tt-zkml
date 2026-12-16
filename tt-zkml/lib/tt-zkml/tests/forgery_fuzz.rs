@@ -529,7 +529,9 @@ fn a_forger_cannot_make_the_verifier_accept_a_false_statement() {
                 }
                 0 => {
                     let i = rng.below(t.output.len());
-                    t.output[i] = some_value(&mut rng);
+                    // an integer of any size at the exponent of the output, or any float at all
+                    let (v, step) = (some_value(&mut rng), t.output_step());
+                    t.output[i] = if rng.below(4) == 0 { f32::from_bits(rng.next() as u32) } else { v as f32 * step };
                     "output"
                 }
                 1 => {

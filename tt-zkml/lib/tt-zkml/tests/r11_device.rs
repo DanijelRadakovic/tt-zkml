@@ -257,7 +257,7 @@ fn prove_trace(net: &Net, trace: &Trace, stark: bool) -> Outcome {
         Ok(Err(e)) => return classify(e.to_string()),
         Err(_) => return Outcome::Mismatch("the prover panicked".into()),
     };
-    if proof.output != trace.output_values() {
+    if proof.quantized_output().as_deref() != Some(&trace.output_values()[..]) || proof.output != trace.dequantized_output() {
         return Outcome::Mismatch("the output of the proof is not the trace's".into());
     }
     if spec::exponents(&proof.specs).last().unwrap().1 != trace.output_exponent as i64 {

@@ -27,12 +27,14 @@ fn main() {
     println!("proof: {} KiB, {} layers", proof.bytes.len() / 1024, proof.specs.len());
 
     // 3. Verify it: no device and no weights needed. The verifier holds the model's COMMITMENT (the architecture and a 32-byte root, computed once
-    //    by whoever holds the weights) and the float input; the output is part of the proof.
+    //    by whoever holds the weights) and the float input; the output, as floats, is part of the proof: the proof covers the
+    //    conversion of the integers of the last layer to these floats.
     let commitment = ModelCommitment::new(&model_file).unwrap();
     println!("model commitment id: {}", commitment.id().iter().map(|b| format!("{b:02x}")).collect::<String>());
     proof::verify(&proof, &PublicInputs { model: commitment.clone(), input: input.clone() }).unwrap();
     println!("proof verified: the committed model on this input gives this output");
-    assert_eq!(proof.dequantized_output(), trace.dequantized_output()); // computable from the proof alone
+    println!("proven output (float), first row: {:?}", &proof.output[..8]);
+    assert_eq!(proof.output, trace.dequantized_output()); // what the device computed, as floats
 
     // Many proofs of one model and batch size: prepare a key once, then each verification costs nothing proportional to the model.
     let key = VerifyingKey::new(&commitment, 32).unwrap();

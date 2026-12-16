@@ -10,6 +10,7 @@
 #let warn(t) = block(fill: rgb("#fdecec"), stroke: 0.5pt + rgb("#d98a8a"), inset: 7pt, radius: 3pt, width: 100%, t)
 #let good(t) = block(fill: rgb("#eef7ee"), stroke: 0.5pt + rgb("#8ab98a"), inset: 7pt, radius: 3pt, width: 100%, t)
 #import "results/tables.typ": *
+#import "results/float_vs_zk.typ": *
 // the tables of text in this file: left-aligned (the generated tables of numbers have their own `tbl`)
 #let tbl(cols, ..args) = table(columns: cols, inset: 4pt, stroke: 0.4pt + luma(170), align: left, ..args)
 
@@ -35,6 +36,7 @@ This document is the result of running both on the same networks. Every number i
   - with a *softmax* as the last layer (@softmax) the times and the memory are the same story, but tt-zkml's precision falls off with the number of classes: its probabilities are 8-bit integers in steps of 1/128, which is too coarse for hundreds of classes of similar probability;
   - on *trained* networks (MNIST, @mnist) tt-zkml keeps the accuracy of the float network up to 32 layers (within 0.06 points) and nearly to 128 (0.4 points), and loses it at 512 and 1000 layers; LuminAIR stays within 0.01 points wherever it could be run;
   - on the networks of two *published benchmarks*, which have a bias on every layer: the three dense MNIST networks of ZKML-Benchmark (@zkb) are proven for 32 images in 0.11 to 0.48 s with the class of 0.3 to 0.9 % of the images changed (0.07 to 0.6 % with 10-bit activations); of the 26 MLPs of Modulus Labs' "The Cost of Intelligence" (@modulus) tt-zkml proves 21 on this machine (24 with 10-bit activations: every network the device runs, up to 500 layers and 11 million parameters), 6 to 13 times faster than LuminAIR for the same 32 inputs, but it has no batch below 32 and has to pad the widths, so for a _single_ input of the larger networks a LuminAIR proof is finished sooner, and LuminAIR proves all 26 that way.
+  - against *ordinary float execution* with tt-metal on the same card (@float): tt-zkml's forward pass alone takes #fvz_execute.min to #fvz_execute.max of the float one (median #fvz_execute.median); with the proof, #fvz_total.min to #fvz_total.max (median #fvz_total.median).
 ]
 
 #outline(depth: 1, indent: 1em)
@@ -290,6 +292,54 @@ The paper gives its results as charts of proving time and memory. The proving ti
   - *Padding.* The paper's widths are not multiples of 32: 100 becomes 128 and 200 becomes 224, which is 43 % more multiply-adds in the depth suite. The networks with wide layers need a grid and are padded to 64, 128 or 256: the one of 4.1 million parameters is run with 224 million multiply-adds instead of the 139 million of a padding to 32: 39 s and 46 GiB.
   - *Networks the device refuses.* With 7-bit activations, those from 7.8 million parameters on: a grid takes at most 1024 inputs per layer at 7 bits, and their layers are wider. With both, the two largest (15 and 18 million parameters), whose layers do not fit the cores with any padding up to 512.
   - *The batch of 32.* It is what makes tt-zkml's proof of a large network 32 times the work the paper's question asks for.]
+
+= Against ordinary float execution with tt-metal <float>
+
+The comparisons above are between two provers. This one asks what a proof costs at all: the same networks on the same card, once as an ordinary float network with tt-metal and once with tt-zkml, so that the result can be verified. Generated from `benchmarks/results/float_vs_zk_raw.txt` (`float_vs_zk/run.sh`); one run per network.
+
+#tbl((auto, 1fr),
+  [*The networks*], [The sweep of @setup (with and without a softmax), the trained MNIST networks of @mnist and @zkb, and the two suites of @modulus. A batch of 32, or 64 and 128 where the name says so.],
+  [*tt-metal*], [`ttnn.linear` in bfloat16 with the weights on the device, ReLU on every layer but the last, a softmax at the end where the network has one; driven from Python, one operation per layer. The widths are the network's own.],
+  [*tt-zkml*], [f32 input and 7-bit activations (10 for the two Modulus networks that do not run with 7), the widths padded as in @modulus: the forward pass with its execution trace, then the proof on the CPU.],
+  [*Time*], [One forward pass from the floats on the host to the result on the host (the mean of a loop of 6 seconds, after the kernels are compiled). "Execute + prove" adds the time of the proof. Verification is the verifier's work and is not counted.],
+  [*Error*], [Relative RMS error of the outputs against the network in 64-bit floats, on the batch. The difference is in percentage points; negative means that tt-zkml is closer.],
+  [*Power*], [In watts: what the chip and the CPU draw together while the work is done. The chip: read from the sensors of the cards while the forward pass runs in a loop, and while the CPU proves (#fvz_chip_w, the same whether a network runs or not once the device is open). The CPU: its busy cores at 11 W each, at most 88 W. For tt-zkml it is the mean over the forward pass and the proof.],
+)
+
+#warn[*The power of the CPU is an estimate, not a measurement.* The container exposes no energy counter of the processor, so the number of busy cores (CPU time over elapsed time) is multiplied by 11 W, up to the 88 W package limit of the Ryzen 7 9700X. The power of the chip is measured. The energy of a batch is the power times the time, so it differs between the two by about the ratio of the times times the ratio of the powers.]
+
+== The sweep
+#table_fvz_sweep
+
+== The sweep with a softmax at the end
+#table_fvz_sweep_softmax
+
+== MNIST, trained
+#table_fvz_mnist
+
+== The dense MNIST networks of ZKML-Benchmark
+#table_fvz_zkml_benchmark
+
+#pagebreak(weak: true)
+== Modulus, parameter count suite
+The names are the numbers of parameters.
+#table_fvz_modulus_params
+
+== Modulus, depth suite
+#table_fvz_modulus_depth
+
+#v(2pt)
+"does not run": the device refuses the network for tt-zkml (the circular buffers of the weights do not fit the memory of the cores, @modulus). The MNIST models are stored with padded widths (800 inputs, 32 outputs) and run so on both sides.
+
+== What it shows
+
+#good[
+  On the #fvz_networks networks that run with both:
+  - *Execution alone costs about the same.* tt-zkml's forward pass, with the trace a proof needs, takes #fvz_execute.min to #fvz_execute.max of tt-metal's time (median #fvz_execute.median): less on deep narrow networks, which tt-zkml runs as one program where tt-metal dispatches an operation per layer, and about twice as long on the widest ones.
+  - *The proof is the cost.* A float forward pass takes 50 µs to 20 ms and a proof 40 ms to 141 s: execution and proof together are #fvz_total.min to #fvz_total.max of the float execution (median #fvz_total.median). The ratio grows with the number of parameters, and stays near 7,000 to 8,000 over the depth suite, where both times grow with the depth.
+  - *Power.* tt-zkml draws #fvz_power.min to #fvz_power.max of the power of the float execution (median #fvz_power.median): the same chip, and a CPU that is busy on most of its cores while it proves, where a float execution keeps one or two busy. It draws that for thousands of times longer.
+  - *Precision.* With 7-bit activations tt-zkml is 0.5 to 6 points further from the float network than bfloat16 on most networks, and far further with a softmax over many outputs (@softmax). With 10-bit activations it is slightly closer than bfloat16. In very deep trained networks (512 and 1000 layers) both have lost the float network.
+]
 
 = What the two proofs say <statement>
 

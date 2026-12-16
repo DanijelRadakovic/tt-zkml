@@ -90,6 +90,15 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   - A layer whose output is added by a layer other than the next one may have ReLU or no activation only, and at most two such
     saved outputs are alive at a time.
 
+- **The output of a proof is the floats.** `proof.output` is the output of the network as `f32` values, and the proof shows that
+  each one is exactly the integer of the last layer times the power of two of all the scalers. A value that is not that float, even
+  by one unit in the last place, does not verify.
+  - The output must be a tensor of ordinary floats: the exponent of the output has to be in -121 ..= 126 with 7-bit activations
+    (-118 ..= 126 with 10 bits), which is every network whose outputs are between about 1e-36 and 1e38 in size. A network whose
+    values grow or shrink beyond that (a few hundred layers of unnormalized random weights do) runs on the device, but has no
+    proof: the prover refuses it with a message.
+  - A zero is `+0.0`. The integers are still available (`proof.quantized_output()`), derived from the floats.
+
 - **A batch that is all zero.** Every tensor gets its scale from its largest value, and a tensor of zeros has none. So that the
   layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range
   [-1, 1): it counts as the scale 2^7 with 7-bit activations and 2^10 with 10 bits. The same holds for a layer whose results are all
@@ -122,14 +131,15 @@ let device = Device::open(0)?;
 let mut model = Model::new(&device, &model_file.layers, model_file.dtype)?;
 model.load_parameters(&model_file.weights)?;
 let trace = model.forward(&input, 32)?;
-let output: Vec<i32> = trace.output_values();   // the network output: [32, 32] int8 values (quantized; trace.output holds the raw device bytes)
-let floats: Vec<f32> = trace.dequantized_output();   // the same output as floats, ~ what the unquantized network computes (divided by all the scalers)
+let floats: Vec<f32> = trace.dequantized_output();   // the network output as floats, [32, 32]: ~ what the unquantized network computes
+let ints: Vec<i32> = trace.output_values();          // the integers behind them (floats = ints * 2^-trace.output_exponent, exactly)
 
 // 2. Prove it: the CPU rebuilds the quantized tensors from the floats and the trace, converts them to M31 and proves the constraints.
 let proof = proof::prove(&model_file, &input, &trace)?;
 
 // 3. Verify it: no device and no weights. The verifier holds the model's commitment (computed once by whoever holds the weights: the architecture
-//    and a 32-byte root) and the float input; the output is part of the proof (proof.output == output, proof.dequantized_output() == floats).
+//    and a 32-byte root) and the float input; the output is part of the proof, as floats (proof.output == floats). The step from the integers
+//    of the last layer to these floats is proven too (a component of the proof): a verifier derives nothing and trusts no conversion.
 let commitment = ModelCommitment::new(&model_file)?;
 proof::verify(&proof, &PublicInputs { model: commitment.clone(), input: input.clone() })?;
 

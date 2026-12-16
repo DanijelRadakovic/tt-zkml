@@ -152,7 +152,7 @@ fn r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven() {
         let proof = prove_witness(&far).unwrap();
         proof::verify(&proof, &far.public_inputs()).unwrap();
         let mut forged = proof.clone();
-        forged.output[0] -= 1;
+        forged.bump_output(0, -1);
         assert!(proof::verify(&forged, &far.public_inputs()).is_err());
     }
     // what is left: d = 20 with a source at full scale would need 21, and `1023 * 2^21` is above the modulus of the field

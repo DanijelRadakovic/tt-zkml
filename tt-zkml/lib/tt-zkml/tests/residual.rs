@@ -192,7 +192,7 @@ fn unsupported_executions_are_refused() {
         let proof = prove_witness(&w).unwrap();
         proof::verify(&proof, &w.public_inputs()).unwrap();
         let mut forged = proof.clone();
-        forged.output[0] += 1;
+        forged.bump_output(0, 1);
         assert!(proof::verify(&forged, &w.public_inputs()).is_err());
     }
     // tiny weights: the accumulator is more than 20 bits finer than the input it would add

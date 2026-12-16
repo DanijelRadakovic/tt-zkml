@@ -330,7 +330,7 @@ fn f7_the_statement_is_bound_to_the_verifiers_model() {
     // another activation
     let relu = NetworkWitness::simulate(4, &[8, 8], &[true], &x, &[w.clone()], Dtype::F32).unwrap();
     let proof = prove_witness(&relu).unwrap();
-    assert_ne!(proof.output, honest.output());
+    assert_ne!(proof.quantized_output().as_deref(), Some(honest.output()));
     assert!(proof::verify(&proof, &public).is_err(), "a proof with another activation was accepted");
     // another split of the same flat floats (2 x 16 @ 16 x 4)
     let reshaped = NetworkWitness::simulate(2, &[16, 4], &[false], &x, &[w], Dtype::F32).unwrap();
@@ -347,7 +347,7 @@ fn the_statement_and_the_claimed_sums_are_bound_to_the_transcript() {
     let public = honest.public_inputs();
     let proof = prove_witness(&honest).unwrap();
     proof::verify(&proof, &public).unwrap();
-    for edit in [|p: &mut Proof| p.output[0] ^= 1, |p: &mut Proof| p.specs[0].ko -= 1, |p: &mut Proof| p.specs[0].kx -= 1, |p: &mut Proof| p.specs[0].kw += 1] {
+    for edit in [|p: &mut Proof| p.bump_output(0, 1), |p: &mut Proof| p.specs[0].ko -= 1, |p: &mut Proof| p.specs[0].kx -= 1, |p: &mut Proof| p.specs[0].kw += 1] {
         let mut forged = proof.clone();
         edit(&mut forged);
         assert!(proof::verify(&forged, &public).is_err());
@@ -440,7 +440,7 @@ fn g2_the_public_output_is_range_checked_without_overflow() {
     });
     let forged_proof = prove_unchecked(&forged);
     if let Ok(p) = &forged_proof {
-        assert_eq!(p.output[0], i32::MIN);
+        assert!(p.quantized_output().is_none(), "i32::MIN is not an output value");
     }
     assert_rejected(forged_proof, &public, "a public output of i32::MIN");
 }
@@ -679,11 +679,11 @@ fn round3_low_items() {
     let (proof, _) = small_proof();
     let mut empty = proof.clone();
     empty.specs.clear();
-    assert!(empty.dequantized_output().is_empty());
+    let _ = (empty.quantized_output(), empty.output_step()); // no panic
     let mut absurd = proof.clone();
     absurd.specs[0].ko = i32::MAX;
     absurd.specs[0].kw = i32::MIN;
-    let _ = absurd.dequantized_output(); // no panic
+    let _ = (absurd.quantized_output(), absurd.output_step()); // no panic
 
     // tensors with huge floats (the largest finite f32 needs the exponent -122) next to zeros, subnormals and ordinary values
     let x = vec![f32::MAX, 0.0, f32::from_bits(1), 1.0, -1e35, 3.0, 0.5, -f32::MAX];

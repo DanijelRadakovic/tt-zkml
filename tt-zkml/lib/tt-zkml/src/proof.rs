@@ -46,8 +46,10 @@ type NetComponent = stwo_constraint_framework::FrameworkComponent<NetEval>;
 pub struct Proof {
     /// The layers: shapes, ReLU, requantization exponent.
     pub specs: Vec<LayerSpec>,
-    /// The output of the network, `[m, n_last]` int8 values.
-    pub output: Vec<i32>,
+    /// The output of the network, `[m, n_last]` floats: the values the integers of the last layer stand for, `o * 2^-e` at the
+    /// exponent `e` of the output. The conversion is part of the proof (`Kind::Output`): the floats are the public statement, the
+    /// integers stay inside. (Until 2026-12-16 the integers were the statement and the floats were derived from them by a method.)
+    pub output: Vec<f32>,
     /// The LogUp claimed sums, one per component of [`layout`].
     pub claimed_sums: Vec<SecureField>,
     /// The stwo proof in its compact binary encoding (bincode); it has exactly one valid encoding.
@@ -349,10 +351,10 @@ fn components(kinds: &[Kind], lookups: &Lookups, claimed_sums: &[SecureField]) -
 /// Binds the public statement to the Fiat-Shamir transcript before anything else: the layers (shapes, activation, all exponents), the output and the
 /// float input as the device sees it. The model's weights enter right after, as the root of the first committed tree; the constants follow from the
 /// shapes mixed here.
-fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[i32], input: &[f32]) {
+fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[f32], input: &[f32]) {
     // (a statement with wide activations has a header of its own: the transcript of the default width is what it always was)
     let wide = specs.first().is_some_and(|s| s.wide());
-    let header: &[u8; 16] = if wide { b"tt-zkml proof W1" } else { b"tt-zkml proof v5" };
+    let header: &[u8; 16] = if wide { b"tt-zkml proof W2" } else { b"tt-zkml proof v6" };
     let mut words: Vec<u32> = header.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if wide {
         words.push(specs[0].bits);
@@ -371,7 +373,7 @@ fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[i3
         }
     }
     words.push(output.len() as u32);
-    words.extend(output.iter().map(|&v| v as u32));
+    words.extend(output.iter().map(|&v| v.to_bits()));
     words.push(input.len() as u32);
     words.extend(input.iter().map(|v| v.to_bits()));
     channel.mix_u32s(&words);
@@ -391,15 +393,21 @@ fn constants_evals(kinds: &[Kind]) -> Vec<stwo::prover::poly::circle::CircleEval
 }
 
 impl Proof {
-    /// The output as floats, approximately what the unquantized network computes: the public int8 output divided by `2^e`, the exponent of the output
-    /// ([`spec::exponents`]: `kx + sum(kw + ko)` of the statement, restarted at 7 after a sigmoid, a tanh or a softmax). Anyone can compute it from the proof
-    /// alone; it is the same as [`crate::Trace::dequantized_output`] of the execution.
-    ///
-    /// Meaningful only for a proof that [`verify`] accepted: the exponents of an unverified proof are whatever its author wrote.
-    pub fn dequantized_output(&self) -> Vec<f32> {
-        let Some(&(_, exponent)) = spec::exponents(&self.specs).last() else { return Vec::new() };
-        let scale = 2f64.powi(exponent.clamp(-2000, 2000) as i32);
-        self.output.iter().map(|&v| (v as f64 / scale) as f32).collect()
+    /// The integers the floats of the output stand for at the exponent of the output (the values of the device's trace): `None` if a
+    /// float is not such a value, which a proof that [`verify`] accepted cannot have. For tools and tests; the statement is the floats.
+    pub fn quantized_output(&self) -> Option<Vec<i32>> {
+        spec::output_integers(&self.specs, &self.output)
+    }
+
+    /// The step between two neighbouring output values: `2^-e`, the exponent of the output.
+    pub fn output_step(&self) -> f32 {
+        spec::output_floats(&self.specs, &[1])[0]
+    }
+
+    /// Moves one output by `steps` of its steps (for the tests of forged statements: the nearest other outputs a network could have).
+    pub fn bump_output(&mut self, index: usize, steps: i32) {
+        let step = self.output_step();
+        self.output[index] += steps as f32 * step;
     }
 
     /// The proof and its statement as one compact binary document (bincode).
@@ -445,7 +453,8 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     let twiddles = twiddles(max_log);
 
     let channel = &mut Blake2sChannel::default();
-    mix_statement(channel, &witness.specs, witness.output(), &witness.x0_float);
+    let output = spec::output_floats(&witness.specs, witness.output());
+    mix_statement(channel, &witness.specs, &output, &witness.x0_float);
     let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
 
     // tree 0: the committed model (its root is the model commitment)
@@ -475,7 +484,7 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     let refs = comps.iter().map(|c| c as &dyn ComponentProver<SimdBackend>).collect_vec();
     let proof = stwo_prove::<SimdBackend, Blake2sMerkleChannel>(&refs, channel, scheme).map_err(|e| ProveError::Prover(format!("{e:?}")))?;
     let bytes = bincode::serialize(&proof).map_err(|e| ProveError::Prover(e.to_string()))?;
-    Ok(Proof { specs: witness.specs.clone(), output: witness.output().to_vec(), claimed_sums, bytes })
+    Ok(Proof { specs: witness.specs.clone(), output, claimed_sums, bytes })
 }
 
 /// Verifies a proof that the committed model `inputs.model`, on the float input `inputs.input`, gives `proof.output`. Builds the [`VerifyingKey`] for
@@ -501,6 +510,7 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     spec::validate(&proof.specs).map_err(|e| ProveError::Verification(e.to_string()))?;
     // (the exponents of the proof decide the shift of a skip connection, a constant of the constraints: it must be in its range)
     spec::validate_exponents(&proof.specs).map_err(|e| ProveError::Verification(e.to_string()))?;
+    spec::validate_output_exponent(&proof.specs).map_err(|e| ProveError::Verification(e.to_string()))?;
     // The statement is about the verifier's model, not the proof's claim: layers, activations and shapes come from the commitment and the key; only
     // the exponents (which the constraints prove to be the largest ones) are taken from the proof.
     let first = &proof.specs[0];
@@ -525,8 +535,9 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     }
     let last = proof.specs.last().unwrap();
     // (not `v.abs()`: i32::MIN.abs() overflows, and i32::MIN is -1 in M31)
-    if proof.output.len() != last.m * last.n || proof.output.iter().any(|v| !(-last.qmax()..=last.qmax()).contains(v)) {
-        return fail("the public output has the wrong size or values out of range");
+    // (that every float is an output integer at the exponent of the output is what the output component proves)
+    if proof.output.len() != last.m * last.n || proof.output.iter().any(|v| !v.is_finite()) {
+        return fail("the public output has the wrong size or values that are not finite");
     }
     let kinds = layout(&proof.specs);
     check_lookup_budget(&kinds).map_err(ProveError::Verification)?;
@@ -725,9 +736,48 @@ mod tests {
     use crate::Activation;
     use crate::witness::tests::{TABLE_ACTIVATIONS, floats, network, network_with, recompute_from};
 
+    /// The Fiat-Shamir transcript depends on every float of the output (and on its length), on every float of the input and on the
+    /// exponents: the challenges of the lookups are drawn after the statement. Without the output in the transcript a prover could
+    /// look for another tensor of floats with the same LogUp sum AFTER seeing the challenges (a many-list birthday search over 2^32
+    /// floats per element), which no test that only edits a proof would notice: so the transcript itself is compared here.
+    #[test]
+    fn every_part_of_the_statement_moves_the_transcript() {
+        let wit = network(4, &[6, 5], &[false], 91);
+        let proof = prove_witness(&wit).unwrap();
+        let input = wit.public_inputs().input;
+        let draw = |specs: &[LayerSpec], output: &[f32], input: &[f32]| {
+            let mut channel = Blake2sChannel::default();
+            mix_statement(&mut channel, specs, output, input);
+            channel.draw_secure_felt()
+        };
+        let honest = draw(&proof.specs, &proof.output, &input);
+        assert_eq!(honest, draw(&proof.specs, &proof.output, &input));
+        for i in 0..proof.output.len() {
+            let mut other = proof.output.clone();
+            other[i] = f32::from_bits(other[i].to_bits() ^ 1);
+            assert_ne!(honest, draw(&proof.specs, &other, &input), "output {i} is not in the transcript");
+            other[i] = -proof.output[i];
+            if other[i].to_bits() != proof.output[i].to_bits() {
+                assert_ne!(honest, draw(&proof.specs, &other, &input), "the sign of output {i} is not in the transcript");
+            }
+        }
+        assert_ne!(honest, draw(&proof.specs, &proof.output[1..], &input));
+        // (the lengths are in it: moving a float from the end of the output to the front of the input is another statement)
+        let (head, last) = proof.output.split_at(proof.output.len() - 1);
+        assert_ne!(honest, draw(&proof.specs, head, &[last, &input[..]].concat()));
+        for i in 0..input.len() {
+            let mut other = input.clone();
+            other[i] = f32::from_bits(other[i].to_bits() ^ 1);
+            assert_ne!(honest, draw(&proof.specs, &proof.output, &other), "input {i} is not in the transcript");
+        }
+        let mut specs = proof.specs.clone();
+        specs[0].ko -= 1;
+        assert_ne!(honest, draw(&specs, &proof.output, &input));
+    }
+
     fn check(original: &NetworkWitness) -> Proof {
         let proof = prove_witness(original).unwrap();
-        assert_eq!(proof.output, original.output());
+        assert_eq!(proof.quantized_output().as_deref(), Some(original.output()));
         verify(&proof, &original.public_inputs()).unwrap();
         proof
     }
@@ -774,7 +824,7 @@ mod tests {
         for (m, dims, relu, seed) in [(8, vec![32, 64, 16], vec![true, false], 3), (8, vec![64, 32], vec![false], 5), (4, vec![16, 32, 32, 8], vec![true, true, false], 7)] {
             let original = network(m, &dims, &relu, seed);
             let proof = prove_witness(&original).unwrap();
-            let got = proof.dequantized_output();
+            let got = proof.output.clone();
             let want = float_reference(&original);
             let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
@@ -975,7 +1025,7 @@ mod tests {
         ] {
             let original = network_with(m, &dims, &acts, seed);
             let proof = prove_witness(&original).unwrap();
-            let got = proof.dequantized_output();
+            let got = proof.output.clone();
             let want = float_reference(&original);
             let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             let worst = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
@@ -1118,7 +1168,7 @@ mod tests {
     fn a_wrong_public_output_does_not_verify() {
         let original = network(4, &[8, 8], &[false], 1);
         let mut forged = prove_witness(&original).unwrap();
-        forged.output[0] += 1;
+        forged.bump_output(0, 1);
         assert!(verify(&forged, &original.public_inputs()).is_err());
     }
 

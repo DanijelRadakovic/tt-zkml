@@ -301,6 +301,8 @@ impl NetworkWitness {
             pre.push(r);
             out.push(cur.clone());
         }
+        // the output of the network is a float in the statement: its exponent has to be one a float has
+        spec::validate_output_exponent(&specs)?;
         Ok(Self { specs, x0_float, w_float, q_x0, q_w, acc, pre, out, b_float, b_q })
     }
 
@@ -366,6 +368,7 @@ impl NetworkWitness {
         // refused here: the device computed something, but not an execution that can be proven)
         spec::validate(&specs)?;
         spec::validate_exponents(&specs)?;
+        spec::validate_output_exponent(&specs)?;
         let b_float: Vec<Vec<f32>> = (0..layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
         let b_q = b_float.iter().enumerate().map(|(l, b)| quantize_bias(b, spec::acc_exponent(&specs, l), l)).collect::<Result<Vec<_>, _>>()?;
         let w = Self { specs, x0_float, w_float, q_x0, q_w, acc, pre, out, b_float, b_q };
@@ -409,6 +412,7 @@ impl NetworkWitness {
     pub fn check(&self) -> Result<(), WitnessError> {
         spec::validate(&self.specs)?;
         spec::validate_exponents(&self.specs)?;
+        spec::validate_output_exponent(&self.specs)?;
         let l_count = self.specs.len();
         if self.b_float.len() != l_count || self.b_q.len() != l_count {
             return Err(WitnessError::Size { what: "biases".into(), expected: l_count, found: self.b_float.len().min(self.b_q.len()) });

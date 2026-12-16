@@ -1479,3 +1479,58 @@ comparison); `network_layout.hpp` (`zero_input_exponent`, for the host and the r
 that day (a Ryzen 7 9700X, 249 GiB, a Blackhole p300c: another one than before, so the numbers are not comparable with the earlier
 ones). With that memory tt-zkml proves every network of the Modulus suites that the device runs (up to 500 layers and, with 10-bit
 activations, 11.2 million parameters).
+
+## 27. The output of a proof is the floats: the conversion is a component of the proof
+
+2026-12-16. No independent review.
+
+**Before.** The statement of a proof held the integers of the last layer (`proof.output: Vec<i32>`), and
+`proof.dequantized_output()` computed the floats from them and from the exponents of the statement. That function was not part of
+the proof: a verifier who wanted floats had to call it, and to trust it.
+
+**Now.** `proof.output` is the floats (`Vec<f32>`), and a new component, `Output` (`Kind::Output`, one row per element of the
+output), proves the step. A row consumes the integer `o` that the last layer yields for its element (the lookup the public side
+had before), and yields the float `o * 2^-E` as its sign, 24-bit significand and biased exponent to the public side, which
+consumes the parts of the verifier's floats. `E` is the exponent of the output, a constant that follows from the exponents of the
+statement. The constraints O1 to O8 (`zk-circuits.typ`, "Component `Output`") make the three parts a function of `o`: the sign,
+the number of bits `k` of the magnitude (one flag per `k`, the magnitude between `2^(k-1)` and `2^k - 1` by two limb pairs), the
+significand `|o| * 2^(24-k)` and the exponent `126 + k - E`; a zero is `+0.0`. No rounding is involved (at most 10 bits times a
+power of two). A float has one such triple, so a proof verifies for exactly one tensor of floats.
+
+* The transcript binds the floats bit for bit (`mix_statement`; the headers of the proofs are `v6` and `W2`: older proofs do not
+  verify). This is needed, not a formality: with the output outside the transcript a prover could look for another tensor of
+  floats with the same LogUp sum after the challenges are known (2^32 candidates per element, a many-list birthday search).
+* The integers are still available: `proof.quantized_output()` derives them from the floats (the inverse, exact).
+* Cost: `10 + bits` columns on as many rows as the last layer has outputs; not measurable in the proving times of the tests.
+
+**A new limit.** The output must be normal floats: `E` in `-121 ..= 126` with 7-bit activations, `-118 ..= 126` with 10 bits
+(`validate_output_exponent`; a compile-time assertion ties the range to the biased exponents 1 to 254). Outputs between about
+`1e-36` and `1e38` in size. A network whose values leave that range has no proof any more: the prover and the verifier refuse it
+with a message. Before, such a run was proven about its integers (and its dequantized output was `inf` or `0`). The device still
+runs it; the host does not refuse it. Seen in the tests: the deepest network of `tests/proof.rs` (584 layers, random weights in
+`[-1, 1)`) has outputs of about `2^1431` and is now refused; the same network with every layer scaled by a power of two is
+proven.
+
+**Tests.**
+
+* `row_exhaustive.rs`, `output_rows_exhaustive`: for every integer in and around the range, several `E`, both widths: every
+  assignment near the honest row (signs 0 to 2; flag sets with none, two, a 2, and non-bits that add up to one; other magnitudes,
+  significands and exponents) against the constraints and the lookups. Only the honest row is accepted, and it is the float.
+* `r17_output.rs` (5 tests, whole proofs): the output of a proof is the float of every integer (7 and 10 bits; no activation, ReLU,
+  sigmoid, tanh and softmax at the end; a bias; weights from 3e-33 to 1e12 times the usual); another float (one unit in the last
+  place, another sign, another exponent, the output of another element, `-0.0` for a zero, subnormals, NaN) does not verify; forged rows of the component (another
+  integer than the last layer's, another float than the integer's) have no proof; exponents outside the range, outputs of
+  another size and non-finite values are refused with their messages.
+* `proof.rs` (unit test): every float of the output and of the input, their lengths and the exponents move the transcript.
+* The whole Rust suite with the device (a Blackhole p300c): passes; `tests/proof.rs` compares the proven floats with the device's
+  dequantized output bit for bit on every network; `r11_device.rs`: 694 runs, 663 proved and verified, 31 refused, as before.
+* `docs/mutation_r17.py` (results in `mutation_r17.txt`): 29 mutations of the constraints, the lookups, the public side, the
+  transcript and the checks. 26 are caught by a test and 2 by the compile-time assertion (a wider range of `E`). One is not:
+  `NetworkWitness::from_trace` without its check of `E`, which `check()` repeats before every proof (the mutation of `check()`
+  is caught). The first run had six more uncaught, each a gap of the tests, closed since: a flag that is not a bit (the row test
+  offered no such flags), the output outside the transcript (editing a proof fails by the lookups either way, so only the
+  transcript test sees it), and four checks that another check covers (the verifier's range of `E`, size and finiteness of the
+  output; the check of a witness), now tested by their messages.
+
+**Not done.** The C ABI and Python have no proofs, so nothing changed there (`Trace.dequantized_output()` is the device's
+output, not a proven one). The host (`Model::forward`) does not warn that a run's output is outside the provable range.

@@ -2040,3 +2040,137 @@ fn audit_softmax_nonbit_selectors_and_signed_outputs() {
     assert_eq!(accepted_negative.get(), 0, "no row with a negative output is ever accepted, with or without its lower range check");
     assert_eq!(accepted_nonbit.get() > 0, mutant == "S1", "rows with selectors that are not bits are accepted exactly without the bit check (and are softmax rows)");
 }
+
+// ------------------------------------------------------------------------------------------------------------------------------------------
+// The output rows: the float an output integer stands for
+
+/// One row of the output component (`OutCols`): the integer output `o` of the network and the float `o * 2^-E`, the public output of
+/// the statement. Every integer in and around the range of the activations and the field elements a wrap-around would use; every sign
+/// flag 0, 1, 2; every choice of the flags of the number of bits (each single flag, none, two at once, one that is 2); the columns
+/// that the flags force, and deviations of the magnitude, the significand and the exponent; at several exponents of the output, the
+/// ends of its range among them. An accepted real row reads the integer once and yields once the float tuple of EXACTLY
+/// `o * 2^-E` as an f32 (computed here with the machine's floats), for an `o` in the range of the activations: nothing else.
+#[test]
+fn output_rows_exhaustive() {
+    use tt_zkml::air::kind::{OutCols, tag_fout};
+    use tt_zkml::air::spec::{OUT_EXPONENT_MAX, out_exponent_min};
+    use tt_zkml::air::trace::output_row;
+    use tt_zkml::witness::float_parts;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ODev {
+        None,
+        A(i64),
+        M(i64),
+        Ep(i64),
+    }
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        let qmax = (1i64 << bits) - 1;
+        let spec = LayerSpec { bits, zin: bits as i32, ..spec(false, -3) };
+        let c = OutCols::of(bits);
+        let exps: Vec<i64> = if full() { vec![out_exponent_min(bits), -30, -1, 0, 1, 7, 10, 40, OUT_EXPONENT_MAX] } else { vec![out_exponent_min(bits), 0, 7, OUT_EXPONENT_MAX] };
+        for eout in exps {
+            let kind = Kind::Output { spec, eout: eout as i32, tag: tag_fout(1) };
+            let (i, j) = (1u32, 2u32);
+            let mut os: Vec<i64> = (-(qmax + 4)..=qmax + 4).collect();
+            os.extend([2 * qmax, -(2 * qmax), 1 << 15, 1 << 16, 1 << 23, 1 << 24, 1 << 30, P / 2, (P + 1) / 2, P - qmax - 1]);
+            // the flags of the number of bits: one set, none, two, one that is 2
+            let nflags = bits as usize + 1;
+            let mut flag_sets: Vec<Vec<u32>> = (0..nflags).map(|k| (0..nflags).map(|t| (t == k) as u32).collect()).collect();
+            flag_sets.push(vec![0; nflags]);
+            for k in [0, 1, nflags - 2] {
+                let mut two = vec![0; nflags];
+                two[k] = 1;
+                two[k + 1] = 1;
+                flag_sets.push(two);
+                let mut dbl = vec![0; nflags];
+                dbl[k] = 2;
+                flag_sets.push(dbl);
+            }
+            // flags that are not bits and still add up to one (2 and -1, a half twice, in both orders and at a distance)
+            for (k, t) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, nflags - 1), (nflags - 1, 0), (nflags - 2, nflags - 1)] {
+                let mut skew = vec![0; nflags];
+                skew[k] = 2;
+                skew[t] = (P - 1) as u32;
+                flag_sets.push(skew);
+                let mut halves = vec![0; nflags];
+                halves[k] = ((P + 1) / 2) as u32;
+                halves[t] = ((P + 1) / 2) as u32;
+                flag_sets.push(halves);
+            }
+            for &o in &os {
+                // the float this integer stands for, with the machine's arithmetic (exact: a power of two times at most 11 bits)
+                let truth = (o.abs() <= qmax).then(|| float_parts((o as f64 * 2f64.powi(-(eout as i32))) as f32));
+                let mut honest_accepted = false;
+                for sg in 0..3u32 {
+                    for flags in &flag_sets {
+                        // what the flags force (the constraints' sums, written again)
+                        let (mut lo, mut hi, mut scale, mut e_of) = (f(0), f(0), f(0), f(0));
+                        for (k, &z) in flags.iter().enumerate() {
+                            let z = BaseField::from(z);
+                            if k == 0 {
+                                e_of += z;
+                            } else {
+                                lo += z * f(1 << (k - 1));
+                                hi += z * f((1 << k) - 1);
+                                scale += z * f(1 << (24 - k));
+                                e_of += z * f(126 + k as i64 - eout);
+                            }
+                        }
+                        let a_forced = (f(1) - BaseField::from(2 * sg)) * f(o);
+                        for dev in [ODev::None, ODev::A(o.abs()), ODev::A(0), ODev::M(0), ODev::M(1 << 23), ODev::M(-1), ODev::Ep(1), ODev::Ep(127 - eout), ODev::Ep(-1)] {
+                            let a = if let ODev::A(v) = dev { f(v) } else { a_forced };
+                            let mut cols = vec![f(0); c.total];
+                            cols[c.o] = f(o);
+                            cols[c.sg] = BaseField::from(sg);
+                            cols[c.a] = a;
+                            flags.iter().zip(&c.z).for_each(|(&z, &i)| cols[i] = BaseField::from(z));
+                            cols[c.m] = if let ODev::M(v) = dev { a * scale + f(v) } else { a * scale };
+                            cols[c.ep] = if let ODev::Ep(v) = dev { e_of + f(v) } else { e_of };
+                            put(&mut cols, &c.u1, a - lo);
+                            put(&mut cols, &c.u2, hi - a);
+                            for real in [1u32, 0] {
+                                let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(real)];
+                                count.candidates += 1;
+                                let float_tuple = oracle.lookups.float.combine(&[BaseField::from(tag_fout(1)), BaseField::from(i), BaseField::from(j), cols[c.sg], cols[c.m], cols[c.ep]]);
+                                let interface = [oracle.tensor(tag_x(1), i, j, f(o)), float_tuple];
+                                let Some(nums) = oracle.accept(&kind, &pre, &[], &cols, &interface) else { continue };
+                                count.accepted += 1;
+                                refuse_limbs_outside_the_table(&oracle, &kind, &pre, &[], &cols, &interface, &[("output u1", &c.u1[..]), ("output u2", &c.u2[..])]);
+                                let ctx = format!("{bits} bits, E = {eout}, o = {o}, sg = {sg}, flags {flags:?}, {dev:?}, real {real}");
+                                assert_eq!(field_int(nums[0]), Some(real as i64), "the integer output is read once per real row: {ctx}");
+                                assert_eq!(field_int(nums[1]), Some(-(real as i64)), "the float is yielded once per real row: {ctx}");
+                                let got = (cols[c.sg].0, cols[c.m].0, cols[c.ep].0);
+                                assert!(o.abs() <= qmax, "SOUNDNESS: an output outside the range of the activations has a row: {ctx}");
+                                assert_eq!(Some(got), truth, "SOUNDNESS: a float that is not o * 2^-E is accepted: {ctx}");
+                                honest_accepted |= real == 1;
+                            }
+                        }
+                    }
+                }
+                if o.abs() <= qmax {
+                    assert!(honest_accepted, "COMPLETENESS: the row of the output {o} at the exponent {eout} is not accepted ({bits} bits)");
+                    // and it is the row the prover writes
+                    let row = output_row(&c, eout as i32, o as i32).expect("an output in range");
+                    let float_tuple = oracle.lookups.float.combine(&[BaseField::from(tag_fout(1)), BaseField::from(i), BaseField::from(j), row[c.sg], row[c.m], row[c.ep]]);
+                    let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(1u32)];
+                    assert!(oracle.accept(&kind, &pre, &[], &row, &[oracle.tensor(tag_x(1), i, j, f(o)), float_tuple]).is_some(), "the prover's row of {o} at {eout}");
+                    assert_eq!(Some((row[c.sg].0, row[c.m].0, row[c.ep].0)), truth);
+                } else {
+                    assert!(output_row(&c, eout as i32, o as i32).is_none() || o.abs() > i32::MAX as i64, "the prover has a row for {o}");
+                }
+            }
+            // a padding row (everything zero but the flag of a zero and its exponent) holds, and reads and yields nothing
+            let pad = output_row(&c, eout as i32, 0).unwrap();
+            let pre = [f(0), f(0), f(0)];
+            let float_tuple = oracle.lookups.float.combine(&[BaseField::from(tag_fout(1)), f(0), f(0), pad[c.sg], pad[c.m], pad[c.ep]]);
+            let nums = oracle.accept(&kind, &pre, &[], &pad, &[oracle.tensor(tag_x(1), 0, 0, f(0)), float_tuple]).expect("the padding row");
+            assert_eq!((field_int(nums[0]), field_int(nums[1])), (Some(0), Some(0)));
+            assert!(oracle.accept(&kind, &pre, &[], &vec![f(0); c.total], &[oracle.tensor(tag_x(1), 0, 0, f(0)), oracle.lookups.float.combine(&[BaseField::from(tag_fout(1)), f(0), f(0), f(0), f(0), f(0)])]).is_none(), "a row of zeros is no row: one flag has to be set");
+        }
+    }
+    println!("output rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 1000);
+    assert_limb_groups_were_tried(&["output u1", "output u2"]);
+}

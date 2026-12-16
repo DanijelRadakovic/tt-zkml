@@ -418,7 +418,7 @@ fn c1_a_shift_in_range_has_its_requantization() {
             let proof = prove_witness(&w).unwrap_or_else(|e| panic!("{bits} bits, d = {d}, shift {need}: {e:?}"));
             proof::verify(&proof, &w.public_inputs()).unwrap();
             let mut forged = proof.clone();
-            forged.output[0] += 1;
+            forged.bump_output(0, 1);
             assert!(proof::verify(&forged, &w.public_inputs()).is_err());
         }
     }
@@ -448,7 +448,7 @@ fn c2_an_all_zero_input_with_skip_connections_is_proven() {
             let proof = prove_witness(&w).unwrap();
             proof::verify(&proof, &w.public_inputs()).unwrap();
             let mut forged = proof.clone();
-            forged.output[0] += 1;
+            forged.bump_output(0, 1);
             assert!(proof::verify(&forged, &w.public_inputs()).is_err());
         }
     }
@@ -532,7 +532,7 @@ fn the_largest_requantization_shifts_are_proven() {
         let proof = prove_witness(w).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         proof::verify(&proof, &w.public_inputs()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let mut forged = proof.clone();
-        forged.output[0] += 1;
+        forged.bump_output(0, 1);
         assert!(proof::verify(&forged, &w.public_inputs()).is_err(), "{what}: a forged output verifies");
     };
     // 7 bits, shift 22

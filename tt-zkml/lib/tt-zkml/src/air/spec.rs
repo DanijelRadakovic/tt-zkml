@@ -319,6 +319,42 @@ pub fn validate_exponents(specs: &[LayerSpec]) -> Result<(), SpecError> {
     Ok(())
 }
 
+/// The exponents of the output of a network for which every output integer, of 1 to `bits` bits, is a NORMAL f32 as `o * 2^-E`: the
+/// biased exponent `126 + k - E` of a value of `k` bits stays in `1 ..= 254`. The public output of a statement is that float
+/// (`Kind::Output`); outside the range (outputs with a step below `2^-126`, or whose largest value could pass the largest f32) a
+/// statement is refused: `-121 ..= 126` with 7-bit activations, `-118 ..= 126` with 10 bits.
+pub const OUT_EXPONENT_MAX: i64 = 126;
+pub const fn out_exponent_min(bits: u32) -> i64 {
+    bits as i64 - 128
+}
+const _: () = assert!(126 + 1 - OUT_EXPONENT_MAX >= 1 && 126 + 10 - out_exponent_min(10) <= 254 && 126 + 7 - out_exponent_min(7) <= 254);
+
+/// The exponent of the output of the network is one at which its integers are normal floats. Of a COMPLETE statement (every
+/// exponent is the execution's): next to [`validate_exponents`], which also holds for the layers so far of a network that is being
+/// simulated.
+pub fn validate_output_exponent(specs: &[LayerSpec]) -> Result<(), SpecError> {
+    let Some(&(_, e)) = exponents(specs).last() else { return Ok(()) };
+    let min = out_exponent_min(specs[0].bits);
+    if !(min..=OUT_EXPONENT_MAX).contains(&e) {
+        return Err(SpecError::Shape(format!("the exponent of the output, {e}, is outside the range in which the output is a float ({min} ..= {OUT_EXPONENT_MAX})")));
+    }
+    Ok(())
+}
+
+/// The output of the network as floats: the integer `o` at the exponent `e` of the output is `o * 2^-e`, exactly (a power of two,
+/// and at most 10 bits of magnitude). What a proof states ([`validate_output_exponent`] holds for it).
+pub fn output_floats(specs: &[LayerSpec], output: &[i32]) -> Vec<f32> {
+    let e = exponents(specs).last().map_or(0, |&(_, e)| e).clamp(-1000, 1000) as i32;
+    output.iter().map(|&v| (v as f64 * 2f64.powi(-e)) as f32).collect()
+}
+
+/// The integers of an output given as floats (the inverse of [`output_floats`]), or `None` if a float is not such a value.
+pub fn output_integers(specs: &[LayerSpec], output: &[f32]) -> Option<Vec<i32>> {
+    let e = exponents(specs).last().map_or(0, |&(_, e)| e).clamp(-1000, 1000) as i32;
+    let qmax = specs.last().map_or(QMAX, |s| s.qmax()) as f64;
+    output.iter().map(|&f| { let v = f as f64 * 2f64.powi(e); (v.fract() == 0.0 && v.abs() <= qmax).then_some(v as i32) }).collect()
+}
+
 /// How the requantization of a layer is computed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {

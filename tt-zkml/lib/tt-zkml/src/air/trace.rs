@@ -231,6 +231,34 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
     Ok(cols)
 }
 
+/// The columns of an output row ([`super::kind::OutCols`]): the integer output `o` and the float `o * 2^-eout` it stands for. `None`
+/// for an integer of more bits than the activations have.
+pub fn output_row(c: &super::kind::OutCols, eout: i32, o: i32) -> Option<Vec<BaseField>> {
+    let bits = c.z.len() - 1;
+    let a = o.unsigned_abs();
+    let k = (32 - a.leading_zeros()) as usize; // the number of bits of the magnitude (0 for a zero)
+    if k > bits {
+        return None;
+    }
+    let mut cols = vec![BaseField::from(0u32); c.total];
+    cols[c.o] = BaseField::from(o);
+    cols[c.sg] = BaseField::from((o < 0) as u32);
+    cols[c.a] = BaseField::from(a);
+    cols[c.z[k]] = BaseField::from(1u32);
+    if k == 0 {
+        cols[c.ep] = BaseField::from(1u32);
+        return Some(cols);
+    }
+    cols[c.m] = BaseField::from(a << (24 - k));
+    cols[c.ep] = BaseField::from(126 + k as i32 - eout);
+    for (idx, v) in [(&c.u1, a - (1 << (k - 1))), (&c.u2, (1u32 << k) - 1 - a)] {
+        for (&i, x) in idx.iter().zip(limbs(v, 2)?) {
+            cols[i] = BaseField::from(x);
+        }
+    }
+    Some(cols)
+}
+
 /// The columns of one row of a bias component ([`super::kind::BCols`]): the float `(s, m, e')` of the bias, its quantization `q` at the
 /// exponent `kexp` of the accumulator, and the witness of the rounding. An error if `q` is not that quantization or a value has no limbs.
 pub fn bias_row(kexp: i32, b: &super::kind::BCols, row: usize, parts: (u32, u32, u32), q: i32) -> Result<Vec<BaseField>, WitnessError> {
@@ -670,6 +698,25 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                                 row[c.feature(j).out] = BaseField::from(outs.as_ref().map_or(0, |o| o[j]));
                             }
                             row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v));
+                        }
+                    }
+                }
+                table.into_iter().map(|col| column(rows, col)).collect()
+            }
+            Kind::Output { spec, eout, .. } => {
+                let c = super::kind::OutCols::of(spec.bits);
+                let out = w.output();
+                let mut table = vec![Vec::with_capacity(rows); c.total];
+                for r in 0..rows {
+                    // (a padding row is the row of a zero: its constraints hold, and it reads and yields nothing)
+                    let o = out.get(r).copied().unwrap_or(0);
+                    match output_row(&c, *eout, o) {
+                        Some(row) => row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v)),
+                        None if checked => return Err(WitnessError::Requant { row: r, what: "an output is outside the range of the activations".into() }),
+                        None => {
+                            let mut row = vec![BaseField::from(0u32); c.total];
+                            row[c.o] = BaseField::from(o);
+                            row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
                         }
                     }
                 }

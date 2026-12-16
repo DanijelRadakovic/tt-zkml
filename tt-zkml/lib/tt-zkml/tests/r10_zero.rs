@@ -130,7 +130,8 @@ fn proven(net: &Net, dtype: Dtype, bits: u32, what: &str) -> NetworkWitness {
     proof::verify(&proof, &public).unwrap_or_else(|e| panic!("COMPLETENESS: {what}: the honest proof is refused: {e}"));
     let mut forged = proof.clone();
     let q = w.specs[0].qmax();
-    forged.output[0] = if forged.output[0] < q { forged.output[0] + 1 } else { forged.output[0] - 1 };
+    let o = forged.quantized_output().expect("the output of an honest proof")[0];
+    forged.bump_output(0, if o < q { 1 } else { -1 });
     assert!(proof::verify(&forged, &public).is_err(), "SOUNDNESS BUG: {what}: another output is accepted");
     w
 }
@@ -531,7 +532,7 @@ fn a_skip_from_an_all_zero_source_has_the_shift_zero() {
             let proof = prove_witness(&w).unwrap();
             proof::verify(&proof, &w.public_inputs()).unwrap();
             let mut forged = proof.clone();
-            forged.output[0] += 1;
+            forged.bump_output(0, 1);
             assert!(proof::verify(&forged, &w.public_inputs()).is_err());
         }
         // the ordinary input keeps its rule: a shift outside 0 ..= 20 is refused
@@ -603,7 +604,7 @@ fn the_bias_after_an_all_zero_input_has_the_precision_of_an_ordinary_input() {
         let proof = prove_witness(&blank).unwrap();
         proof::verify(&proof, &blank.public_inputs()).unwrap();
         let mut forged = proof.clone();
-        forged.output[0] += 1;
+        forged.bump_output(0, 1);
         assert!(proof::verify(&forged, &blank.public_inputs()).is_err());
         // the same bias for an ordinary input of the range [-1, 1)
         let ordinary = run(&floats(m * k, 82, -1.0, 1.0));
@@ -680,7 +681,7 @@ fn a_blank_batch_is_not_refused_for_a_large_bias() {
                 // the statement is like any other: another output, and another exponent of the zero tensors, are refused
                 let proof = prove_witness(&w).unwrap();
                 let mut forged = proof.clone();
-                forged.output[0] += 1;
+                forged.bump_output(0, 1);
                 assert!(proof::verify(&forged, &public).is_err(), "{what}: a forged output verifies");
                 for l in 0..3 {
                     for dz in [-1, 1] {

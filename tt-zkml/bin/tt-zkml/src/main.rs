@@ -393,6 +393,9 @@ fn verify(a: VerifyArgs) -> Result<ExitCode, String> {
     match proof::verify(&proof, &PublicInputs { model: commitment, input }) {
         Ok(()) => {
             println!("proof valid ({} layers, output {} values), verified in {:.2} s", proof.specs.len(), proof.output.len(), t.elapsed().as_secs_f64());
+            // the output of the proof is the floats (the conversion from the integers of the last layer is proven)
+            let n = proof.specs.last().map_or(0, |s| s.n);
+            println!("output, first row: {:?}", &proof.output[..n.min(proof.output.len()).min(16)]);
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {

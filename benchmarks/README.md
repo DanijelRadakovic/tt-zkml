@@ -15,6 +15,7 @@ common/limits.sh     what LuminAIR is given and tried with, from the memory of t
 mnist/               trained MNIST networks: train.py, run.sh, summarize.py -> results/mnist.md
 zkml_benchmark/      the dense MNIST networks of ZKML-Benchmark, with bias: convert.py, run.sh, summarize.py -> results/zkml_benchmark.md
 modulus/             the two MLP suites of Modulus Labs' "The Cost of Intelligence": architectures.py, run.sh, summarize.py -> results/modulus.md
+float_vs_zk/         ordinary float execution with tt-metal (ttnn) against tt-zkml: time, error, power -> results/float_vs_zk.md
 report.py            raw.txt -> the figures and the tables of benchmarks.typ (results/*.png, results/tables.typ)
 benchmarks.typ       the report: benchmarks.pdf (python3 -I report.py && typst compile benchmarks.typ benchmarks.pdf)
 ```
