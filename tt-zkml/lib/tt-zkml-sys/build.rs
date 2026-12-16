@@ -1,7 +1,7 @@
-// Links the shared library of the C ABI (abi/, libtt_zkml_abi.so).
+// Links the shared library of the C ABI (tt-abi/, libtt_zkml_abi.so).
 //
 // Where it looks:
-//   TT_ZKML_ABI_LIB_DIR    the directory with libtt_zkml_abi.so (default: <repo>/abi/.build/default/lib)
+//   TT_ZKML_ABI_LIB_DIR    the directory with libtt_zkml_abi.so (default: <repo>/tt-abi/.build/default/lib)
 //   TT_METAL_HOME          for the RPATH of the tt-metal libraries the core library depends on (<TT_METAL_HOME>/build/lib)
 use std::env;
 use std::path::PathBuf;
@@ -11,19 +11,19 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TT_METAL_HOME");
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    // default: the abi project's own build, else the repository root build
+    // default: the tt-abi project's own build, else the repository root build
     let lib_dir = env::var("TT_ZKML_ABI_LIB_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        ["../../../abi/.build/default/lib"]
+        ["../../../tt-abi/.build/default/lib"]
             .iter()
             .map(|d| manifest.join(d))
             .find(|d| d.join("libtt_zkml_abi.so").exists())
-            .unwrap_or_else(|| manifest.join("../../../abi/.build/default/lib"))
+            .unwrap_or_else(|| manifest.join("../../../tt-abi/.build/default/lib"))
     });
     let lib_dir = lib_dir.canonicalize().unwrap_or(lib_dir);
     if !lib_dir.join("libtt_zkml_abi.so").exists() {
         panic!(
             "libtt_zkml_abi.so not found in {}: build the repository first \
-             (cmake --preset default && cmake --build .build/default --target tt_zkml_abi, in abi/) or set TT_ZKML_ABI_LIB_DIR",
+             (cmake --preset default && cmake --build .build/default --target tt_zkml_abi, in tt-abi/) or set TT_ZKML_ABI_LIB_DIR",
             lib_dir.display()
         );
     }

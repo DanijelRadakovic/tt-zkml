@@ -1,4 +1,4 @@
-//! Review round 11, scope: the generated activation tables (`tt-zkml-core/scripts/gen_activation_tables.py`) and the leaky ReLU. No device.
+//! Review round 11, scope: the generated activation tables (`tt-core/scripts/gen_activation_tables.py`) and the leaky ReLU. No device.
 //!
 //! The independent recomputation of every entry (Python `decimal`, 120 digits) lives outside the repository
 //! (`r11_tables_scratch/recompute.py`); what is kept here is what can be checked from the crate alone: the Rust tables against the C++
@@ -10,7 +10,7 @@ use tt_zkml::air::spec::Activation;
 
 /// The constants and the arrays of a generated C++ header: `(name -> value, name -> flat entries)`.
 fn parse_cpp(name: &str) -> (Vec<(String, i128)>, Vec<(String, Vec<i64>)>) {
-    let path = format!("{}/../../../tt-zkml-core/src/common/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../../tt-core/src/common/{name}", env!("CARGO_MANIFEST_DIR"));
     let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let (mut consts, mut arrays, mut current): (Vec<(String, i128)>, Vec<(String, Vec<i64>)>, Option<usize>) = (vec![], vec![], None);
     for line in src.lines() {

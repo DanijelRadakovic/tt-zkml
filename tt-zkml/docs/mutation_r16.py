@@ -21,7 +21,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # tt-zkml/
 REPO = os.path.dirname(ROOT)
 CRATE = os.path.join(ROOT, "lib", "tt-zkml")
-CORE = os.path.join(REPO, "tt-zkml-core")
+CORE = os.path.join(REPO, "tt-core")
 FILES = {
     "spec.rs": os.path.join(CRATE, "src", "air", "spec.rs"),
     "kind.rs": os.path.join(CRATE, "src", "air", "kind.rs"),
@@ -136,7 +136,7 @@ def build_cpp():
     rc, t = sh(["ninja"], os.path.join(CORE, ".build", "default"))
     if rc != 0:
         return False
-    rc, t = sh(["cmake", "--build", ".build/default"], os.path.join(REPO, "abi"))
+    rc, t = sh(["cmake", "--build", ".build/default"], os.path.join(REPO, "tt-abi"))
     return rc == 0
 
 

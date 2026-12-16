@@ -2,7 +2,7 @@
 # tt-zkml against LuminAIR on the same networks (README.md). Builds both programs and writes results/raw.txt; summarize.py makes results.md.
 #   REPS=3 NETS="32:64,128,64,32 32:64,128,64,32:softmax ..." ./run.sh     a network is <batch>:<layer widths>[:softmax]
 #   APPEND=1 adds to results/raw.txt instead of starting it again
-# Needs: the C ABI library built (abi/.build/default), a Blackhole card, rustup with the two pinned nightly toolchains (each crate has its
+# Needs: the C ABI library built (tt-abi/.build/default), a Blackhole card, rustup with the two pinned nightly toolchains (each crate has its
 # rust-toolchain.toml; LuminAIR pins an older stwo and an older nightly than tt-zkml).
 set -u
 cd "$(dirname "$0")"

@@ -24,8 +24,8 @@
 //! `[SOFTMAX_E_MIN, SOFTMAX_E_MAX]` and constant outside (below: only the largest elements are not 0; above: every element is 4096).
 //!
 //! The first four depend on `e`. Their tables are generated once with exact arithmetic for `e` in `[E_MIN, E_MAX]` ([`tables`], by
-//! `tt-zkml-core/scripts/gen_activation_tables.py`); outside that range they do not change any more, so `e` is clamped. The device holds the same
-//! numbers (`tt-zkml-core/src/common/activation_tables.hpp`); a checksum is tested on both sides. The leaky ReLU is computed in integers from the bits
+//! `tt-core/scripts/gen_activation_tables.py`); outside that range they do not change any more, so `e` is clamped. The device holds the same
+//! numbers (`tt-core/src/common/activation_tables.hpp`); a checksum is tested on both sides. The leaky ReLU is computed in integers from the bits
 //! of its slope, the same way on both sides.
 //!
 //! **10-bit activations** (`bits = 10`, "wide": `r` in `[-1023, 1023]`). The same definitions on the wider values, with tables of their own

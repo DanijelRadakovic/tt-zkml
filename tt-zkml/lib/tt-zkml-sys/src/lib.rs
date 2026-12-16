@@ -1,4 +1,4 @@
-//! Raw bindings to the C ABI of tt-zkml (`abi/include/tt_zkml/tt_zkml.h`).
+//! Raw bindings to the C ABI of tt-zkml (`tt-abi/include/tt_zkml/tt_zkml.h`).
 //!
 //! Hand-written for now (the surface is small); generate them with `bindgen` once the header grows. Keep `TTZK_ABI_VERSION` in step with the
 //! header: `tt-zkml` checks it at start-up.

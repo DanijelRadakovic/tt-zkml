@@ -44,7 +44,7 @@ const _: () = assert!((127u64 << MAX_SKIP_SHIFT) + 127 * 127 * (MAX_K as u64) + 
 const _: () = assert!((127u64 << MAX_SHIFT) < 1 << 30);
 /// Limits that keep a verifier's work and memory bounded by the statement it is given.
 ///
-/// `MAX_LAYERS` is the depth the device runs (`max_layers` of tt-zkml-core, set by the run-time arguments of its kernels). Nothing in the
+/// `MAX_LAYERS` is the depth the device runs (`max_layers` of tt-core, set by the run-time arguments of its kernels). Nothing in the
 /// constraints depends on the number: the LogUp counts are bounded by `check_lookup_budget` (rows, whatever the number of layers), the tags of
 /// the tensor relation are distinct for every layer up to it (`4 * l + 3 < 2^20`, the float counters `2^20 + tensor`, the pre-activations
 /// `2^21 + l`), a leaky ReLU's table id is `16 + l`, and the sums of exponents are in `i64`. It was 64 until 2026-12-04, then 584.

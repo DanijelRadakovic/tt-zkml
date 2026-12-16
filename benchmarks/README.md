@@ -25,7 +25,7 @@ They are two programs because LuminAIR pins an older stwo and an older Rust nigh
 from its `rust-toolchain.toml`. `luminair-bench/Cargo.lock` is LuminAIR's own (newer versions of some dependencies need a newer compiler).
 
 ```bash
-# once: the C ABI library (abi/README.md), and a Blackhole card
+# once: the C ABI library (tt-abi/README.md), and a Blackhole card
 ./run.sh                                        # the sweep, about 45 minutes
 REPS=1 NETS="32:64,128,64,32" ./run.sh          # one network: <batch>:<layer widths>
 tt-zkml-bench/target/release/tt-zkml-bench f32 32 64,128,64,32
