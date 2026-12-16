@@ -290,6 +290,174 @@ impl Trace {
     }
 }
 
+/// Independent batches on several cards at once: one worker process per card, started by the library (`zkml_card_worker`, or
+/// `$ZKML_CARD_WORKER`). Every card runs whole forward passes of its own, as [`Model::forward`] does on one, and gives the same trace;
+/// a proof is made from each as from any other.
+///
+/// The process must NOT have a [`Device`] open: a card belongs to one process, and the workers open them. A pool is used by one
+/// thread; it is stopped when it is dropped.
+///
+/// ```no_run
+/// # use tt_zkml::{CardPool, Layer, Activation, Dtype};
+/// # let (layers, weights, inputs): (Vec<Layer>, Vec<Vec<f32>>, Vec<Vec<f32>>) = todo!();
+/// let mut pool = CardPool::new(&layers, Dtype::F32, 7, &[])?;   // every card of the machine
+/// pool.load_parameters(&weights)?;
+/// let traces = pool.forward(&inputs, 32)?;                       // one batch per input, `pool.cards()` at a time
+/// # Ok::<(), tt_zkml::device::Error>(())
+/// ```
+pub struct CardPool {
+    raw: *mut sys::ttzk_pool,
+    layers: Vec<Layer>,
+    cards: usize,
+}
+
+impl CardPool {
+    /// A pool on the cards `device_ids` (every card on the PCIe bus if empty), with the model on each. `activation_bits` is 7 or 10.
+    /// Returns when every worker has its card open (some seconds).
+    pub fn new(layers: &[Layer], dtype: Dtype, activation_bits: u32, device_ids: &[u32]) -> Result<CardPool> {
+        let raw_layers: Vec<sys::ttzk_layer> =
+            layers
+                .iter()
+                .map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, activation: l.activation.id(), leaky_slope: l.activation.slope() })
+                .collect();
+        let options: Vec<sys::ttzk_layer_options> =
+            layers.iter().map(|l| sys::ttzk_layer_options { bias: l.bias as u32, skip_from: l.skip_from.unwrap_or(sys::TTZK_NO_SKIP) }).collect();
+        let mut raw = ptr::null_mut();
+        // SAFETY: the pointers are valid for the call; the library copies what they point to.
+        check(unsafe {
+            sys::ttzk_pool_create(
+                raw_layers.as_ptr(),
+                options.as_ptr(),
+                raw_layers.len(),
+                dtype.raw(),
+                activation_bits,
+                if device_ids.is_empty() { ptr::null() } else { device_ids.as_ptr() },
+                device_ids.len(),
+                &mut raw,
+            )
+        })?;
+        let mut pool = CardPool { raw, layers: layers.to_vec(), cards: 0 };
+        let mut n = 0u32;
+        // SAFETY: `raw` is the live pool, `n` a valid out pointer.
+        check(unsafe { sys::ttzk_pool_cards(pool.raw, &mut n) })?;
+        pool.cards = n as usize;
+        Ok(pool)
+    }
+
+    /// The number of cards.
+    pub fn cards(&self) -> usize {
+        self.cards
+    }
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    /// The weights of every layer (`[in_features, out_features]` row-major), to every card.
+    pub fn load_parameters(&mut self, weights: &[Vec<f32>]) -> Result<()> {
+        self.load_parameters_with(weights, &[])
+    }
+    /// The weights, and the bias of every layer that has one (`biases[l]`; empty for a layer without, or leave `biases` empty).
+    pub fn load_parameters_with(&mut self, weights: &[Vec<f32>], biases: &[Vec<f32>]) -> Result<()> {
+        let flat: Vec<f32> =
+            weights.iter().enumerate().flat_map(|(l, w)| w.iter().chain(biases.get(l).into_iter().flatten())).copied().collect();
+        // SAFETY: `flat` is valid for `flat.len()` floats; the library copies it.
+        check(unsafe { sys::ttzk_pool_load_parameters(self.raw, flat.as_ptr(), flat.len()) })
+    }
+
+    /// Gives card `card` a batch (`[batch, in_features]` row-major, `batch` a multiple of 32) and returns at once. A card takes one
+    /// batch at a time: [`CardPool::wait`] for it before the next.
+    pub fn submit(&mut self, card: usize, x: &[f32], batch: u32) -> Result<()> {
+        // SAFETY: `x` is valid for `x.len()` floats; the library copies it before it returns.
+        check(unsafe { sys::ttzk_pool_submit(self.raw, card as u32, x.as_ptr(), x.len(), batch) })
+    }
+
+    /// Waits for the batch of card `card` and returns its trace (copied out of the memory shared with the worker). An error of the
+    /// run itself (one the device refuses) is returned here.
+    pub fn wait(&mut self, card: usize) -> Result<Trace> {
+        let mut t = sys::ttzk_pool_trace {
+            batch: 0,
+            in_features: 0,
+            layers: 0,
+            activation_bits: 0,
+            scaler_x: 0.0,
+            output_exponent: 0,
+            widths: ptr::null(),
+            scaler_w: ptr::null(),
+            scaler_out: ptr::null(),
+            output: ptr::null(),
+            output_len: 0,
+            output16: ptr::null(),
+            output16_len: 0,
+            acc: ptr::null(),
+            worker_us: 0.0,
+        };
+        // SAFETY: `raw` is the live pool, `t` a valid out pointer.
+        check(unsafe { sys::ttzk_pool_wait(self.raw, card as u32, &mut t) })?;
+        let n = t.layers as usize;
+        // SAFETY: the library filled `t`: `widths`, `scaler_w`, `scaler_out` and `acc` have `layers` entries, `acc[l]` has
+        // `batch * widths[l]` values, the outputs their lengths; all live until the next submit to this card, and are copied here.
+        unsafe {
+            let widths = std::slice::from_raw_parts(t.widths, n);
+            let (sw, so, acc) = (std::slice::from_raw_parts(t.scaler_w, n), std::slice::from_raw_parts(t.scaler_out, n), std::slice::from_raw_parts(t.acc, n));
+            let layers = (0..n)
+                .map(|l| LayerTrace {
+                    out_features: widths[l],
+                    scaler_w: sw[l],
+                    scaler_out: so[l],
+                    acc: std::slice::from_raw_parts(acc[l], t.batch as usize * widths[l] as usize).to_vec(),
+                })
+                .collect();
+            Ok(Trace {
+                batch: t.batch,
+                in_features: t.in_features,
+                scaler_x: t.scaler_x,
+                layers,
+                output: if t.output_len == 0 { Vec::new() } else { std::slice::from_raw_parts(t.output, t.output_len).to_vec() },
+                activation_bits: t.activation_bits,
+                output16: if t.output16_len == 0 { Vec::new() } else { std::slice::from_raw_parts(t.output16, t.output16_len).to_vec() },
+                output_exponent: t.output_exponent,
+            })
+        }
+    }
+
+    /// One forward pass per input (the same `batch` for all): input `i` on card `i % cards()`, `cards()` at a time. The traces are in
+    /// the order of the inputs.
+    pub fn forward(&mut self, inputs: &[Vec<f32>], batch: u32) -> Result<Vec<Trace>> {
+        let mut traces = Vec::with_capacity(inputs.len());
+        for round in inputs.chunks(self.cards.max(1)) {
+            let mut submitted = 0;
+            let mut first_error = None;
+            for (card, x) in round.iter().enumerate() {
+                match self.submit(card, x, batch) {
+                    Ok(()) => submitted += 1,
+                    Err(e) => {
+                        first_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            // every submitted card is waited for, also after an error: a card left busy would refuse the next batch
+            for card in 0..submitted {
+                match self.wait(card) {
+                    Ok(t) => traces.push(t),
+                    Err(e) => first_error = first_error.or(Some(e)),
+                }
+            }
+            if let Some(e) = first_error {
+                return Err(e);
+            }
+        }
+        Ok(traces)
+    }
+}
+
+impl Drop for CardPool {
+    fn drop(&mut self) {
+        // SAFETY: `raw` came from `ttzk_pool_create` and is destroyed once.
+        unsafe { sys::ttzk_pool_destroy(self.raw) }
+    }
+}
+
 fn read_trace(t: *const sys::ttzk_trace) -> Result<Trace> {
     let mut info = sys::ttzk_trace_info { batch: 0, in_features: 0, layers: 0, scaler_x: 0.0, output_exponent: 0 };
     // SAFETY: `t` is a live trace, `info` a valid out pointer.

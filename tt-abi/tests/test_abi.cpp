@@ -150,6 +150,109 @@ TEST(Abi, DeviceCount) {
 
 // The whole path with a device: open, create a model, load parameters, forward, read the trace, release. One layer, compared with the host
 // reference bit for bit; then two layers for the shapes and for rejected arguments.
+// A pool of cards through the ABI: the traces of two cards (or of the one there is) against `ttzk_model_forward` on device 0, opened
+// after the pool is gone. Before `ForwardOnDevice`: a process that has opened a device cannot start a pool any more.
+TEST(Abi, PoolOfCards) {
+    uint32_t devices = 0;
+    ASSERT_EQ(ttzk_num_devices(&devices), TTZK_OK) << ttzk_last_error();
+    ASSERT_GE(devices, 1u);
+    const uint32_t ids[2] = {0, devices > 1 ? 1u : 0u};
+    const size_t n_ids = devices > 1 ? 2 : 1;
+    const uint32_t M = 32;
+    const ttzk_layer layers[2] = {{64, 64, TTZK_ACT_RELU, 0.0f}, {64, 32, TTZK_ACT_NONE, 0.0f}};
+    const ttzk_layer_options options[2] = {{1, TTZK_NO_SKIP}, {0, TTZK_NO_SKIP}};
+    // weights of layer 0, its bias, weights of layer 1
+    const auto params = uniform(64 * 64 + 64 + 64 * 32, 21, -1.f, 1.f);
+    std::vector<std::vector<float>> xs;
+    for (uint32_t i = 0; i < 3; i++) {
+        xs.push_back(uniform(static_cast<size_t>(M) * 64, 30 + i, -2.f, 2.f));
+    }
+
+    struct Kept {
+        float scaler_x;
+        int32_t exponent;
+        std::vector<float> sw, so;
+        std::vector<uint8_t> out;
+        std::vector<std::vector<uint32_t>> acc;
+    };
+    std::vector<Kept> kept;
+    for (const uint32_t bits : {7u, 10u}) {
+        ttzk_pool* pool = nullptr;
+        EXPECT_EQ(ttzk_pool_create(layers, options, 2, TTZK_FLOAT32, 9, ids, n_ids, &pool), TTZK_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(ttzk_pool_create(nullptr, options, 2, TTZK_FLOAT32, bits, ids, n_ids, &pool), TTZK_ERR_INVALID_ARGUMENT);
+        ASSERT_EQ(ttzk_pool_create(layers, options, 2, TTZK_FLOAT32, bits, ids, n_ids, &pool), TTZK_OK) << ttzk_last_error();
+        uint32_t cards = 0;
+        ASSERT_EQ(ttzk_pool_cards(pool, &cards), TTZK_OK);
+        ASSERT_EQ(cards, n_ids);
+        ttzk_pool_trace t{};
+        EXPECT_EQ(ttzk_pool_wait(pool, 0, &t), TTZK_ERR_INVALID_ARGUMENT);  // nothing was submitted
+        EXPECT_EQ(ttzk_pool_load_parameters(pool, params.data(), params.size() - 1), TTZK_ERR_INVALID_ARGUMENT);
+        ASSERT_EQ(ttzk_pool_load_parameters(pool, params.data(), params.size()), TTZK_OK) << ttzk_last_error();
+        EXPECT_EQ(ttzk_pool_submit(pool, cards, xs[0].data(), xs[0].size(), M), TTZK_ERR_INVALID_ARGUMENT);  // no such card
+        EXPECT_EQ(ttzk_pool_submit(pool, 0, xs[0].data(), xs[0].size(), 16), TTZK_ERR_INVALID_ARGUMENT);     // not a multiple of 32
+        for (size_t i = 0; i < xs.size(); i += cards) {
+            const size_t m = std::min<size_t>(cards, xs.size() - i);
+            for (size_t c = 0; c < m; c++) {
+                ASSERT_EQ(ttzk_pool_submit(pool, static_cast<uint32_t>(c), xs[i + c].data(), xs[i + c].size(), M), TTZK_OK) << ttzk_last_error();
+            }
+            for (size_t c = 0; c < m; c++) {
+                ASSERT_EQ(ttzk_pool_wait(pool, static_cast<uint32_t>(c), &t), TTZK_OK) << ttzk_last_error();
+                EXPECT_EQ(t.batch, M);
+                EXPECT_EQ(t.in_features, 64u);
+                ASSERT_EQ(t.layers, 2u);
+                EXPECT_EQ(t.activation_bits, bits);
+                EXPECT_EQ(t.widths[0], 64u);
+                EXPECT_EQ(t.widths[1], 32u);
+                EXPECT_EQ(bits == 7 ? t.output_len : t.output16_len, static_cast<size_t>(M) * 32);
+                EXPECT_EQ(bits == 7 ? t.output16_len : t.output_len, 0u);
+                if (bits == 7) {
+                    Kept k{t.scaler_x, t.output_exponent, {t.scaler_w, t.scaler_w + 2}, {t.scaler_out, t.scaler_out + 2}, {t.output, t.output + t.output_len}, {}};
+                    k.acc.emplace_back(t.acc[0], t.acc[0] + M * 64);
+                    k.acc.emplace_back(t.acc[1], t.acc[1] + M * 32);
+                    kept.push_back(std::move(k));
+                } else {
+                    for (size_t e = 0; e < t.output16_len; e++) {
+                        ASSERT_EQ(t.output16[e] & 0x7c00u, 0u) << "a 10-bit output has a sign and 10 bits";
+                    }
+                }
+            }
+        }
+        ttzk_pool_destroy(pool);
+    }
+    ttzk_pool_destroy(nullptr);
+    ASSERT_EQ(kept.size(), xs.size());
+
+    ttzk_device* dev = nullptr;
+    ASSERT_EQ(ttzk_device_open(0, &dev), TTZK_OK) << ttzk_last_error();
+    ttzk_model* model = nullptr;
+    ASSERT_EQ(ttzk_model_create_with(dev, layers, options, 2, TTZK_FLOAT32, 7, &model), TTZK_OK) << ttzk_last_error();
+    ASSERT_EQ(ttzk_model_load_parameters(model, params.data(), params.size()), TTZK_OK) << ttzk_last_error();
+    for (size_t i = 0; i < xs.size(); i++) {
+        ttzk_trace* trace = nullptr;
+        ASSERT_EQ(ttzk_model_forward(model, xs[i].data(), xs[i].size(), M, &trace), TTZK_OK) << ttzk_last_error();
+        ttzk_trace_info info{};
+        ASSERT_EQ(ttzk_trace_get_info(trace, &info), TTZK_OK);
+        EXPECT_EQ(info.scaler_x, kept[i].scaler_x);
+        EXPECT_EQ(info.output_exponent, kept[i].exponent);
+        for (uint32_t l = 0; l < 2; l++) {
+            ttzk_trace_layer tl{};
+            ASSERT_EQ(ttzk_trace_get_layer(trace, l, &tl), TTZK_OK);
+            EXPECT_EQ(tl.scaler_w, kept[i].sw[l]);
+            EXPECT_EQ(tl.scaler_out, kept[i].so[l]);
+            ASSERT_EQ(tl.acc_len, kept[i].acc[l].size());
+            EXPECT_EQ(std::memcmp(tl.acc, kept[i].acc[l].data(), tl.acc_len * 4), 0) << "input " << i << ", the accumulators of layer " << l;
+        }
+        const uint8_t* out = nullptr;
+        size_t out_len = 0;
+        ASSERT_EQ(ttzk_trace_get_output(trace, &out, &out_len), TTZK_OK);
+        ASSERT_EQ(out_len, kept[i].out.size());
+        EXPECT_EQ(std::memcmp(out, kept[i].out.data(), out_len), 0) << "input " << i << ", the output";
+        ttzk_trace_destroy(trace);
+    }
+    ttzk_model_destroy(model);
+    ttzk_device_close(dev);
+}
+
 TEST(Abi, ForwardOnDevice) {
     const uint32_t M = 32, K = 64, N = 32;
     ttzk_device* dev = nullptr;

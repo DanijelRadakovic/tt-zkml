@@ -1,4 +1,8 @@
-//! Review round 11, scope: the generated activation tables (`tt-core/scripts/gen_activation_tables.py`) and the leaky ReLU. No device.
+//! Review round 11, scope: the generated activation tables and the leaky ReLU. No device.
+//!
+//! The tables have two generators since 2026-12-16, written and run independently: `tt-core/bin/gen_activation_tables` (C++, MPFR)
+//! writes the headers of the device, `tt-zkml/bin/gen-act-tables` (Rust, rug) the files of this crate. The comparison below, entry for
+//! entry, is what says that the two agree. (At the time of the review one Python script wrote both.)
 //!
 //! The independent recomputation of every entry (Python `decimal`, 120 digits) lives outside the repository
 //! (`r11_tables_scratch/recompute.py`); what is kept here is what can be checked from the crate alone: the Rust tables against the C++

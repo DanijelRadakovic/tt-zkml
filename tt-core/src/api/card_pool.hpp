@@ -21,7 +21,10 @@ struct TraceView {
     uint32_t batch = 0;
     uint32_t in_features = 0;
     std::vector<uint32_t> widths;
+    /// 7, or 10: then the output is in `output16` (as in `Trace`) and `output` is empty.
+    uint32_t activation_bits = 7;
     std::span<const uint8_t> output;
+    std::span<const uint16_t> output16;
     float scaler_x = 0.f;
     std::span<const float> scaler_w;
     std::span<const float> scaler_out;
@@ -43,12 +46,15 @@ struct TraceView {
 /// the card once and stays; the input goes to it and the trace comes back through memory shared with the caller (POSIX shared memory:
 /// RAM, no file on a disk), without a copy on the caller's side.
 ///
-/// The caller does not open the cards itself (a card belongs to one process). One thread uses a pool. The destructor stops the workers.
+/// The caller does not open the cards itself (a card belongs to one process), and must not have opened one EARLIER either: tt-metal
+/// keeps the lock of a chip until the process ends, also after its `Device` is closed, and a worker would wait for it for ever. A pool
+/// first and a `Device` after it is fine. One thread uses a pool. The destructor stops the workers.
 class CardPool {
 public:
     /// Starts a worker for each of `device_ids` (every device on the PCIe bus if none is named) and creates the model on it. Returns when
     /// every worker has its card open. Throws if a worker cannot be started or reports an error.
-    CardPool(std::vector<LayerSpec> layers, DataType dtype = DataType::BFloat16, std::vector<uint32_t> device_ids = {});
+    /// `activation_bits` is 7 or 10, as for `Model`.
+    CardPool(std::vector<LayerSpec> layers, DataType dtype = DataType::BFloat16, std::vector<uint32_t> device_ids = {}, uint32_t activation_bits = 7);
     ~CardPool();
     CardPool(const CardPool&) = delete;
     CardPool& operator=(const CardPool&) = delete;
@@ -56,9 +62,11 @@ public:
     size_t cards() const;
     uint32_t device_id(size_t card) const;
     const std::vector<LayerSpec>& layers() const;
+    uint32_t activation_bits() const;
 
-    /// Copies the weights to every card (`weights[l]` is `[in_features, out_features]` row-major).
-    void load_parameters(const std::vector<std::vector<float>>& weights);
+    /// Copies the weights to every card (`weights[l]` is `[in_features, out_features]` row-major), and the bias of every layer that has
+    /// one (`biases[l]`, `out_features` values; empty for a layer without; `biases` may be left out if no layer has one).
+    void load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases = {});
 
     /// One forward pass per input (`[batch, in_features]` row-major each), input i on card `i % cards()`, `cards()` at a time. The views
     /// of a card are valid until its next pass, so with more inputs than cards only the last round's are (use `submit` / `wait`, or copy).

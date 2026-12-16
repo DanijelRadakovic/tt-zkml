@@ -13,7 +13,7 @@
 //     Gelu       T[r] = RNE(r * (1 + tanh(0.7978845608 * x * (1 + 0.044715 * x^2))) / 2)     keeps e (the tanh form of luminal / LuminAIR)
 //     LeakyReLU  T[r] = r for r >= 0, -RNE(|r| * slope) otherwise                            keeps e; does not depend on e
 //
-// The first four depend on e: their tables are generated once with exact arithmetic (activation_tables.hpp, by scripts/gen_activation_tables.py)
+// The first four depend on e: their tables are generated once with exact arithmetic (activation_tables.hpp, by bin/gen_activation_tables)
 // for e in [E_MIN, E_MAX]; outside that range the tables do not change, so e is clamped. The leaky ReLU is computed here in integers from the bits
 // of the slope. The same numbers are in the Rust crate (the circuit proves `out = T[r]` with them).
 

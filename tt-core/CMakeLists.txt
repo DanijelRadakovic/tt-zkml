@@ -71,6 +71,7 @@ zkml_add_test(test_pot_quantize_per_tensor tests/cpp/operations/pot_quantization
 zkml_add_test(test_pot_quant_m31 tests/cpp/operations/pot_quantization/test_pot_quant_m31.cpp zkml_ops)
 zkml_add_test(test_execute_layer tests/cpp/operations/layer_execution/test_execute_layer.cpp zkml_ops)
 zkml_add_test(test_model_api tests/cpp/api/test_model_api.cpp zkml_api)
+zkml_add_test(test_card_pool tests/cpp/api/test_card_pool.cpp zkml_api)
 zkml_add_test(test_execute_network tests/cpp/operations/network_execution/test_execute_network.cpp zkml_ops)
 zkml_add_test(test_sequential tests/cpp/nn/test_sequential.cpp zkml_ops)
 zkml_add_test(test_l1_check tests/cpp/common/test_l1_check.cpp TT::Metalium)

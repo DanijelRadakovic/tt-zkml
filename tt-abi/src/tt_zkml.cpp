@@ -17,6 +17,9 @@
 #include <string>
 #include <system_error>
 
+#include <span>
+
+#include "api/card_pool.hpp"
 #include "api/tt_zkml.hpp"
 
 #ifndef TTZK_VERSION_STRING
@@ -317,6 +320,175 @@ ttzk_status ttzk_pot_k(float absmax, uint32_t bits, int32_t* out_k) {
             k--;
         }
         *out_k = k;
+        return TTZK_OK;
+    });
+}
+
+struct ttzk_pool {
+    std::unique_ptr<zkml::CardPool> pool;
+    // per card: the views of its last pass, and the arrays `ttzk_pool_trace` points to
+    struct Last {
+        zkml::TraceView view;
+        std::vector<const uint32_t*> acc;
+    };
+    std::vector<Last> last;
+};
+
+ttzk_status ttzk_pool_create(
+    const ttzk_layer* layers,
+    const ttzk_layer_options* options,
+    size_t n_layers,
+    ttzk_dtype dtype,
+    uint32_t activation_bits,
+    const uint32_t* device_ids,
+    size_t n_device_ids,
+    ttzk_pool** out_pool) {
+    if (out_pool == nullptr) {
+        return null_arg("out_pool");
+    }
+    *out_pool = nullptr;
+    if (layers == nullptr || n_layers == 0) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "layers is null or empty");
+    }
+    if (dtype != TTZK_FLOAT32 && dtype != TTZK_BFLOAT16) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "unknown dtype");
+    }
+    if (activation_bits != 7 && activation_bits != 10) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "activation_bits must be 7 or 10");
+    }
+    if (device_ids == nullptr && n_device_ids != 0) {
+        return null_arg("device_ids");
+    }
+    return guarded(
+        [&] {
+            std::vector<zkml::LayerSpec> specs;
+            for (size_t l = 0; l < n_layers; l++) {
+                if (layers[l].activation > TTZK_ACT_SOFTMAX) {
+                    throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
+                }
+                specs.push_back(
+                    {layers[l].in_features,
+                     layers[l].out_features,
+                     static_cast<zkml::Activation>(layers[l].activation),
+                     layers[l].leaky_slope,
+                     options != nullptr && options[l].bias != 0,
+                     options != nullptr ? options[l].skip_from : zkml::no_skip});
+            }
+            auto p = std::make_unique<ttzk_pool>();
+            p->pool = std::make_unique<zkml::CardPool>(
+                std::move(specs),
+                dtype == TTZK_FLOAT32 ? zkml::DataType::Float32 : zkml::DataType::BFloat16,
+                std::vector<uint32_t>(device_ids, device_ids + n_device_ids),
+                activation_bits);
+            p->last.resize(p->pool->cards());
+            *out_pool = p.release();
+            return TTZK_OK;
+        },
+        TTZK_ERR_DEVICE);
+}
+
+void ttzk_pool_destroy(ttzk_pool* pool) {
+    try {
+        delete pool;
+    } catch (const std::exception& e) {
+        g_last_error = e.what();
+    } catch (...) {
+        g_last_error = "unknown exception while stopping the pool";
+    }
+}
+
+ttzk_status ttzk_pool_cards(const ttzk_pool* pool, uint32_t* out_cards) {
+    if (pool == nullptr) {
+        return null_arg("pool");
+    }
+    if (out_cards == nullptr) {
+        return null_arg("out_cards");
+    }
+    *out_cards = static_cast<uint32_t>(pool->pool->cards());
+    return TTZK_OK;
+}
+
+ttzk_status ttzk_pool_load_parameters(ttzk_pool* pool, const float* weights, size_t count) {
+    if (pool == nullptr) {
+        return null_arg("pool");
+    }
+    if (weights == nullptr) {
+        return null_arg("weights");
+    }
+    return guarded([&] {
+        // per layer: its weights, then its bias if it has one (as ttzk_model_load_parameters)
+        size_t expected = 0;
+        bool any_bias = false;
+        for (const auto& l : pool->pool->layers()) {
+            expected += static_cast<size_t>(l.in_features) * l.out_features + (l.bias ? l.out_features : 0u);
+            any_bias = any_bias || l.bias;
+        }
+        if (count != expected) {
+            throw std::invalid_argument("load_parameters: expected " + std::to_string(expected) + " floats, got " + std::to_string(count));
+        }
+        std::vector<std::vector<float>> per_layer, biases;
+        size_t off = 0;
+        for (const auto& l : pool->pool->layers()) {
+            const size_t n = static_cast<size_t>(l.in_features) * l.out_features;
+            per_layer.emplace_back(weights + off, weights + off + n);
+            off += n;
+            biases.emplace_back(weights + off, weights + off + (l.bias ? l.out_features : 0u));
+            off += l.bias ? l.out_features : 0u;
+        }
+        pool->pool->load_parameters(per_layer, any_bias ? biases : std::vector<std::vector<float>>{});
+        return TTZK_OK;
+    });
+}
+
+ttzk_status ttzk_pool_submit(ttzk_pool* pool, uint32_t card, const float* x, size_t count, uint32_t batch) {
+    if (pool == nullptr) {
+        return null_arg("pool");
+    }
+    if (x == nullptr) {
+        return null_arg("x");
+    }
+    if (card >= pool->pool->cards()) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "the pool has no such card");
+    }
+    return guarded([&] {
+        pool->pool->submit(card, std::span<const float>(x, count), batch);
+        return TTZK_OK;
+    });
+}
+
+ttzk_status ttzk_pool_wait(ttzk_pool* pool, uint32_t card, ttzk_pool_trace* out_trace) {
+    if (pool == nullptr) {
+        return null_arg("pool");
+    }
+    if (out_trace == nullptr) {
+        return null_arg("out_trace");
+    }
+    if (card >= pool->pool->cards()) {
+        return fail(TTZK_ERR_INVALID_ARGUMENT, "the pool has no such card");
+    }
+    return guarded([&] {
+        auto& last = pool->last[card];
+        last.view = pool->pool->wait(card);
+        const auto& v = last.view;
+        last.acc.clear();
+        for (const auto& a : v.acc) {
+            last.acc.push_back(a.data());
+        }
+        out_trace->batch = v.batch;
+        out_trace->in_features = v.in_features;
+        out_trace->layers = v.layers();
+        out_trace->activation_bits = v.activation_bits;
+        out_trace->scaler_x = v.scaler_x;
+        out_trace->output_exponent = v.output_exponent;
+        out_trace->widths = v.widths.data();
+        out_trace->scaler_w = v.scaler_w.data();
+        out_trace->scaler_out = v.scaler_out.data();
+        out_trace->output = v.output.data();
+        out_trace->output_len = v.output.size();
+        out_trace->output16 = v.output16.data();
+        out_trace->output16_len = v.output16.size();
+        out_trace->acc = last.acc.data();
+        out_trace->worker_us = v.worker_us;
         return TTZK_OK;
     });
 }

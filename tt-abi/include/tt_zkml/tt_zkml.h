@@ -195,6 +195,66 @@ TTZK_API void ttzk_trace_destroy(ttzk_trace* trace);
  */
 TTZK_API ttzk_status ttzk_pot_k(float absmax, uint32_t bits, int32_t* out_k);
 
+/*
+ * A pool of cards: independent batches on several cards at once, one worker process per card (started by the library; the executable
+ * is `zkml_card_worker`, or `$ZKML_CARD_WORKER`). Every card runs whole forward passes of its own, as `ttzk_model_forward` does on one;
+ * the traces come back through memory shared with the workers.
+ *
+ * The caller must NOT have a device open (`ttzk_device_open`): a card belongs to one process, and the workers open them. One thread uses
+ * a pool.
+ */
+typedef struct ttzk_pool ttzk_pool;
+
+/**
+ * Starts a worker for each of `device_ids` (every device on the PCIe bus if `n_device_ids` is 0) and creates the model on each. The
+ * arguments are those of `ttzk_model_create_with`. Returns when every worker has its card open (some seconds).
+ */
+TTZK_API ttzk_status ttzk_pool_create(
+    const ttzk_layer* layers,
+    const ttzk_layer_options* options,
+    size_t n_layers,
+    ttzk_dtype dtype,
+    uint32_t activation_bits,
+    const uint32_t* device_ids,
+    size_t n_device_ids,
+    ttzk_pool** out_pool);
+/** Stops the workers; `NULL` is allowed. */
+TTZK_API void ttzk_pool_destroy(ttzk_pool* pool);
+/** The number of cards of the pool. */
+TTZK_API ttzk_status ttzk_pool_cards(const ttzk_pool* pool, uint32_t* out_cards);
+/** The parameters of the model, to every card: the layout of `ttzk_model_load_parameters`. */
+TTZK_API ttzk_status ttzk_pool_load_parameters(ttzk_pool* pool, const float* weights, size_t count);
+/**
+ * Gives card `card` (0 .. cards - 1) a batch and returns at once: `x` is `[batch, in_features]` row-major, `count = batch * in_features`.
+ * A card takes one batch at a time: `ttzk_pool_wait` before the next.
+ */
+TTZK_API ttzk_status ttzk_pool_submit(ttzk_pool* pool, uint32_t card, const float* x, size_t count, uint32_t batch);
+
+/**
+ * The trace of the pass of one card, in the memory the worker shares with the caller. Every pointer is valid until the next
+ * `ttzk_pool_submit` to the same card (and until the pool is destroyed): copy what is to be kept.
+ */
+typedef struct ttzk_pool_trace {
+    uint32_t batch;
+    uint32_t in_features;
+    uint32_t layers;
+    uint32_t activation_bits;  /**< 7 or 10 */
+    float scaler_x;
+    int32_t output_exponent;
+    const uint32_t* widths;    /**< `layers` values: the output features of every layer */
+    const float* scaler_w;     /**< `layers` values */
+    const float* scaler_out;   /**< `layers` values */
+    const uint8_t* output;     /**< as `ttzk_trace_get_output`; `output_len` is 0 with 10-bit activations */
+    size_t output_len;
+    const uint16_t* output16;  /**< as `ttzk_trace_get_output16`; `output16_len` is 0 with 7-bit activations */
+    size_t output16_len;
+    const uint32_t* const* acc; /**< `layers` pointers: `acc[l]` is `[batch, widths[l]]` row-major, as `ttzk_trace_layer::acc` */
+    double worker_us;          /**< what the worker spent on the pass, in microseconds */
+} ttzk_pool_trace;
+
+/** Waits for the pass submitted to `card` and describes its trace. An error of the pass (a run the device refuses) is returned here. */
+TTZK_API ttzk_status ttzk_pool_wait(ttzk_pool* pool, uint32_t card, ttzk_pool_trace* out_trace);
+
 #ifdef __cplusplus
 }
 #endif

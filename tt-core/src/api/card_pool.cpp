@@ -5,6 +5,7 @@
 #include "api/card_pool.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/mman.h>
@@ -128,7 +129,21 @@ struct Worker {
         }
     }
     uint64_t last_us = 0;  // what the worker spent on the command it answered last
-    void receive() {
+    // `timeout_s` > 0: gives up after that many seconds without an answer (for the opening of the card: see CardPool's constructor)
+    void receive(int timeout_s = 0) {
+        if (timeout_s > 0) {
+            pollfd p{from, POLLIN, 0};
+            int rc;
+            do {
+                rc = ::poll(&p, 1, timeout_s * 1000);
+            } while (rc < 0 && errno == EINTR);
+            if (rc == 0) {
+                throw std::runtime_error(
+                    "the worker of device " + std::to_string(device) + " did not open its card in " + std::to_string(timeout_s) +
+                    " s. A card belongs to one process: if this process (or another one) has opened a device, also one it has closed "
+                    "again, the worker waits for its lock");
+            }
+        }
         Msg m;
         if (!read_all(from, &m, sizeof m)) {
             throw std::runtime_error("the worker of device " + std::to_string(device) + " ended without an answer");
@@ -140,11 +155,12 @@ struct Worker {
             throw std::runtime_error("device " + std::to_string(device) + ": " + text);
         }
     }
+    bool stuck = false;  // it did not open its card: it is killed, not asked to end
     void stop() {
         if (pid > 0) {
             Msg m;
             m.cmd = card::quit;
-            if (!write_all(to, &m, sizeof m)) {
+            if (stuck || !write_all(to, &m, sizeof m)) {
                 ::kill(pid, SIGKILL);
             }
         }
@@ -175,6 +191,7 @@ struct Worker {
 struct CardPool::Impl {
     std::vector<LayerSpec> layers;
     DataType dtype = DataType::BFloat16;
+    uint32_t activation_bits = 7;
     std::vector<uint32_t> widths;
     std::vector<Worker> workers;
 
@@ -190,7 +207,9 @@ Trace TraceView::copy() const {
     t.batch = batch;
     t.in_features = in_features;
     t.widths = widths;
+    t.activation_bits = activation_bits;
     t.output.assign(output.begin(), output.end());
+    t.output16.assign(output16.begin(), output16.end());
     t.scaler_x = scaler_x;
     t.scaler_w.assign(scaler_w.begin(), scaler_w.end());
     t.scaler_out.assign(scaler_out.begin(), scaler_out.end());
@@ -201,9 +220,13 @@ Trace TraceView::copy() const {
     return t;
 }
 
-CardPool::CardPool(std::vector<LayerSpec> layers, DataType dtype, std::vector<uint32_t> device_ids) : impl_(std::make_unique<Impl>()) {
+CardPool::CardPool(std::vector<LayerSpec> layers, DataType dtype, std::vector<uint32_t> device_ids, uint32_t activation_bits)
+    : impl_(std::make_unique<Impl>()) {
     if (layers.empty()) {
         throw std::invalid_argument("a model needs at least one layer");
+    }
+    if (activation_bits != 7 && activation_bits != 10) {
+        throw std::invalid_argument("the activations have 7 or 10 bits");
     }
     if (device_ids.empty()) {
         for (uint32_t i = 0; i < Device::count(); i++) {
@@ -215,6 +238,7 @@ CardPool::CardPool(std::vector<LayerSpec> layers, DataType dtype, std::vector<ui
     }
     impl_->layers = std::move(layers);
     impl_->dtype = dtype;
+    impl_->activation_bits = activation_bits;
     for (const auto& s : impl_->layers) {
         impl_->widths.push_back(s.out_features);
     }
@@ -265,10 +289,16 @@ CardPool::CardPool(std::vector<LayerSpec> layers, DataType dtype, std::vector<ui
         impl_->workers.back().need(4096);
         names.push_back(name);
     }
+    // (opening four cards takes about 3 s; a worker that waits for the lock of a chip another process holds would wait for ever)
+    const char* limit = std::getenv("ZKML_CARD_OPEN_TIMEOUT");
+    const int open_timeout_s = limit != nullptr && std::atoi(limit) > 0 ? std::atoi(limit) : 120;
     for (size_t i = 0; i < impl_->workers.size(); i++) {
         try {
-            impl_->workers[i].receive();
+            impl_->workers[i].receive(open_timeout_s);
         } catch (...) {
+            for (size_t k = i; k < impl_->workers.size(); k++) {
+                impl_->workers[k].stuck = true;  // (the ones after it were not heard either)
+            }
             for (const auto& n : names) {
                 ::shm_unlink(n.c_str());
             }
@@ -281,16 +311,20 @@ CardPool::CardPool(std::vector<LayerSpec> layers, DataType dtype, std::vector<ui
     // the model on every card
     const size_t L = impl_->layers.size();
     for (auto& w : impl_->workers) {
-        w.need(8 + 16 * L);
+        w.need(4 * (card::init_head + card::init_per_layer * L));
         uint32_t* p = reinterpret_cast<uint32_t*>(w.region);
         p[0] = static_cast<uint32_t>(L);
         p[1] = static_cast<uint32_t>(dtype);
+        p[2] = activation_bits;
         for (size_t l = 0; l < L; l++) {
             const auto& s = impl_->layers[l];
-            p[2 + 4 * l] = s.in_features;
-            p[3 + 4 * l] = s.out_features;
-            p[4 + 4 * l] = static_cast<uint32_t>(s.activation);
-            std::memcpy(&p[5 + 4 * l], &s.leaky_slope, 4);
+            uint32_t* q = p + card::init_head + card::init_per_layer * l;
+            q[0] = s.in_features;
+            q[1] = s.out_features;
+            q[2] = static_cast<uint32_t>(s.activation);
+            std::memcpy(&q[3], &s.leaky_slope, 4);
+            q[4] = s.bias ? 1 : 0;
+            std::memcpy(&q[5], &s.skip_from, 4);
         }
         w.send(card::init);
     }
@@ -304,10 +338,14 @@ CardPool::~CardPool() = default;
 size_t CardPool::cards() const { return impl_->workers.size(); }
 uint32_t CardPool::device_id(size_t card) const { return impl_->workers.at(card).device; }
 const std::vector<LayerSpec>& CardPool::layers() const { return impl_->layers; }
+uint32_t CardPool::activation_bits() const { return impl_->activation_bits; }
 
-void CardPool::load_parameters(const std::vector<std::vector<float>>& weights) {
+void CardPool::load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases) {
     if (weights.size() != impl_->layers.size()) {
         throw std::invalid_argument("load_parameters: one weight tensor per layer");
+    }
+    if (!biases.empty() && biases.size() != impl_->layers.size()) {
+        throw std::invalid_argument("load_parameters: one bias per layer (empty for a layer without), or none");
     }
     size_t total = 0;
     for (size_t l = 0; l < weights.size(); l++) {
@@ -316,6 +354,12 @@ void CardPool::load_parameters(const std::vector<std::vector<float>>& weights) {
             throw std::invalid_argument("load_parameters: layer " + std::to_string(l) + " has the wrong number of values");
         }
         total += weights[l].size();
+        const size_t have = biases.empty() ? 0 : biases[l].size();
+        if (have != (s.bias ? s.out_features : 0u)) {
+            throw std::invalid_argument(
+                "load_parameters: layer " + std::to_string(l) + (s.bias ? " needs a bias of out_features values" : " has no bias"));
+        }
+        total += have;
     }
     for (auto& w : impl_->workers) {
         if (w.busy) {
@@ -324,6 +368,10 @@ void CardPool::load_parameters(const std::vector<std::vector<float>>& weights) {
         w.need(total * 4);
         size_t at = 0;
         for (const auto& t : weights) {
+            std::memcpy(w.region + at, t.data(), t.size() * 4);
+            at += t.size() * 4;
+        }
+        for (const auto& t : biases) {
             std::memcpy(w.region + at, t.data(), t.size() * 4);
             at += t.size() * 4;
         }
@@ -343,7 +391,7 @@ void CardPool::submit(size_t card, std::span<const float> x, uint32_t batch) {
     if (batch == 0 || batch % 32 != 0 || x.size() != static_cast<size_t>(batch) * in) {
         throw std::invalid_argument("submit: x must have batch * in_features values, batch a non-zero multiple of 32");
     }
-    w.need(card::TraceLayout(batch, in, impl_->widths).end);
+    w.need(card::TraceLayout(batch, in, impl_->widths, impl_->activation_bits).end);
     std::memcpy(w.region, x.data(), x.size() * 4);
     w.send(card::forward, batch);
     w.busy = true;
@@ -359,7 +407,7 @@ TraceView CardPool::wait(size_t card) {
     w.receive();
     const uint32_t in = impl_->layers.front().in_features;
     const size_t L = impl_->widths.size();
-    const card::TraceLayout at(w.batch, in, impl_->widths);
+    const card::TraceLayout at(w.batch, in, impl_->widths, impl_->activation_bits);
     TraceView t;
     t.batch = w.batch;
     t.in_features = in;
@@ -369,7 +417,12 @@ TraceView CardPool::wait(size_t card) {
     std::memcpy(&t.scaler_x, w.region + at.head + 4, 4);
     t.scaler_w = {reinterpret_cast<const float*>(w.region + at.head + 8), L};
     t.scaler_out = {reinterpret_cast<const float*>(w.region + at.head + 8 + 4 * L), L};
-    t.output = {w.region + at.output, static_cast<size_t>(w.batch) * impl_->widths.back()};
+    t.activation_bits = impl_->activation_bits;
+    if (impl_->activation_bits == 10) {
+        t.output16 = {reinterpret_cast<const uint16_t*>(w.region + at.output), static_cast<size_t>(w.batch) * impl_->widths.back()};
+    } else {
+        t.output = {w.region + at.output, static_cast<size_t>(w.batch) * impl_->widths.back()};
+    }
     for (size_t l = 0; l < L; l++) {
         t.acc.emplace_back(reinterpret_cast<const uint32_t*>(w.region + at.acc[l]), static_cast<size_t>(w.batch) * impl_->widths[l]);
     }

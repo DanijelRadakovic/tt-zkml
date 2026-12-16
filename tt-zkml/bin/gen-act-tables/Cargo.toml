@@ -1,0 +1,19 @@
+[package]
+name = "gen-act-tables"
+description = "Generates the lookup tables of the activation functions for the circuit: lib/tt-zkml/src/air/act_tables.rs and act_tables_wide.rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# A project of its own, not a member of the workspace: the library does not need it (the files it writes are committed), and its
+# arithmetic library takes some minutes to build the first time.
+[workspace]
+
+[dependencies]
+# the arithmetic: 1400 bits (MPFR, through rug). GMP and MPFR are built from the sources the crate carries (needs a C compiler, make
+# and m4), so the versions of the system do not matter.
+rug = { version = "1", default-features = false, features = ["float"] }
+# the templates of the two files (templates/)
+minijinja = "2"
+serde = { version = "1", features = ["derive"] }

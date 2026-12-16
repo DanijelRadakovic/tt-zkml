@@ -76,7 +76,50 @@ pub struct ttzk_trace_layer {
     pub acc_len: usize,
 }
 
+/// A pool of cards (one worker process per card).
+#[repr(C)]
+pub struct ttzk_pool {
+    _private: [u8; 0],
+}
+
+/// The trace of the pass of one card of a pool, in memory shared with its worker: valid until the next `ttzk_pool_submit` to that card.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ttzk_pool_trace {
+    pub batch: u32,
+    pub in_features: u32,
+    pub layers: u32,
+    pub activation_bits: u32,
+    pub scaler_x: f32,
+    pub output_exponent: i32,
+    pub widths: *const u32,
+    pub scaler_w: *const f32,
+    pub scaler_out: *const f32,
+    pub output: *const u8,
+    pub output_len: usize,
+    pub output16: *const u16,
+    pub output16_len: usize,
+    pub acc: *const *const u32,
+    pub worker_us: f64,
+}
+
 extern "C" {
+    pub fn ttzk_pool_create(
+        layers: *const ttzk_layer,
+        options: *const ttzk_layer_options,
+        n_layers: usize,
+        dtype: ttzk_dtype,
+        activation_bits: u32,
+        device_ids: *const u32,
+        n_device_ids: usize,
+        out_pool: *mut *mut ttzk_pool,
+    ) -> ttzk_status;
+    pub fn ttzk_pool_destroy(pool: *mut ttzk_pool);
+    pub fn ttzk_pool_cards(pool: *const ttzk_pool, out_cards: *mut u32) -> ttzk_status;
+    pub fn ttzk_pool_load_parameters(pool: *mut ttzk_pool, weights: *const f32, count: usize) -> ttzk_status;
+    pub fn ttzk_pool_submit(pool: *mut ttzk_pool, card: u32, x: *const f32, count: usize, batch: u32) -> ttzk_status;
+    pub fn ttzk_pool_wait(pool: *mut ttzk_pool, card: u32, out_trace: *mut ttzk_pool_trace) -> ttzk_status;
+
     pub fn ttzk_abi_version() -> u32;
     pub fn ttzk_version() -> *const c_char;
     pub fn ttzk_last_error() -> *const c_char;

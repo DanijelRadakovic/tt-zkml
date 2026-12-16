@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include <emmintrin.h>
+#include <cstring>
 #include "ttnn/tensor/host_buffer/functions.hpp"
 #include "execute_network.hpp"
 
@@ -46,20 +48,82 @@ std::vector<float> NetworkResult::scaler_values() const {
     }
     return v;
 }
-void NetworkResult::acc_raw_into(const std::vector<uint32_t*>& dst) const {
-    // one read of the device and one conversion to row-major; the columns of every layer then go straight to where the caller wants them
-    // (`to_vector` would copy the whole tensor once more)
-    const ttnn::Tensor host = acc.cpu(/*blocking=*/true).to_layout(ttnn::Layout::ROW_MAJOR);
-    const auto all = tt::tt_metal::host_buffer::get_as<uint32_t>(host);
-    const size_t total = std::accumulate(widths.begin(), widths.end(), size_t{0});
-    const size_t m = all.size() / total;
-    size_t off = 0;
-    for (size_t l = 0; l < widths.size(); l++) {
-        const size_t n = widths[l];
-        for (size_t i = 0; i < m; i++) {
-            std::copy_n(&all[i * total + off], n, dst[l] + i * n);
+namespace {
+// 16 values (one cache line) to `out`: past the cache when the line is aligned (the destination is as large as the trace, and is not
+// read again by this thread), an ordinary copy otherwise.
+inline void put_line(uint32_t* out, const uint32_t* in, bool stream) {
+    if (stream) {
+        for (int k = 0; k < 4; k++) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(out + 4 * k), _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 4 * k)));
         }
-        off += n;
+    } else {
+        std::memcpy(out, in, 16 * sizeof(uint32_t));
+    }
+}
+}  // namespace
+
+void NetworkResult::acc_raw_into(const std::vector<uint32_t*>& dst) const {
+    // The accumulators of all layers are one tensor of 32 x 32 tiles on the device, [batch, sum of the widths]. They are read a piece
+    // at a time into a buffer small enough to stay in the cache of the core, and every piece is written once, where the caller wants
+    // the rows of its layer. The memory of the host then sees every value of the trace once. (Through `Tensor::cpu` and `to_layout`
+    // the trace went through three buffers of its own size, two of them allocated anew every pass. With several cards at once the
+    // memory of the host was what limited them: benchmarks/multi_card.)
+    // A tile in the device's memory is four faces of 16 x 16, row-major, one after another: the rows 0..15 of the columns 0..15, of
+    // the columns 16..31, then the rows 16..31 of the same.
+    const size_t total = std::accumulate(widths.begin(), widths.end(), size_t{0});
+    const size_t m = acc.logical_shape()[0];
+    TT_FATAL(m % 32 == 0 && total % 32 == 0, "acc_raw_into: the accumulators are whole tiles ({} x {})", m, total);
+    TT_FATAL(dst.size() == widths.size(), "acc_raw_into: one destination per layer");
+    constexpr size_t tile_bytes = 1024 * sizeof(uint32_t);
+    // 768 KiB: about the second-level cache of a core. Measured on four cards (128 x 512, 32 layers): pieces of 128 KiB cost a
+    // fifth of the passes of one card (a read has a fixed cost), one piece for the whole trace a third of those of four cards.
+    constexpr size_t piece_tiles = 192;
+    thread_local std::vector<uint32_t> piece(piece_tiles * 1024);
+    const size_t tiles_per_row = total / 32, tiles = (m / 32) * tiles_per_row;
+    // (the queue takes a shared pointer; the tensor owns the buffer for the whole of these blocking reads)
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buffer(
+        const_cast<tt::tt_metal::distributed::MeshBuffer*>(&acc.mesh_buffer()), [](tt::tt_metal::distributed::MeshBuffer*) {});
+    TT_FATAL(buffer->size() == tiles * tile_bytes, "acc_raw_into: the buffer of the accumulators has another size");
+    TT_FATAL(buffer->page_size() == tile_bytes, "acc_raw_into: a page of the accumulators is not a tile");
+    auto& queue = acc.device()->mesh_command_queue();
+    const auto coord = tt::tt_metal::distributed::MeshCoordinate::zero_coordinate(acc.device()->shape().dims());
+    // the layer and the first column in it of every column of tiles
+    std::vector<std::pair<uint32_t, uint32_t>> where(tiles_per_row);
+    bool stream = true;
+    {
+        size_t tc = 0;
+        for (size_t l = 0; l < widths.size(); l++) {
+            TT_FATAL(widths[l] % 32 == 0, "acc_raw_into: the width of layer {} is not whole tiles", l);
+            stream = stream && reinterpret_cast<uintptr_t>(dst[l]) % 64 == 0;
+            for (uint32_t c = 0; c < widths[l]; c += 32) {
+                where[tc++] = {static_cast<uint32_t>(l), c};
+            }
+        }
+    }
+    for (size_t first = 0; first < tiles; first += piece_tiles) {
+        const size_t count = std::min(piece_tiles, tiles - first);
+        queue.enqueue_read_shards(
+            {tt::tt_metal::distributed::ShardDataTransfer{coord}.host_data(piece.data()).region(
+                tt::tt_metal::BufferRegion(first * tile_bytes, count * tile_bytes))},
+            buffer,
+            /*blocking=*/true);
+        const uint32_t* tile = piece.data();
+        for (size_t t = first; t < first + count; t++, tile += 1024) {
+            const auto [l, c] = where[t % tiles_per_row];
+            const size_t n = widths[l];
+            uint32_t* out = dst[l] + ((t / tiles_per_row) * 32) * n + c;
+            for (size_t r = 0; r < 16; r++, out += n) {
+                put_line(out, tile + r * 16, stream);
+                put_line(out + 16, tile + 256 + r * 16, stream);
+            }
+            for (size_t r = 0; r < 16; r++, out += n) {
+                put_line(out, tile + 512 + r * 16, stream);
+                put_line(out + 16, tile + 768 + r * 16, stream);
+            }
+        }
+    }
+    if (stream) {
+        _mm_sfence();
     }
 }
 std::vector<std::vector<uint32_t>> NetworkResult::acc_raw_all() const {

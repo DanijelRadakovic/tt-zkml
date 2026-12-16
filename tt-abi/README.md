@@ -9,7 +9,12 @@ ttzk_device_open / ttzk_device_close
 ttzk_model_create(device, layers, n, dtype) / ttzk_model_load_parameters(model, weights) / ttzk_model_forward(model, x, batch) -> ttzk_trace
 ttzk_trace_get_info / ttzk_trace_get_layer / ttzk_trace_get_output / ttzk_trace_destroy
 ttzk_version, ttzk_abi_version, ttzk_num_devices, ttzk_pot_k
+ttzk_pool_create(layers, options, n, dtype, activation_bits, device_ids, n_ids) / ttzk_pool_load_parameters / ttzk_pool_destroy
+ttzk_pool_submit(pool, card, x, count, batch) / ttzk_pool_wait(pool, card) -> ttzk_pool_trace (views, until the next submit to the card)
 ```
+
+A pool (`ttzk_pool_*`) runs independent batches on several cards at once, one worker process per card (`zkml::CardPool`). The process
+that uses it must not have opened a device itself.
 
 - `src/tt_zkml.cpp` implements it on top of the C++ API (`zkml::Device`, `zkml::Model`, `zkml::Trace` of `tt-core/src/api`) and builds
   `libtt_zkml_abi.so` (CMake target `tt_zkml_abi`, output `.build/default/lib/`).

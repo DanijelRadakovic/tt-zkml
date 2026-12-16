@@ -1,61 +1,61 @@
-# 2026-12-05T02:50Z, zkml::CardPool, 4 Blackhole chips
-pool start M=128 widths=512 L=32 act=relu inputs=8 cards=4: 2.6 s to start the workers, open the cards and load the model
-pool n=1 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=4527.0 passes_per_s=221 rows_per_s=28275 worker_us_per_pass=4509
-pool n=2 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=3247.4 passes_per_s=308 rows_per_s=39416 worker_us_per_pass=6377
-pool n=3 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=3045.9 passes_per_s=328 rows_per_s=42024 worker_us_per_pass=8026
-pool n=4 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=2758.6 passes_per_s=363 rows_per_s=46401 worker_us_per_pass=10947
-pool n=1 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=4790.8 passes_per_s=209 rows_per_s=26718 worker_us_per_pass=4543
-pool n=2 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=3690.0 passes_per_s=271 rows_per_s=34689 worker_us_per_pass=6594
-pool n=3 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=3269.3 passes_per_s=306 rows_per_s=39152 worker_us_per_pass=7960
-pool n=4 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=3080.7 passes_per_s=325 rows_per_s=41549 worker_us_per_pass=11069
-pool check M=128 widths=512 L=32 act=relu inputs=8 cards=4: 0 traces differ
-pool start M=128 widths=512 L=200 act=relu inputs=4 cards=4: 2.9 s to start the workers, open the cards and load the model
-pool n=1 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=38386.5 passes_per_s=26 rows_per_s=3335 worker_us_per_pass=38261
-pool n=2 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=23687.1 passes_per_s=42 rows_per_s=5404 worker_us_per_pass=47241
-pool n=3 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=25126.2 passes_per_s=40 rows_per_s=5094 worker_us_per_pass=55695
-pool n=4 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=18958.1 passes_per_s=53 rows_per_s=6752 worker_us_per_pass=74960
-pool n=1 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=44010.0 passes_per_s=23 rows_per_s=2908 worker_us_per_pass=41865
-pool n=2 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=26078.2 passes_per_s=38 rows_per_s=4908 worker_us_per_pass=48709
-pool n=3 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=27386.8 passes_per_s=37 rows_per_s=4674 worker_us_per_pass=56410
-pool n=4 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=20258.8 passes_per_s=49 rows_per_s=6318 worker_us_per_pass=75548
-pool check M=128 widths=512 L=200 act=relu inputs=4 cards=4: 0 traces differ
-pool start M=512 widths=512 L=32 act=relu inputs=4 cards=4: 2.7 s to start the workers, open the cards and load the model
-pool n=1 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=26063.2 passes_per_s=38 rows_per_s=19645 worker_us_per_pass=25951
-pool n=2 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=15830.8 passes_per_s=63 rows_per_s=32342 worker_us_per_pass=31340
-pool n=3 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=16645.8 passes_per_s=60 rows_per_s=30758 worker_us_per_pass=36533
-pool n=4 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=12387.1 passes_per_s=81 rows_per_s=41333 worker_us_per_pass=48864
-pool n=1 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=27684.4 passes_per_s=36 rows_per_s=18494 worker_us_per_pass=26234
-pool n=2 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=17539.1 passes_per_s=57 rows_per_s=29192 worker_us_per_pass=32471
-pool n=3 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=18289.1 passes_per_s=55 rows_per_s=27995 worker_us_per_pass=37018
-pool n=4 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=13440.2 passes_per_s=74 rows_per_s=38095 worker_us_per_pass=48944
-pool check M=512 widths=512 L=32 act=relu inputs=4 cards=4: 0 traces differ
-pool start M=128 widths=128 L=8 act=relu inputs=16 cards=4: 2.6 s to start the workers, open the cards and load the model
-pool n=1 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=349.3 passes_per_s=2863 rows_per_s=366489 worker_us_per_pass=345
-pool n=2 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=181.1 passes_per_s=5522 rows_per_s=706788 worker_us_per_pass=353
-pool n=3 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=142.0 passes_per_s=7040 rows_per_s=901178 worker_us_per_pass=379
-pool n=4 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=103.3 passes_per_s=9680 rows_per_s=1239028 worker_us_per_pass=407
-pool n=1 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=372.6 passes_per_s=2684 rows_per_s=343535 worker_us_per_pass=356
-pool n=2 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=196.2 passes_per_s=5098 rows_per_s=652542 worker_us_per_pass=358
-pool n=3 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=154.8 passes_per_s=6459 rows_per_s=826736 worker_us_per_pass=369
-pool n=4 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=139.2 passes_per_s=7184 rows_per_s=919555 worker_us_per_pass=429
-pool check M=128 widths=128 L=8 act=relu inputs=16 cards=4: 0 traces differ
-pool start M=64 widths=64 L=4 act=relu inputs=32 cards=4: 2.9 s to start the workers, open the cards and load the model
-pool n=1 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=99.8 passes_per_s=10022 rows_per_s=641427 worker_us_per_pass=96
-pool n=2 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=52.4 passes_per_s=19083 rows_per_s=1221313 worker_us_per_pass=99
-pool n=3 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=37.8 passes_per_s=26483 rows_per_s=1694915 worker_us_per_pass=102
-pool n=4 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=31.3 passes_per_s=31926 rows_per_s=2043249 worker_us_per_pass=116
-pool n=1 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=104.9 passes_per_s=9532 rows_per_s=610070 worker_us_per_pass=98
-pool n=2 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=54.1 passes_per_s=18472 rows_per_s=1182202 worker_us_per_pass=99
-pool n=3 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=40.0 passes_per_s=25003 rows_per_s=1600168 worker_us_per_pass=109
-pool n=4 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=42.4 passes_per_s=23609 rows_per_s=1510982 worker_us_per_pass=123
+# 2026-12-16T19:44Z, zkml::CardPool, 4 Blackhole chips (p300c), AMD Ryzen 7 9700X 8-Core Processor; the accumulators read in pieces (execute_network.cpp, acc_raw_into)
+pool start M=64 widths=64 L=4 act=relu inputs=32 cards=4: 2.5 s to start the workers, open the cards and load the model
+pool n=1 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=95.7 passes_per_s=10445 rows_per_s=668481 worker_us_per_pass=92
+pool n=2 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=52.9 passes_per_s=18907 rows_per_s=1210056 worker_us_per_pass=102
+pool n=3 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=37.5 passes_per_s=26656 rows_per_s=1706011 worker_us_per_pass=104
+pool n=4 M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=37.0 passes_per_s=26994 rows_per_s=1727642 worker_us_per_pass=116
+pool n=1 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=99.5 passes_per_s=10048 rows_per_s=643066 worker_us_per_pass=92
+pool n=2 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=55.8 passes_per_s=17927 rows_per_s=1147319 worker_us_per_pass=104
+pool n=3 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=39.5 passes_per_s=25339 rows_per_s=1621690 worker_us_per_pass=102
+pool n=4 read M=64 widths=64 L=4 act=relu inputs=32: per_pass_us=40.1 passes_per_s=24946 rows_per_s=1596572 worker_us_per_pass=119
 pool check M=64 widths=64 L=4 act=relu inputs=32 cards=4: 0 traces differ
-pool start M=64 widths=64 L=32 act=relu inputs=16 cards=4: 2.5 s to start the workers, open the cards and load the model
-pool n=1 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=443.7 passes_per_s=2254 rows_per_s=144252 worker_us_per_pass=438
-pool n=2 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=226.9 passes_per_s=4407 rows_per_s=282059 worker_us_per_pass=447
-pool n=3 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=176.2 passes_per_s=5677 rows_per_s=363321 worker_us_per_pass=457
-pool n=4 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=127.9 passes_per_s=7821 rows_per_s=500533 worker_us_per_pass=496
-pool n=1 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=460.0 passes_per_s=2174 rows_per_s=139124 worker_us_per_pass=442
-pool n=2 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=246.3 passes_per_s=4061 rows_per_s=259891 worker_us_per_pass=470
-pool n=3 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=190.2 passes_per_s=5258 rows_per_s=336535 worker_us_per_pass=467
-pool n=4 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=141.4 passes_per_s=7070 rows_per_s=452488 worker_us_per_pass=508
+pool start M=64 widths=64 L=32 act=relu inputs=16 cards=4: 2.7 s to start the workers, open the cards and load the model
+pool n=1 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=328.0 passes_per_s=3049 rows_per_s=195106 worker_us_per_pass=323
+pool n=2 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=175.7 passes_per_s=5690 rows_per_s=364174 worker_us_per_pass=341
+pool n=3 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=138.6 passes_per_s=7216 rows_per_s=461831 worker_us_per_pass=359
+pool n=4 M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=108.8 passes_per_s=9190 rows_per_s=588165 worker_us_per_pass=404
+pool n=1 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=347.0 passes_per_s=2881 rows_per_s=184415 worker_us_per_pass=325
+pool n=2 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=191.9 passes_per_s=5211 rows_per_s=333532 worker_us_per_pass=342
+pool n=3 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=156.7 passes_per_s=6380 rows_per_s=408322 worker_us_per_pass=367
+pool n=4 read M=64 widths=64 L=32 act=relu inputs=16: per_pass_us=126.6 passes_per_s=7896 rows_per_s=505336 worker_us_per_pass=412
 pool check M=64 widths=64 L=32 act=relu inputs=16 cards=4: 0 traces differ
+pool start M=128 widths=128 L=8 act=relu inputs=16 cards=4: 2.4 s to start the workers, open the cards and load the model
+pool n=1 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=234.8 passes_per_s=4258 rows_per_s=545065 worker_us_per_pass=229
+pool n=2 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=128.9 passes_per_s=7756 rows_per_s=992790 worker_us_per_pass=248
+pool n=3 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=103.5 passes_per_s=9660 rows_per_s=1236420 worker_us_per_pass=269
+pool n=4 M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=82.4 passes_per_s=12130 rows_per_s=1552600 worker_us_per_pass=313
+pool n=1 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=252.0 passes_per_s=3969 rows_per_s=507972 worker_us_per_pass=231
+pool n=2 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=147.3 passes_per_s=6789 rows_per_s=869010 worker_us_per_pass=250
+pool n=3 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=122.5 passes_per_s=8161 rows_per_s=1044654 worker_us_per_pass=274
+pool n=4 read M=128 widths=128 L=8 act=relu inputs=16: per_pass_us=100.2 passes_per_s=9982 rows_per_s=1277699 worker_us_per_pass=305
+pool check M=128 widths=128 L=8 act=relu inputs=16 cards=4: 0 traces differ
+pool start M=128 widths=512 L=32 act=relu inputs=8 cards=4: 2.6 s to start the workers, open the cards and load the model
+pool n=1 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=2102.6 passes_per_s=476 rows_per_s=60878 worker_us_per_pass=2090
+pool n=2 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=1105.3 passes_per_s=905 rows_per_s=115810 worker_us_per_pass=2170
+pool n=3 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=900.5 passes_per_s=1110 rows_per_s=142140 worker_us_per_pass=2371
+pool n=4 M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=765.5 passes_per_s=1306 rows_per_s=167219 worker_us_per_pass=2985
+pool n=1 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=2373.3 passes_per_s=421 rows_per_s=53933 worker_us_per_pass=2100
+pool n=2 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=1377.6 passes_per_s=726 rows_per_s=92915 worker_us_per_pass=2196
+pool n=3 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=1176.1 passes_per_s=850 rows_per_s=108832 worker_us_per_pass=2394
+pool n=4 read M=128 widths=512 L=32 act=relu inputs=8: per_pass_us=1008.4 passes_per_s=992 rows_per_s=126933 worker_us_per_pass=2961
+pool check M=128 widths=512 L=32 act=relu inputs=8 cards=4: 0 traces differ
+pool start M=512 widths=512 L=32 act=relu inputs=4 cards=4: 2.5 s to start the workers, open the cards and load the model
+pool n=1 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=7480.4 passes_per_s=134 rows_per_s=68445 worker_us_per_pass=7462
+pool n=2 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=3887.4 passes_per_s=257 rows_per_s=131709 worker_us_per_pass=7655
+pool n=3 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=4158.6 passes_per_s=240 rows_per_s=123118 worker_us_per_pass=8428
+pool n=4 M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=2877.2 passes_per_s=348 rows_per_s=177953 worker_us_per_pass=11113
+pool n=1 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=8632.9 passes_per_s=116 rows_per_s=59308 worker_us_per_pass=7487
+pool n=2 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=5128.7 passes_per_s=195 rows_per_s=99830 worker_us_per_pass=7942
+pool n=3 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=5266.6 passes_per_s=190 rows_per_s=97216 worker_us_per_pass=8488
+pool n=4 read M=512 widths=512 L=32 act=relu inputs=4: per_pass_us=3928.5 passes_per_s=255 rows_per_s=130330 worker_us_per_pass=11164
+pool check M=512 widths=512 L=32 act=relu inputs=4 cards=4: 0 traces differ
+pool start M=128 widths=512 L=200 act=relu inputs=4 cards=4: 2.8 s to start the workers, open the cards and load the model
+pool n=1 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=12081.7 passes_per_s=83 rows_per_s=10595 worker_us_per_pass=12054
+pool n=2 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=6175.6 passes_per_s=162 rows_per_s=20727 worker_us_per_pass=12301
+pool n=3 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=6532.2 passes_per_s=153 rows_per_s=19595 worker_us_per_pass=13542
+pool n=4 M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=4403.2 passes_per_s=227 rows_per_s=29070 worker_us_per_pass=17402
+pool n=1 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=13767.5 passes_per_s=73 rows_per_s=9297 worker_us_per_pass=12158
+pool n=2 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=8038.9 passes_per_s=124 rows_per_s=15923 worker_us_per_pass=12670
+pool n=3 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=8103.3 passes_per_s=123 rows_per_s=15796 worker_us_per_pass=13578
+pool n=4 read M=128 widths=512 L=200 act=relu inputs=4: per_pass_us=6066.2 passes_per_s=165 rows_per_s=21101 worker_us_per_pass=17919
+pool check M=128 widths=512 L=200 act=relu inputs=4 cards=4: 0 traces differ

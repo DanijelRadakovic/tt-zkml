@@ -4,7 +4,13 @@
 lib/tt-zkml-sys/   raw bindings to the C ABI (tt-abi/include/tt_zkml/tt_zkml.h); links libtt_zkml_abi.so
 lib/tt-zkml/       library: device (safe Device / Model / Trace), modelfile (model directory format), air (constraints), witness, proof (prove / verify with stwo)
 bin/tt-zkml/       the CLI (package tt-zkml-cli, binary tt-zkml)
+bin/gen-act-tables/  writes lib/tt-zkml/src/air/act_tables.rs and act_tables_wide.rs (the lookup tables of the activations); not in the workspace
 ```
+
+The tables of the activations are generated and committed. To write them again: `cargo run --release` in `bin/gen-act-tables/` (rug
+computes the entries with 1400 bits, the layout of the two files is in minijinja templates; the first build compiles GMP and MPFR,
+which takes a minute and needs `m4`). It writes the Rust files only: the device's headers come from `tt-core/bin/gen_activation_tables`,
+and `tests/r11_tables.rs` compares the two results entry for entry.
 
 Build the C++ side first (`cmake --preset default && cmake --build .build/default --target tt_zkml_abi` in `tt-abi/`), then `cargo test`.
 The library directory is `<repo>/tt-abi/.build/default/lib`, or `TT_ZKML_ABI_LIB_DIR`; `TT_METAL_HOME` gives the RPATH of the tt-metal libraries.
@@ -25,6 +31,20 @@ activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"
 `"activation_bits": 10` next to `"dtype"`) and the
 weights as little-endian f32, `[in, out]` row-major (a bias: `out` values). Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8` (`output.u16` with 10-bit activations: sign-magnitude 16-bit values),
 `acc_<layer>.u32` (little-endian raw sign-magnitude int32 bits) and `trace.json` (scalers and file names).
+
+## Several cards
+
+`tt_zkml::CardPool` runs independent batches on every card of a machine at once (one worker process per card, started by the
+library): each batch is a forward pass of its own, with the trace `Model::forward` gives, and is proven like any other.
+
+```rust
+let mut pool = CardPool::new(&model_file.layers, model_file.dtype, model_file.activation_bits, &[])?;   // every card
+pool.load_parameters_with(&model_file.weights, &model_file.biases)?;
+let traces = pool.forward(&inputs, 32)?;       // one batch per input, `pool.cards()` at a time; or `submit` / `wait` per card
+```
+
+The process must not have opened a `Device` itself (a card belongs to one process). Four cards give 2.6 to 3 times the forward
+passes of one (`tt-core/benchmarks/multi_card`); proving a batch takes far longer than its pass and is not made faster by cards.
 
 ## Proof
 

@@ -5,6 +5,9 @@ members = [
     "lib/tt-zkml",       # the library: safe API over the ABI, the AIR constraints, the prover
     "bin/tt-zkml",       # the command-line tool: load a model, run the forward pass, generate the output and the proof
 ]
+# bin/gen-act-tables writes lib/tt-zkml/src/air/act_tables*.rs (the lookup tables of the activations). A project of its own: run it
+# there with `cargo run --release` when the tables change; the workspace does not build it.
+exclude = ["bin/gen-act-tables"]
 
 [workspace.package]
 version = "0.1.0"

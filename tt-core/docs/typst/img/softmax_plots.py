@@ -7,7 +7,7 @@ softmax_tables.png next to this file.
 
 usage: python3 softmax_plots.py        (from anywhere; needs matplotlib)
 
-The integer tables are computed with the formula of scripts/gen_activation_tables.py, X_e[d] = round_half_even(4096 * exp(-d * 2^-e)).
+The integer tables are computed with the formula of bin/gen_activation_tables, X_e[d] = round_half_even(4096 * exp(-d * 2^-e)).
 """
 import math
 import os

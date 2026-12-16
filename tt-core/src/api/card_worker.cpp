@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<zkml::Device> device;
     std::unique_ptr<zkml::Model> model;
     std::vector<zkml::LayerSpec> layers;
+    uint32_t activation_bits = 7;
     try {
         (void)device_id;  // the pool made this card the only one the process sees (TT_VISIBLE_DEVICES): it is device 0 here
         device = std::make_unique<zkml::Device>(0);
@@ -110,17 +111,21 @@ int main(int argc, char** argv) {
                 const uint32_t* p = reinterpret_cast<const uint32_t*>(region);
                 const uint32_t n = p[0];
                 const auto dtype = static_cast<zkml::DataType>(p[1]);
+                activation_bits = p[2];
                 layers.clear();
                 for (uint32_t l = 0; l < n; l++) {
+                    const uint32_t* q = p + zkml::card::init_head + zkml::card::init_per_layer * l;
                     zkml::LayerSpec s;
-                    s.in_features = p[2 + 4 * l];
-                    s.out_features = p[3 + 4 * l];
-                    s.activation = static_cast<zkml::Activation>(p[4 + 4 * l]);
-                    std::memcpy(&s.leaky_slope, &p[5 + 4 * l], 4);
+                    s.in_features = q[0];
+                    s.out_features = q[1];
+                    s.activation = static_cast<zkml::Activation>(q[2]);
+                    std::memcpy(&s.leaky_slope, &q[3], 4);
+                    s.bias = q[4] != 0;
+                    std::memcpy(&s.skip_from, &q[5], 4);
                     layers.push_back(s);
                 }
                 model.reset();
-                model = std::make_unique<zkml::Model>(*device, layers, dtype);
+                model = std::make_unique<zkml::Model>(*device, layers, dtype, activation_bits);
             } else if (m.cmd == zkml::card::load) {
                 if (!model) {
                     throw std::logic_error("no model");
@@ -132,7 +137,14 @@ int main(int argc, char** argv) {
                     weights.emplace_back(w, w + n);
                     w += n;
                 }
-                model->load_parameters(weights);
+                std::vector<std::vector<float>> biases(layers.size());
+                for (size_t l = 0; l < layers.size(); l++) {
+                    if (layers[l].bias) {
+                        biases[l].assign(w, w + layers[l].out_features);
+                        w += layers[l].out_features;
+                    }
+                }
+                model->load_parameters(weights, biases);
             } else if (m.cmd == zkml::card::forward) {
                 if (!model) {
                     throw std::logic_error("no model");
@@ -144,7 +156,7 @@ int main(int argc, char** argv) {
                 for (const auto& s : layers) {
                     widths.push_back(s.out_features);
                 }
-                const zkml::card::TraceLayout at(batch, in_features, widths);
+                const zkml::card::TraceLayout at(batch, in_features, widths, activation_bits);
                 if (at.end > region_size) {
                     throw std::logic_error("the shared memory is too small for the trace");
                 }
@@ -152,7 +164,11 @@ int main(int argc, char** argv) {
                 // the input is copied out of the region (the device takes it from a vector); the trace is written straight into it
                 auto run = model->start(std::vector<float>(x, x + static_cast<size_t>(batch) * in_features), batch);
                 zkml::Model::TraceDest dest;
-                dest.output = region + at.output;
+                if (activation_bits == 10) {
+                    dest.output16 = reinterpret_cast<uint16_t*>(region + at.output);
+                } else {
+                    dest.output = region + at.output;
+                }
                 dest.scaler_w = reinterpret_cast<float*>(region + at.head + 8);
                 dest.scaler_out = reinterpret_cast<float*>(region + at.head + 8 + 4 * L);
                 for (size_t l = 0; l < L; l++) {
