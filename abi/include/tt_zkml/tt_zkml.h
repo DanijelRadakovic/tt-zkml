@@ -5,7 +5,7 @@
 
 /**
  * @file tt_zkml.h
- * @brief The C ABI of tt-zkml-core: the interface the Rust crate (tt-zkml-sys) and the Python package bind to.
+ * @brief The C ABI of tt-zkml-core: the interface the Rust crate (tt-zkml-sys) binds to.
  *
  * Rules of this interface:
  *  - plain C types only: no C++ types, no exceptions cross it; every function returns a `ttzk_status`, and `ttzk_last_error()` describes

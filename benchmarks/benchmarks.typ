@@ -11,6 +11,7 @@
 #let good(t) = block(fill: rgb("#eef7ee"), stroke: 0.5pt + rgb("#8ab98a"), inset: 7pt, radius: 3pt, width: 100%, t)
 #import "results/tables.typ": *
 #import "results/float_vs_zk.typ": *
+#import "results/cpu_vs_zk.typ": *
 // the tables of text in this file: left-aligned (the generated tables of numbers have their own `tbl`)
 #let tbl(cols, ..args) = table(columns: cols, inset: 4pt, stroke: 0.4pt + luma(170), align: left, ..args)
 
@@ -259,11 +260,11 @@ Modulus Labs' paper (eprint 2026/1063, first published in January 2023) does not
 #table_modulus_depth_more
 
 #v(2pt)
-"out of memory": the prover ran out of the memory of the container (249 GiB; a LuminAIR run is given 90 % of it). "does not run": the device refuses the network. "not tried": more multiply-adds than LuminAIR fits here. The multiply-adds of tt-zkml are those of what it runs: the padded widths, times 32 inputs. The errors are relative RMS errors of the outputs against the network in floats.
+"out of memory": the prover ran out of the memory of the container (249 GiB; a LuminAIR run is given 90 % of it). "does not run": the device refuses the network. †: with 10-bit activations (the network does not run with 7). "not tried": more multiply-adds than LuminAIR fits here. The multiply-adds of tt-zkml are those of what it runs: the padded widths, times 32 inputs. The errors are relative RMS errors of the outputs against the network in floats.
 
 == What this shows
 
-- *tt-zkml proves every network the device runs:* 21 of the 26 with 7-bit activations and 24 with 10 bits, up to 500 layers (86 s, 94 GiB) and 11.2 million parameters (138 s, 149 GiB, 10 bits). With 31 GiB it stopped at 150 layers and 2.2 million parameters.
+- *tt-zkml proves every network the device runs:* 21 of the 26 with 7-bit activations and 24 with 10 bits, up to 500 layers (92 s, 94 GiB) and 11.2 million parameters (140 s, 149 GiB, 10 bits). With 31 GiB it stopped at 150 layers and 2.2 million parameters.
 - *The same 32 inputs:* where both ran, tt-zkml proves them 6 to 13 times faster than LuminAIR, which runs out of memory from about 37 million multiply-adds on. Per input, tt-zkml's batch costs 7 to 21 times less than a LuminAIR proof of one input.
 - *One input, which is what the paper measures:* tt-zkml has no batch below 32. From about half a million parameters on, a single LuminAIR proof is finished sooner than tt-zkml's batch (1.79 s against 4.49 s) and with less memory, and LuminAIR proves all 26 networks that way (18 million parameters in 67 s and 122 GiB), where the range of tt-zkml is ended by the device, not by the prover.
 - *The forward pass* on the card takes 0.14 to 19 ms for 32 inputs, for every network the device accepts, including the one of 500 layers.
@@ -340,6 +341,54 @@ The names are the numbers of parameters.
   - *Power.* tt-zkml draws #fvz_power.min to #fvz_power.max of the power of the float execution (median #fvz_power.median): the same chip, and a CPU that is busy on most of its cores while it proves, where a float execution keeps one or two busy. It draws that for thousands of times longer.
   - *Precision.* With 7-bit activations tt-zkml is 0.5 to 6 points further from the float network than bfloat16 on most networks, and far further with a softmax over many outputs (@softmax). With 10-bit activations it is slightly closer than bfloat16. In very deep trained networks (512 and 1000 layers) both have lost the float network.
 ]
+
+= Against the same network on the CPU with AVX-512 VNNI <cpu>
+
+@float compares tt-zkml with a float network. This section asks whether the card is worth it for the execution itself: the *same quantized network*, executed on the CPU with the vector instructions made for int8 inference, and on the card. Generated from `benchmarks/results/cpu_vs_zk_raw.txt` (`cpu_vs_zk/run.sh`); one run per network.
+
+#tbl((auto, 1fr),
+  [*The networks*], [Those of @float, with the same padding and the same activation bits.],
+  [*CPU*], [The network tt-zkml runs, not a float one (`tt-zkml-bench/src/cpu.rs`): weights quantized once to 7 bits and a sign, int32 accumulators, the matrix products with `VPDPBUSD` (`VPDPWSSD` with 10-bit activations), the rows of the batch on the threads; the scalers, the rounding, ReLU and the softmax are the library's own code. With 1 thread and with all 16 (8 cores).],
+  [*The same integers*], [Every run compares the CPU's result with the device's trace: the scalers, the accumulators of every layer, the output. They are equal on all #cvz_same of the #cvz_networks networks that the card runs. So the error against the float network is the same, and a proof can be made from either execution: proving is the same work on the CPU for both and is not run here.],
+  [*Time*], [One forward pass from the floats to the output with the accumulators of every layer (the mean of a loop of 4 seconds). The ratio is tt-zkml over the faster of the two CPU runs: below 1, the card is faster.],
+  [*Power*], [In watts. The CPU: an estimate, its busy cores at 11 W each, at most 88 W (as in @float: nothing measures it here). tt-zkml: the chip, read from the sensors of the cards, plus the host's CPU at the same estimate.],
+)
+
+== The sweep
+#table_cvz_sweep
+
+== The sweep with a softmax at the end
+#table_cvz_sweep_softmax
+
+== MNIST, trained
+#table_cvz_mnist
+
+== The dense MNIST networks of ZKML-Benchmark
+#table_cvz_zkml_benchmark
+
+== Modulus, parameter count suite
+The names are the numbers of parameters.
+#table_cvz_modulus_params
+
+== Modulus, depth suite
+#table_cvz_modulus_depth
+
+#v(2pt)
+"does not run": the device refuses the network (the circular buffers of the weights do not fit the memory of the cores); the CPU runs it with the same padding.
+
+== What it shows
+
+#good[
+  On the #cvz_networks networks that the card runs:
+  - *The same result.* The integers of the CPU and of the card are equal on all #cvz_same: the accumulators of every layer, the scalers, the output.
+  - *Time.* tt-zkml on the card takes #cvz_time.min to #cvz_time.max of the faster CPU run (median #cvz_time.median); the card is faster on #cvz_card_faster of the #cvz_networks.
+  - *Where the CPU is faster:* small networks (2 to 6 times at a few thousand parameters: a run on the card has a fixed cost of about 50 µs, and the CPU needs 10 to 40 µs for the whole network), and the Modulus depth suite (about 1.4 to 1.7 times: many small layers).
+  - *Where the card is faster:* wide layers and large batches (0.7 to 0.8 of the CPU's time at 64 x 512 and 128 x 1024, 0.38 at 11 million parameters, with all 16 threads of the CPU busy), and the deep narrow trained MNIST networks (0.7 to 0.8, against one thread: more threads make the CPU slower there).
+  - *Power.* Where the CPU is fastest with one thread it draws about 15 W by the estimate, against about 80 W for the card and its host. Where it needs all its threads it is at its 88 W limit, about 10 % above the card.
+  - *With the proof, the execution does not matter:* adding the proving time to both, the two differ by a factor of #cvz_with_proof. The card does not make a proof cheaper, and the CPU does not either.
+]
+
+#note[The CPU code was written for this benchmark: plain VNNI dot products, four outputs at a time, the rows of the batch on the threads, no cache blocking and no tuning per shape. A tuned int8 inference library may be faster on the large layers. The two largest Modulus networks, which the card refuses, run on the CPU in 5.7 and 6.6 ms.]
 
 = What the two proofs say <statement>
 

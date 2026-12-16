@@ -11,7 +11,7 @@ if(NOT TARGET zkml_api)
     add_subdirectory(${TT_ZKML_CORE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/tt-zkml-core)
 endif()
 
-# The C ABI of tt-zkml-core as one shared library: Rust (tt-zkml-sys) and Python (abi/python) bind to it.
+# The C ABI of tt-zkml-core as one shared library: the Rust crate tt-zkml-sys binds to it.
 add_library(tt_zkml_abi SHARED src/tt_zkml.cpp)
 target_include_directories(
     tt_zkml_abi

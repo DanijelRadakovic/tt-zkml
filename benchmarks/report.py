@@ -389,7 +389,9 @@ if os.path.exists("results/modulus_raw.txt"):
                          "*" + cell(m, T7, 32, "prove_ms", t) + "*", tq(p / 32) if p else "-", cell(m, T10, 32, "prove_ms", t), mq(any7("peak_rss_mib")),
                          cell(m, LU, 32, "prove_ms", t), "*" + cell(m, LU, 1, "prove_ms", t) + "*", cell(m, LU, 1, "peak_rss_mib", mem)])
             lb = 32 if median_of(be, (m, LU, 32), "rel_rms_err") is not None else 1
-            rows2.append([label, cell(m, T7, 32, "verify_ms", t), cell(m, T7, 32, "proof_kib", size), cell(m, LU, 1, "verify_ms", t), cell(m, LU, 1, "proof_kib", size),
+            # (a network that runs with 10-bit activations only: its verification and proof with those, marked)
+            either = lambda f, fmt: fmt(median_of(be, (m, T10, 32), f)).replace(" ", "~") + "~†" if median_of(be, (m, T7, 32), f) is None and median_of(be, (m, T10, 32), f) is not None else cell(m, T7, 32, f, fmt)
+            rows2.append([label, either("verify_ms", t), either("proof_kib", size), cell(m, LU, 1, "verify_ms", t), cell(m, LU, 1, "proof_kib", size),
                           cell(m, T7, 32, "rel_rms_err", pc1), cell(m, T10, 32, "rel_rms_err", pc1), cell(m, LU, lb, "rel_rms_err", pc1)])
         head = ["Parameters", "Layers"] if suite == "params" else ["Layers", "Parameters"]
         # two header rows: the system over its columns; a number and its unit stay on one line

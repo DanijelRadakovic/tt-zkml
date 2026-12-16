@@ -292,8 +292,8 @@
   [1.20 M], [224 ms], [25.3 MiB], [4.64 ms], [759 KiB], [8.52 %], [2.88 %], [0.77 %],
   [2.24 M], [323 ms], [29.8 MiB], [5.06 ms], [838 KiB], [8.48 %], [3.04 %], [1.11 %],
   [4.12 M], [516 ms], [43.1 MiB], [5.12 ms], [842 KiB], [9.78 %], [3.66 %], [1.21 %],
-  [7.78 M], [does not run], [does not run], [5.56 ms], [925 KiB], [does not run], [3.45 %], [0.88 %],
-  [11.23 M], [does not run], [does not run], [5.70 ms], [984 KiB], [does not run], [3.46 %], [1.12 %],
+  [7.78 M], [812~ms~†], [52.2~MiB~†], [5.56 ms], [925 KiB], [does not run], [3.45 %], [0.88 %],
+  [11.23 M], [1.49~s~†], [73.7~MiB~†], [5.70 ms], [984 KiB], [does not run], [3.46 %], [1.12 %],
   [14.79 M], [does not run], [does not run], [5.73 ms], [987 KiB], [does not run], [does not run], [1.76 %],
   [18.27 M], [does not run], [does not run], [6.30 ms], [1.1 MiB], [does not run], [does not run], [0.92 %],
 )

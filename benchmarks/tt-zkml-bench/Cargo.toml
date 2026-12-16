@@ -12,3 +12,5 @@ publish = false
 tt-zkml = { path = "../../tt-zkml/lib/tt-zkml" }
 # for the run-time search paths of the shared libraries (build.rs)
 tt-zkml-sys = { path = "../../tt-zkml/lib/tt-zkml-sys" }
+# the threads of the CPU execution (src/cpu.rs)
+rayon = "1"

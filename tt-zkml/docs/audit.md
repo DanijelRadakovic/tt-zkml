@@ -1532,5 +1532,9 @@ proven.
   transcript test sees it), and four checks that another check covers (the verifier's range of `E`, size and finiteness of the
   output; the check of a witness), now tested by their messages.
 
-**Not done.** The C ABI and Python have no proofs, so nothing changed there (`Trace.dequantized_output()` is the device's
+**Not done.** The C ABI has no proofs, so nothing changed there (`Trace::dequantized_output()` is the device's
 output, not a proven one). The host (`Model::forward`) does not warn that a run's output is outside the provable range.
+
+**2026-12-16, after section 27: the Python bindings are removed** (`abi/python`, a ctypes package over the C ABI with 12 tests). The
+C ABI stays, for the Rust crates only. The earlier sections name the Python tests among the suites that were run at their time; those
+records are left as they were.

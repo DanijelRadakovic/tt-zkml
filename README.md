@@ -7,7 +7,7 @@ Modules (each one is self-contained, with its own build and README, and can move
 
 - [`tt-zkml-core/`](tt-zkml-core/README.md): C++. Everything that touches the Tenstorrent device: kernels, device operations, the quantized network
   execution, benchmarks and docs. Its public C++ API (`src/api`) runs a model and returns the execution trace.
-- [`abi/`](abi/README.md): the C ABI of the core (`libtt_zkml_abi.so`) and its Python bindings. The one interface other languages use to reach the device code.
+- [`abi/`](abi/README.md): the C ABI of the core (`libtt_zkml_abi.so`). It exists for the Rust crates: the one interface through which they reach the device code.
 - [`tt-zkml/`](tt-zkml/README.md): Rust workspace. `lib/tt-zkml-sys` (raw bindings to the C ABI), `lib/tt-zkml` (safe API, model files,
   AIR constraints, stwo prover) and `bin/tt-zkml` (the `tt-zkml` CLI: load a model, run the forward pass, generate the output and the proof).
 
@@ -150,10 +150,6 @@ proof::verify_with_key(&proof, &key, &input)?;
 // The proof is compact binary data (proof.to_bytes() / Proof::from_bytes) and so is easy to store or send.
 ```
 
-The proof is not zero knowledge: the verifier is never given the weights, but every proof opens a few values of the committed columns, so enough
-proofs of one model reveal it (see `tt-zkml/README.md`).
 
 The device context is thread-affine: open the device, create and run models and drop them on one thread (the `main` thread in the CLI and the tests).
-The Python bindings of the C ABI (`abi/python`) cover the device part (steps 1) only; the proof is Rust.
 
-<!-- TODO: use the tt-metal library from the Rust code for proving (generate the proof on the device, not only on the CPU). -->

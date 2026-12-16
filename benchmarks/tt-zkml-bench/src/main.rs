@@ -3,6 +3,8 @@
 //     tt-zkml-bench <f32|bf16> <batch> <dims, comma separated> [relu|softmax] [seed]
 //     tt-zkml-bench <f32|bf16> <batch> @<model directory> <data directory>          a trained network, the first test batch
 //     tt-zkml-bench eval <f32|bf16> <batch> <model directory> <data directory> [batches]   its accuracy on the test set
+//     tt-zkml-bench vnni <f32|bf16> <batch> <dims or @model ...>      the forward pass on the CPU (AVX-512 VNNI, src/cpu.rs) and on the
+//                                                                      device: the same integers, compared; no proof
 //
 // ACT_BITS=10 in the environment: activations of 10 bits and a sign instead of 7 (the weights stay at 7).
 // NO_PROVE=1: the forward pass and the precision only, for a network whose proof does not fit the memory.
@@ -12,6 +14,7 @@
 
 #[path = "../../common/net.rs"]
 mod net;
+mod cpu;
 
 use std::time::Instant;
 use tt_zkml::modelfile::ModelFile;
@@ -154,8 +157,82 @@ fn eval(args: &[String]) {
     drop(dev);
 }
 
+/// `vnni <f32|bf16> <batch> <dims or @model ...>`: the forward pass of the quantized network on the CPU with 1 thread and with all
+/// of them, then on the device, each in a loop of `POWER_SECS` seconds (3 by default). The integers of the two are compared.
+fn vnni(args: &[String]) {
+    let dtype = if args[0] == "bf16" { Dtype::Bf16 } else { Dtype::F32 };
+    let n = net::net_from_args(&args[1..]);
+    let layers = layers_of(&n);
+    let bits = activation_bits();
+    let secs: f64 = std::env::var("POWER_SECS").ok().map(|s| s.parse().expect("POWER_SECS")).unwrap_or(3.0);
+    let reference = n.used(&n.reference());
+    let acts: Vec<Activation> = layers.iter().map(|l| l.activation).collect();
+    let t = Instant::now();
+    let model = cpu::CpuModel::load(&n.dims, &acts, &n.weights, &n.biases, dtype, bits);
+    let load_ms = net::ms(t);
+    let all = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    let mut run = None;
+    for threads in [1, all] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        for _ in 0..3 {
+            run = Some(model.forward(n.batch, &n.input, &pool));
+        }
+        let (c0, t, mut count) = (cpu_ms(), Instant::now(), 0u32);
+        while t.elapsed().as_secs_f64() < secs {
+            run = Some(model.forward(n.batch, &n.input, &pool));
+            count += 1;
+        }
+        let (loop_ms, loop_cpu) = (net::ms(t) / count as f64, (cpu_ms() - c0) / count as f64);
+        let p = net::precision(&reference, &n.used(&run.as_ref().unwrap().floats()), n.batch);
+        net::report(&format!("CPU VNNI {threads}"), &n, &[("threads", threads as f64), ("setup_ms", load_ms), ("loop_execute_ms", loop_ms), ("loop_cpu_ms", loop_cpu)], &p);
+    }
+    let run = run.unwrap();
+
+    device::check_abi().unwrap();
+    let dev = Device::open(0).unwrap();
+    let result = Model::with_activation_bits(&dev, &layers, dtype, bits).and_then(|mut model| {
+        model.load_parameters_with(&n.weights, &n.biases)?;
+        let mut trace = model.forward(&n.input, n.batch as u32)?;
+        let ((), idle) = with_power(|| std::thread::sleep(std::time::Duration::from_secs_f64(3.0)));
+        let c0 = cpu_ms();
+        let ((count, loop_ms, loop_cpu), busy) = with_power(|| {
+            let (t, mut count) = (Instant::now(), 0u32);
+            while t.elapsed().as_secs_f64() < secs {
+                trace = model.forward(&n.input, n.batch as u32).unwrap();
+                count += 1;
+            }
+            (count, net::ms(t), cpu_ms() - c0)
+        });
+        Ok((trace, loop_ms / count as f64, loop_cpu / count as f64, idle, busy))
+    });
+    match result {
+        Ok((trace, loop_ms, loop_cpu, idle, busy)) => {
+            // the same integers: the scalers, the accumulators of every layer, the output
+            let same = trace.scaler_x == 2f32.powi(run.specs[0].kx)
+                && trace.layers.iter().zip(&run.specs).all(|(lt, s)| lt.scaler_w == 2f32.powi(s.kw) && lt.scaler_out == 2f32.powi(s.ko))
+                && trace.layers.iter().zip(&run.acc).all(|(lt, a)| &lt.acc_values() == a)
+                && trace.output_values() == run.out
+                && trace.output_exponent as i64 == run.exponent;
+            let p = net::precision(&reference, &n.used(&trace.dequantized_output()), n.batch);
+            println!("power idle_w {}", watts(&idle));
+            println!("power execute_w {}", watts(&busy));
+            net::report(&system(dtype), &n, &[("loop_execute_ms", loop_ms), ("loop_cpu_ms", loop_cpu), ("same_integers", same as u32 as f64)], &p);
+        }
+        Err(e) => {
+            // (the line of the message that says why, not the place of the assertion)
+            let text = e.to_string();
+            let why = text.lines().find(|l| l.contains("need") || l.contains("not supported")).or(text.lines().next()).unwrap_or("").trim().replace('"', "");
+            println!("device_failed {}", why.chars().take(200).collect::<String>())
+        }
+    }
+    drop(dev);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "vnni").unwrap_or(false) && args.len() >= 4 {
+        return vnni(&args[1..]);
+    }
     if args.first().map(|a| a == "eval").unwrap_or(false) && args.len() >= 5 {
         return eval(&args[1..]);
     }

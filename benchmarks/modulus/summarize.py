@@ -50,6 +50,13 @@ def cell(model, name, batch, field, fmt):
     return "-" if why is None else "not tried" if why.startswith("not tried") else "out of memory" if "out of memory" in why else "does not run"
 
 
+def either(model, field, fmt):
+    """With 7-bit activations, or, for a network that runs with 10 bits only, with those (marked)."""
+    if med(model, TT7, 32, field) is None and med(model, TT10, 32, field) is not None:
+        return fmt(med(model, TT10, 32, field)) + " (10 bits)"
+    return cell(model, TT7, 32, field, fmt)
+
+
 def size(kib):
     return f"{kib / 1024:.1f} MiB" if kib >= 1024 else f"{kib:.0f} KiB"
 
@@ -86,7 +93,7 @@ for suite, title in (("params", "Parameter count suite"), ("depth", "Depth suite
     print("|---|---|---|---|---|---|---|---|---|---|")
     for m in names:
         lb = 32 if med(m, LUM, 32, "rel_rms_err") is not None else 1
-        print(f"| {m} | {cell(m, TT7, 32, 'verify_ms', t)} | {cell(m, TT7, 32, 'proof_kib', size)} | {cell(m, LUM, 1, 'verify_ms', t)} | {cell(m, LUM, 1, 'proof_kib', size)} | {cell(m, TT7, 32, 'rel_rms_err', pc)} | {cell(m, TT10, 32, 'rel_rms_err', pc)} | {cell(m, LUM, lb, 'rel_rms_err', pc)} | {cell(m, TT7, 32, 'argmax_agree', lambda v: f'{100 * v:.0f} %')} | {cell(m, TT10, 32, 'argmax_agree', lambda v: f'{100 * v:.0f} %')} |")
+        print(f"| {m} | {either(m, 'verify_ms', t)} | {either(m, 'proof_kib', size)} | {cell(m, LUM, 1, 'verify_ms', t)} | {cell(m, LUM, 1, 'proof_kib', size)} | {cell(m, TT7, 32, 'rel_rms_err', pc)} | {cell(m, TT10, 32, 'rel_rms_err', pc)} | {cell(m, LUM, lb, 'rel_rms_err', pc)} | {cell(m, TT7, 32, 'argmax_agree', lambda v: f'{100 * v:.0f} %')} | {cell(m, TT10, 32, 'argmax_agree', lambda v: f'{100 * v:.0f} %')} |")
 why = {}
 for (model, name, batch), w in failed.items():
     if not w.startswith("not tried"):

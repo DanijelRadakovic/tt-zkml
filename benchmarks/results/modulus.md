@@ -38,8 +38,8 @@
 | FC_1195804_params | 224 ms | 25.3 MiB | 4.64 ms | 759 KiB | 8.52 % | 2.88 % | 0.77 % | 69 % | 84 % |
 | FC_2236477_params | 323 ms | 29.8 MiB | 5.06 ms | 838 KiB | 8.48 % | 3.04 % | 1.11 % | 100 % | 100 % |
 | FC_4107399_params | 516 ms | 43.1 MiB | 5.12 ms | 842 KiB | 9.78 % | 3.66 % | 1.21 % | 97 % | 100 % |
-| FC_7770136_params | does not run | does not run | 5.56 ms | 925 KiB | does not run | 3.45 % | 0.88 % | does not run | 100 % |
-| FC_11216646_params | does not run | does not run | 5.70 ms | 984 KiB | does not run | 3.46 % | 1.12 % | does not run | 94 % |
+| FC_7770136_params | 812 ms (10 bits) | 52.2 MiB (10 bits) | 5.56 ms | 925 KiB | does not run | 3.45 % | 0.88 % | does not run | 100 % |
+| FC_11216646_params | 1.49 s (10 bits) | 73.7 MiB (10 bits) | 5.70 ms | 984 KiB | does not run | 3.46 % | 1.12 % | does not run | 94 % |
 | FC_14773663_params | does not run | does not run | 5.73 ms | 987 KiB | does not run | does not run | 1.76 % | does not run | does not run |
 | FC_18252933_params | does not run | does not run | 6.30 ms | 1.1 MiB | does not run | does not run | 0.92 % | does not run | does not run |
 

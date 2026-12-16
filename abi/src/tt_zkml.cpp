@@ -93,7 +93,7 @@ ttzk_status ttzk_device_open(uint32_t id, ttzk_device** out_device) {
         [&] {
             auto d = std::make_unique<ttzk_device>();
             // The tt-metal runtime writes a directory `generated/` (fabric mapping, inspector and watcher logs) into its logs directory,
-            // by default the working directory of the process. For a device opened through the ABI (C, Python, Rust) it is this project's
+            // by default the working directory of the process. For a device opened through the ABI (C, Rust) it is this project's
             // directory, `abi/generated` (in its .gitignore), wherever the program is started; unless TT_METAL_LOGS_PATH is set, or the
             // library runs away from its sources (then the default of the C++ API applies, see zkml::Device).
             {

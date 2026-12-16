@@ -1055,6 +1055,7 @@ dependencies = [
 name = "tt-zkml-bench"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "tt-zkml",
  "tt-zkml-sys",
 ]
