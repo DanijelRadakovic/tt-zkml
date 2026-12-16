@@ -163,6 +163,10 @@ pub struct LayerSpec {
     /// (Both fields are always written: a proof is serialized in a format that has no field names.)
     #[serde(default)]
     pub skip_from: Option<i32>,
+    /// The exponent an all-zero INPUT tensor of this layer counts as in the chain of exponents ([`zero_input_exponent`]): the bits of
+    /// the activations, or, for a layer with a bias that would not fit there, the largest exponent below them at which it does. A
+    /// property of the model (the verifier has it from the commitment), used only in an execution in which that tensor is all zero.
+    pub zin: i32,
 }
 
 /// The largest shift of the activations a skip connection adds: `1023 * 2^20` stays below `2^30`, so the sum in the matmul constraint
@@ -218,7 +222,7 @@ pub fn quantize_float_bits(bits: u32, k: i64) -> Option<i32> {
 
 /// The exponent of the accumulator of layer `l`: of its input plus of its weights (a bias and a skip connection are added at this scale).
 pub fn acc_exponent(specs: &[LayerSpec], l: usize) -> i64 {
-    let e_in = if l == 0 { input_exponent(specs[0].kx, specs[0].bits) } else { exponents(specs)[l - 1].1 };
+    let e_in = if l == 0 { input_exponent(&specs[0]) } else { exponents(specs)[l - 1].1 };
     e_in + chain_exponent(specs[l].kw)
 }
 
@@ -231,21 +235,39 @@ pub fn chain_exponent(k: i32) -> i64 {
     if k >= 127 { 0 } else { k as i64 }
 }
 
-/// The exponent of the INPUT of a network in the chain: its own, `kx`, or, for an input that is all zero (the mark 127), a nominal
-/// one: the bits of the activations (7, or 10), which is the exponent of an input whose largest magnitude is in `[1/2, 1)`. So a
-/// batch of zeros is treated like an ordinary input of the range `[-1, 1)`: the bias of the first layer is quantized as finely as
-/// for one. (Until 2026-12-15 it counted as 0, like the other all-zero tensors: the bias then had the precision of the weights'
-/// exponent alone, and with large weights a small bias was proven as 0: audit Z2.) An all-zero input of a model whose ordinary
-/// inputs are much larger than 1 gets a FINER scale than they do, and a bias that fits for them can be too large for it
-/// (`|b_q| < 2^23`): refused, with a message. The device and its host use the same rule (`zkml::network::input_exponent`).
-pub fn input_exponent(kx: i32, bits: u32) -> i64 {
-    if kx >= 127 { bits as i64 } else { kx as i64 }
+/// How far below the bits of the activations [`zero_input_exponent`] goes: a bias that does not fit there is refused.
+pub const ZERO_EXPONENT_SPAN: i32 = 64;
+
+/// The exponent an all-zero tensor of ACTIVATIONS counts as for the layer that reads it (the input of the network; the results of a
+/// layer whose accumulators are all zero, under an activation that keeps a zero). Such a tensor has no scale of its own, and the
+/// layer needs one for its bias. It is the bits of the activations (7, or 10), the exponent of an input whose largest magnitude is in
+/// `[1/2, 1)`, so that a batch of zeros is treated like an ordinary input of the range `[-1, 1)`; or, when the bias of the layer
+/// would not fit at that scale (`|b_q| < 2^23`), the largest exponent below it at which it does: a batch of zeros is never refused for
+/// a bias that a coarser scale holds. (2026-12-16. It counted as 0 until 2026-12-15: a small bias under large weights was proven as
+/// 0, audit Z2; then as the bits alone: a blank batch of a model with larger inputs and a large bias was refused, section 25.)
+///
+/// `bias`: the bias of the layer as the device has it (empty: none); `kw`: the exponent of its weights. Both are the model's: the
+/// value does not depend on the execution, the commitment of a model carries it (`ModelCommitment::zero_exponents`), and the device's
+/// host computes the same (`zkml::network::zero_input_exponent`).
+pub fn zero_input_exponent(bias: &[f32], kw: i32, bits: u32) -> i32 {
+    let mut z = bits as i32;
+    let Some(largest) = bias.iter().map(|b| b.to_bits() & 0x7fff_ffff).max() else { return z };
+    let z_min = z - ZERO_EXPONENT_SPAN;
+    while z > z_min && quantize_float_bits(largest, z as i64 + chain_exponent(kw)).is_none() {
+        z -= 1;
+    }
+    z
+}
+
+/// The exponent of the INPUT of the network in the chain: its own, `kx`, or, for an input that is all zero (the mark 127), the one
+/// layer 0 gives it ([`zero_input_exponent`], `zin`).
+pub fn input_exponent(first: &LayerSpec) -> i64 {
+    if first.kx >= 127 { first.zin as i64 } else { first.kx as i64 }
 }
 
 /// The exponent of the requantized values of a layer: `e_in + kw + ko`, or, for a layer whose accumulators are all zero (`ko` is the
-/// mark 127), the same nominal exponent as an all-zero input has ([`input_exponent`]): its values are an all-zero tensor of
-/// activations too. (Counted as `e_in + kw + 0`, an all-zero first layer under an all-zero input would hand the nominal exponent of
-/// the input PLUS the exponent of its weights to the next layer, whose bias would then be quantized far too finely to fit.)
+/// mark 127), the bits of the activations (it selects the table of a table activation, and every table has the same entry for 0).
+/// Whether the OUTPUT of the layer is an all-zero tensor, with the exponent the next layer gives it: [`exponents`].
 pub fn layer_exponent(e_in: i64, kw: i32, ko: i32, bits: u32) -> i64 {
     if ko >= 127 { bits as i64 } else { e_in + chain_exponent(kw) + ko as i64 }
 }
@@ -262,7 +284,7 @@ pub fn skip_shift(specs: &[LayerSpec], l: usize) -> Option<i64> {
     if source_is_zero(specs, s) {
         return Some(0);
     }
-    let e_src = if s < 0 { input_exponent(specs[0].kx, specs[0].bits) } else { exponents(specs).get(s as usize)?.1 };
+    let e_src = if s < 0 { input_exponent(&specs[0]) } else { exponents(specs).get(s as usize)?.1 };
     Some(acc_exponent(specs, l) - e_src)
 }
 
@@ -367,6 +389,12 @@ impl LayerSpec {
         if self.m == 0 || self.k == 0 || self.n == 0 {
             return Err(SpecError::Shape(format!("layer {layer}: empty shape")));
         }
+        // the exponent of an all-zero input tensor: the bits of the activations, or (only for a layer with a bias) at most
+        // ZERO_EXPONENT_SPAN below them
+        let top = self.bits as i64;
+        if self.zin as i64 > top || (self.zin as i64) < top - ZERO_EXPONENT_SPAN as i64 || (!self.bias && self.zin as i64 != top) {
+            return Err(SpecError::Shape(format!("layer {layer}: {} is not an exponent of an all-zero input tensor", self.zin)));
+        }
         for (a, b) in [(self.m, self.k), (self.k, self.n), (self.m, self.n)] {
             if a.checked_mul(b).is_none_or(|e| e > MAX_TENSOR_ELEMENTS) {
                 return Err(SpecError::Shape(format!("layer {layer}: a tensor has more than {MAX_TENSOR_ELEMENTS} elements")));
@@ -434,12 +462,16 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
 /// table activation) and the exponent of its output, which is the `e_in` of the next layer (`kx` for layer 0). `e_out` is `e`, or 7 after a sigmoid
 /// a tanh or a softmax (10 with 10-bit activations). The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
 pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
-    let mut e_in = specs.first().map_or(0, |s| input_exponent(s.kx, s.bits));
+    let mut e_in = specs.first().map_or(0, input_exponent);
     specs
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(l, s)| {
             let e = layer_exponent(e_in, s.kw, s.ko, s.bits);
-            e_in = s.act.output_exponent_bits(e, s.bits);
+            // an all-zero tensor of activations (zero accumulators, an activation that keeps a zero) has the exponent the next layer
+            // gives it (the bits of the activations behind the last layer: it is the output of the network then)
+            let zero = s.ko >= 127 && !matches!(s.act, Activation::Sigmoid | Activation::Softmax);
+            e_in = if zero { specs.get(l + 1).map_or(s.bits as i64, |n| n.zin as i64) } else { s.act.output_exponent_bits(e, s.bits) };
             (e, e_in)
         })
         .collect()
@@ -560,7 +592,7 @@ mod tests {
             let fits = |k: i32| if k >= 0 { (amax as i64) << k <= 127 } else { amax as i64 <= 127i64 << -k };
             assert!(fits(ko), "amax {amax}: ko {ko} does not fit");
             assert!(!fits(ko + 1), "amax {amax}: ko {ko} is not the largest");
-            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
+            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
             assert!(amax as u32 >= spec.hit_threshold(), "amax {amax} ko {ko} threshold {}", spec.hit_threshold());
         }
         assert_eq!(choose_ko(&[0, 0]), 127);
@@ -573,18 +605,24 @@ mod activation_tests {
 
     #[test]
     fn exponents_follow_the_layers() {
-        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None };
+        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
         let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
         // (the last layer has zero accumulators: an all-zero tensor of activations, which has the nominal exponent, the 7 bits)
         assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (7, 7)]);
         assert_eq!(acc_exponent(&specs, 3), 6, "all-zero weights count as the exponent 0: the accumulator keeps the exponent of its input");
         assert_eq!((chain_exponent(126), chain_exponent(127), chain_exponent(200), chain_exponent(-122)), (126, 0, 0, -122));
-        assert_eq!((input_exponent(5, 7), input_exponent(127, 7), input_exponent(127, 10), input_exponent(-3, 10)), (5, 7, 10, -3));
+        assert_eq!((input_exponent(&specs[0]), input_exponent(&LayerSpec { kx: 127, ..specs[0] }), input_exponent(&LayerSpec { kx: 127, zin: 3, ..specs[0] })), (5, 7, 3));
+        // the exponent an all-zero input tensor counts as: the bits, or the largest below them at which the largest bias fits
+        assert_eq!((zero_input_exponent(&[], 6, 7), zero_input_exponent(&[0.5, -250.0], 6, 7), zero_input_exponent(&[0.5, -250.0], 6, 10)), (7, 7, 9));
+        assert_eq!((zero_input_exponent(&[1.0e6], 7, 7), zero_input_exponent(&[1.0e6], 7, 10), zero_input_exponent(&[0.0], 7, 10)), (-4, -4, 10));
+        assert_eq!(zero_input_exponent(&[f32::MAX], 0, 7), 7 - ZERO_EXPONENT_SPAN, "a bias that fits nowhere: the lowest exponent (and the run is refused)");
+        // (the largest magnitude decides: RNE(250 * 2^(9 + 6)) = 8,192,000 < 2^23 <= RNE(250 * 2^16))
+        assert_eq!((quantize_float_bits(250.0f32.to_bits(), 15), quantize_float_bits(250.0f32.to_bits(), 16)), (Some(8_192_000), Option::None));
         assert_eq!((layer_exponent(5, 6, -8, 7), layer_exponent(5, 6, 127, 7), layer_exponent(5, 127, 127, 10), layer_exponent(5, 127, -2, 10)), (3, 7, 10, 3));
         // an all-zero input: as if it were an ordinary input of the range [-1, 1), the nominal exponent 7 (10 with 10-bit activations)
         let zero_x = [LayerSpec { kx: 127, ..spec(Activation::Relu, -8, 6) }];
         assert_eq!((acc_exponent(&zero_x, 0), exponents(&zero_x)), (13, vec![(5, 5)]));
-        let zero_wide = [LayerSpec { kx: 127, bits: 10, ..spec(Activation::Relu, -8, 6) }];
+        let zero_wide = [LayerSpec { kx: 127, bits: 10, zin: 10, ..spec(Activation::Relu, -8, 6) }];
         assert_eq!((acc_exponent(&zero_wide, 0), exponents(&zero_wide)), (16, vec![(8, 8)]));
     }
 
@@ -598,7 +636,7 @@ mod activation_tests {
             assert!(Activation::LeakyRelu(bad).validate().is_err(), "{bad}");
         }
         assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
-        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
+        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
         assert!(spec.validate(0).is_err());
         assert_eq!(serde_json::to_string(&Activation::LeakyRelu(0.25)).unwrap(), r#"{"leaky_relu":0.25}"#);
         assert_eq!(serde_json::from_str::<Activation>(r#""gelu""#).unwrap(), Activation::Gelu);

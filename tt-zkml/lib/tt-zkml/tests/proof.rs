@@ -127,9 +127,12 @@ fn main() {
         }
     }
     // An all-zero input in front of a bias or a skip connection (a batch of blank inputs). The scaler of an all-zero tensor is the mark
-    // 2^127, which counts as the exponent 0 in the chain of exponents: on the device (where the bias is quantized and the skip
-    // connection shifted), in the host's checks of the run, and in the proof. The three must agree, or the run is refused or the witness
-    // does not match the trace. Also the layers that are all zero because their input is (their `ko` is the mark as well).
+    // 2^127; in the chain of exponents an all-zero tensor of activations counts as the exponent the layer that reads it gives it (the
+    // bits of the activations, or the largest below them at which the layer's bias fits: `zero_input_exponent`): on the device (where
+    // the bias is quantized and the skip connection shifted; the host hands it the exponent), in the host's checks of the run, and in
+    // the proof. They must agree, or the run is refused or the witness does not match the trace. Also the layers that are all zero
+    // because their input is (their `ko` is the mark as well). And with LARGE biases (times 4000, times 10^6), which do not fit at the
+    // bits of the activations: the blank batch then has a lower exponent, and is proven like any other.
     {
         let no = Option::None;
         let cases: Vec<(Vec<u32>, Vec<Activation>, Vec<bool>, Vec<Option<i32>>, u32, Dtype, u64)> = vec![
@@ -141,14 +144,26 @@ fn main() {
             (vec![128, 128, 128, 128], vec![Relu, Relu, None], vec![true; 3], vec![no, no, Some(0)], 128, Dtype::F32, 86),
         ];
         for (dims, acts, bias, skips, batch, dtype, seed) in cases {
+          for scale in [1.0f32, 4000.0, 1.0e6] {
+            // (the large biases only without skip connections: with them the shifts of the connections leave their range)
+            if scale != 1.0 && skips.iter().any(|s| s.is_some()) {
+                continue;
+            }
             for bits in [7u32, 10] {
                 let mut net = Network::with_activations(dtype, &dims, &acts, batch, seed).with_bias_and_skips(&bias, &skips, seed);
                 if bits == 10 {
                     net = net.wide();
                 }
+                net.model.biases.iter_mut().for_each(|b| b.iter_mut().for_each(|v| *v *= scale));
                 net.input.iter_mut().for_each(|v| *v = 0.0);
                 let (trace, proof) = honest_proof_of(&device, &net, false);
                 assert_eq!(proof.specs[0].kx, 127, "the input is all zero: its scaler is the mark");
+                // the exponent of the blank tensor the first layer with a bias reads: the bits, or lower for a bias that needs it
+                let first = bias.iter().position(|b| *b);
+                if let Some(l) = first {
+                    assert_eq!(proof.specs[l].zin < bits as i32, scale != 1.0, "{dims:?} {bits} bits, biases x {scale}: zin {}", proof.specs[l].zin);
+                    assert_eq!(PublicInputs::new(&net.model, &net.input).unwrap().model.zero_exponent(l), proof.specs[l].zin);
+                }
                 // the exponent of the output: the host's chain is the proof's
                 assert_eq!(trace.output_exponent as i64, tt_zkml::air::spec::exponents(&proof.specs).last().unwrap().1);
                 // without a bias everything stays zero; with one the output is not zero (a softmax output never is)
@@ -162,7 +177,8 @@ fn main() {
                 assert!(proof::prove(&net.model, &net.input, &forged).is_err(), "a proof was generated for another accumulator");
                 if let Some(l) = bias.iter().position(|b| *b) {
                     let mut other = net.model.clone();
-                    other.biases[l][0] += 0.5;
+                    // (in proportion to the biases: half a unit is nothing to a bf16 float of thousands)
+                    other.biases[l][0] += 0.5 * scale;
                     assert!(proof::verify(&proof, &PublicInputs::new(&other, &net.input).unwrap()).is_err(), "the proof verifies against another bias");
                     assert!(proof::prove(&other, &net.input, &trace).is_err(), "a proof was generated for another bias");
                 }
@@ -173,9 +189,28 @@ fn main() {
                 if dims.len() == 3 {
                     forged_proofs(&net, &proof);
                 }
-                println!("all-zero input, bias {bias:?}, skips {skips:?} {dims:?} batch {batch} {dtype:?} {bits} bits: ok");
+                println!("all-zero input, bias {bias:?} x {scale}, skips {skips:?} {dims:?} batch {batch} {dtype:?} {bits} bits: ok");
             }
+          }
         }
+    }
+    // The exponent of a blank tensor depends on the exponent of the layer's weights AS THE DEVICE HAS THEM: in a bf16 model the largest
+    // weight here, 0.9921975, is 0.9921875 on the device, and that moves the exponent of the weights from 6 to 7 (127 / 128 is the
+    // largest value that still has 7). With a large bias the exponent of the blank input is then one lower than the float as given
+    // would say: the host has to compute it from the rounded weights, or the device quantizes the bias one bit too finely.
+    {
+        let mut net = Network::with_activations(Dtype::Bf16, &[64, 64, 32], &[Relu, None], 32, 87).with_bias_and_skips(&[true, true], &[Option::None, Option::None], 87);
+        let top = net.model.weights[0].iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        net.model.weights[0].iter_mut().for_each(|v| *v *= 0.5 / top);
+        net.model.weights[0][0] = 0.9921975;
+        net.model.biases.iter_mut().for_each(|b| b.iter_mut().for_each(|v| *v *= 4000.0));
+        net.input.iter_mut().for_each(|v| *v = 0.0);
+        assert_eq!(tt_zkml::air::spec::pot_exponent(0.9921975), 6, "the weight as given");
+        let (_, proof) = honest_proof_of(&device, &net, false);
+        assert_eq!((proof.specs[0].kx, proof.specs[0].kw), (127, 7), "the weight as the device has it");
+        let as_given = tt_zkml::air::spec::zero_input_exponent(&tt_zkml::witness::effective(&net.model.biases[0], Dtype::Bf16), 6, 7);
+        assert_eq!(proof.specs[0].zin + 1, as_given, "the exponent of the blank input follows the rounded weights");
+        println!("all-zero input, bf16 weights at the boundary of their exponent: ok");
     }
     // All-zero WEIGHTS of a layer with a bias (the mark of the weights; the input is not zero): the output of the layer is its bias at the
     // exponent of its input, which the device, the host and the proof must chain alike. Also behind a skip connection, and on a batch

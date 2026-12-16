@@ -153,13 +153,13 @@ fn what_the_wide_option_does_not_support_is_refused() {
     let w = vec![floats(8 * 8, 4, -1.0, 1.0)];
     // every activation is supported; a softmax of more than 1024 features and a bad slope are not
     for act in [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1), Activation::Softmax] {
-        let spec = LayerSpec { m: 4, k: 8, n: 8, act, ko: -5, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None };
+        let spec = LayerSpec { m: 4, k: 8, n: 8, act, ko: -5, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, zin: 10 };
         assert!(spec.validate(0).is_ok(), "{act:?}");
     }
-    let softmax = |n: usize| LayerSpec { m: 1, k: 8, n, act: Activation::Softmax, ko: -5, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None };
+    let softmax = |n: usize| LayerSpec { m: 1, k: 8, n, act: Activation::Softmax, ko: -5, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, zin: 10 };
     assert!(softmax(1024).validate(0).is_ok() && softmax(1025).validate(0).is_err());
     assert!(LayerSpec { act: Activation::LeakyRelu(1.5), ..softmax(8) }.validate(0).is_err());
-    let spec = |k: usize, ko: i32| LayerSpec { m: 1, k, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None };
+    let spec = |k: usize, ko: i32| LayerSpec { m: 1, k, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, zin: 10 };
     assert!(spec(MAX_K_WIDE, -5).validate(0).is_ok() && spec(MAX_K_WIDE + 1, -5).validate(0).is_err());
     assert!(spec(8, -(MAX_SHIFT_WIDE as i32)).validate(0).is_ok() && spec(8, -(MAX_SHIFT_WIDE as i32) - 1).validate(0).is_err());
     assert!(spec(8, 9).validate(0).is_ok() && spec(8, 10).validate(0).is_err());

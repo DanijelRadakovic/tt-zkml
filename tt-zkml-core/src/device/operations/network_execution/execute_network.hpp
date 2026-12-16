@@ -104,7 +104,9 @@ struct NetworkResult {
  * passes per row: slower than with 7 bits for wide rows). 8 times finer steps for the activations, at twice the L1 for them.
  *
  * @param bias `bias[l] != 0`: layer l has a bias. Its weight tensor is then `[K_l + 32, N_l]`: the weights, and one more tile row whose
- * first row is the bias (the other 31 rows are ignored). The bias is quantized at the scale of the accumulator, `b_q = RNE(b * 2^(e_in +
+ * first row is the bias and whose second row holds `2^z` in every element, `z` the exponent an all-zero input tensor of the layer
+ * counts as (`zkml::network::zero_input_exponent`, from the bias and the exponent of the weights; read only in a run in which that
+ * tensor is all zero; `zkml::Model` writes it). The other 30 rows are ignored. The bias is quantized at the scale of the accumulator, `b_q = RNE(b * 2^(e_in +
  * kw))` (`e_in` the exponent of the layer's input, `kw` of its weights), and is the start value of every accumulator of its column:
  * `acc = b_q + x @ w`. Supported while `|b_q| < 2^23`. Empty: no layer has one.
  * @param skip_from `skip_from[l] = s`: layer l adds the output of layer s (after its activation; `s = -1`: the quantized input of the

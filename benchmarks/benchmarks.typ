@@ -27,14 +27,14 @@ This document is the result of running both on the same networks. Every number i
 
 #good[
   *In short.* On the networks both can run, at the same security parameters:
-  - the *forward pass* is 55 to about 5,800 times faster with tt-zkml (the device against LuminAIR's execution on the CPU);
-  - *proving* is 4.5 to 23 times faster with tt-zkml;
-  - LuminAIR needs 6 to 29 times more *memory*, which ended its range at 6 million multiply-adds on this machine; tt-zkml went to 268 million;
-  - LuminAIR's output is 10 to 24 times *closer to the float network* (12 fractional bits against 8-bit integers);
+  - the *forward pass* is 66 to about 10,000 times faster with tt-zkml (the device against LuminAIR's execution on the CPU);
+  - *proving* is 2.7 to 22 times faster with tt-zkml;
+  - LuminAIR needs 5 to 34 times more *memory*, which ended its range at 17 million multiply-adds on this machine (109 of its 249 GiB); tt-zkml went to 268 million, in 36 GiB;
+  - LuminAIR's output is 6 to 24 times *closer to the float network* (12 fractional bits against 8-bit integers);
   - LuminAIR's proofs are smaller and verify faster;
   - with a *softmax* as the last layer (@softmax) the times and the memory are the same story, but tt-zkml's precision falls off with the number of classes: its probabilities are 8-bit integers in steps of 1/128, which is too coarse for hundreds of classes of similar probability;
   - on *trained* networks (MNIST, @mnist) tt-zkml keeps the accuracy of the float network up to 32 layers (within 0.06 points) and nearly to 128 (0.4 points), and loses it at 512 and 1000 layers; LuminAIR stays within 0.01 points wherever it could be run;
-  - on the networks of two *published benchmarks*, which have a bias on every layer: the three dense MNIST networks of ZKML-Benchmark (@zkb) are proven for 32 images in 0.11 to 0.54 s with the class of 0.3 to 0.9 % of the images changed (0.07 to 0.6 % with 10-bit activations); of the 26 MLPs of Modulus Labs' "The Cost of Intelligence" (@modulus) tt-zkml proves 19 on this machine, 7 to 12 times faster than LuminAIR for the same 32 inputs, but it has no batch below 32 and has to pad the widths, so for a _single_ input of the larger networks a LuminAIR proof is finished sooner and reaches larger networks.
+  - on the networks of two *published benchmarks*, which have a bias on every layer: the three dense MNIST networks of ZKML-Benchmark (@zkb) are proven for 32 images in 0.11 to 0.48 s with the class of 0.3 to 0.9 % of the images changed (0.07 to 0.6 % with 10-bit activations); of the 26 MLPs of Modulus Labs' "The Cost of Intelligence" (@modulus) tt-zkml proves 21 on this machine (24 with 10-bit activations: every network the device runs, up to 500 layers and 11 million parameters), 6 to 13 times faster than LuminAIR for the same 32 inputs, but it has no batch below 32 and has to pad the widths, so for a _single_ input of the larger networks a LuminAIR proof is finished sooner, and LuminAIR proves all 26 that way.
 ]
 
 #outline(depth: 1, indent: 1em)
@@ -45,18 +45,18 @@ This document is the result of running both on the same networks. Every number i
   [*The networks*], [Fully connected layers `x W` without bias, ReLU on every layer but the last, which has no activation (sections 2 to 6) or a softmax over its outputs (@softmax): the family both systems support directly. Weights and input come from a fixed pseudo-random generator, the same numbers in both programs: the input uniform in \[-1, 1), the weights of a layer with K inputs uniform in #sym.plus.minus sqrt(6 / K), so that the values keep their size from layer to layer as in a trained network. Batch and widths are multiples of 32.],
   [*tt-zkml*], [`Model::forward` on the card (one core or a grid of cores, as the operation chooses), then `proof::prove` and `proof::verify` on the CPU. f32 input tensors unless bf16 is named. Parameters: blow-up 4, 118 queries, 16 bits of proof of work. (64 queries until 2026-12-10; everything here was measured again with 118, which made the proofs of both systems about 1.7 times larger and left the proving times where they were.)],
   [*LuminAIR*], [The same network as a luminal graph; `gen_trace`, `prove`, `verify`. Run twice: *as shipped*, with stwo's default parameters (blow-up 2, 3 queries, 5 bits of proof of work: a demonstration setting), and at *the same parameters* as tt-zkml. For the second, the benchmark carries a copy of LuminAIR's `prove` and `verify` whose only change is that the parameters are an argument.],
-  [*The machine*], [AMD Ryzen 7 7700X (8 cores, 16 threads), a container with 31 GiB of memory, one Blackhole p150b. 2026-12-15.],
+  [*The machine*], [AMD Ryzen 7 9700X (8 cores, 16 threads), a container with 249 GiB of memory, one Blackhole p300c. 2026-12-16. (The measurements up to 2026-12-15 were made with a Ryzen 7 7700X, 31 GiB and a p150b, where the memory ended the range of both systems much earlier.)],
   [*How*], [`benchmarks/run.sh`: two programs (LuminAIR pins an older stwo and an older Rust nightly than tt-zkml) that share one source file with the networks, the float reference and the measures of precision. Each run is a fresh process; 3 runs per network and system.],
 )
 
-#figure(image("results/speed_memory.png", width: 100%), caption: [Forward pass, proving time and peak memory against the size of the network (both axes logarithmic; LuminAIR at tt-zkml's parameters). LuminAIR's lines end where it ran out of memory.])
+#figure(image("results/speed_memory.png", width: 100%), caption: [Forward pass, proving time and peak memory against the size of the network (both axes logarithmic; LuminAIR at tt-zkml's parameters). LuminAIR's lines end where it ran out of memory (and, for the largest network, where its table is larger than stwo can commit).])
 
 = The forward pass <forward>
 
 #table_forward
 
 #v(2pt)
-*The ratio grows from 55 to about 5,800*, because the time on the device hardly moves (0.08 to 0.56 ms: these networks are small for it, and most of the time is the fixed cost of a call) while LuminAIR's grows with the number of products.
+*The ratio grows from 66 to about 10,000*, because the time on the device hardly moves (0.06 to 0.60 ms: these networks are small for it, and most of the time is the fixed cost of a call) while LuminAIR's grows with the number of products.
 
 #warn[*The two columns are not the same kind of work.* tt-zkml's number is one inference on the card, including sending the input and reading back the execution trace (the accumulators of every layer). LuminAIR's number is its `gen_trace` step: it executes the graph in fixed point *and* fills the tables of the proof, one row per product; its interface does not separate the two. So this is "what each system needs before it can start proving", not a comparison of two bare inferences. The first forward pass of tt-zkml in a process also compiles the kernels (80 ms to 1.2 s here, cached afterwards) and is not counted.]
 
@@ -65,8 +65,8 @@ This document is the result of running both on the same networks. Every number i
 #table_prove
 
 #v(2pt)
-- *At the same parameters tt-zkml is 4.5 to 23 times faster*, and the gap grows with the width of the layers.
-- Even against LuminAIR *as shipped*, whose 3 queries make the proof far cheaper (and far weaker), tt-zkml is 2.4 to 13.8 times faster.
+- *At the same parameters tt-zkml is 2.7 to 22 times faster*, and the gap grows with the width of the layers.
+- Even against LuminAIR *as shipped*, whose 3 queries make the proof far cheaper (and far weaker), tt-zkml is 1.4 to 12.7 times faster.
 - tt-zkml's time includes rebuilding the witness on the CPU from the floats and the device trace.
 
 *Why* (from the two designs; not measured separately). LuminAIR turns a matmul into one trace row per product: batch #sym.times inputs #sym.times outputs rows in its multiplication table (its largest table has 2#super[20] rows for 0.59 M products and 2#super[23] for 6.3 M), every row with lookup links to the rows that produce and consume its values. tt-zkml has one row per output element, with the K products of that element as columns: about K times fewer rows, and no links between them.
@@ -80,7 +80,7 @@ Forward pass and proving together, which is the time from input to proof:
 #table_memory
 
 #v(2pt)
-LuminAIR's memory is what ended its range here: the container has 31 GiB, and from 16.8 M multiply-adds on its process was killed (confirmed by hand for 32 x 512-512-512; the two larger networks are larger in every respect). This is a limit of this machine, not of LuminAIR: with more memory it goes further, at the times its growth suggests. tt-zkml proved the largest network, 268 M multiply-adds, in 30.9 GiB, which is at the same limit.
+LuminAIR's memory is what ended its range here: 109 GiB for 16.8 M multiply-adds, and more than the 249 GiB of the container for 50.3 M at tt-zkml's parameters (at its own default parameters it proves that network, in 126 GiB). That is a limit of the machine. The largest network, 268 M multiply-adds, is beyond LuminAIR at any memory: its multiplication table would have more rows than the circle group of stwo has (`log_size <= M31_CIRCLE_LOG_ORDER` fails), where tt-zkml, with one row per output element, proves it in 35.6 GiB.
 
 = Verification and proof size <verify>
 
@@ -89,7 +89,7 @@ LuminAIR at the same parameters as tt-zkml:
 #table_verify
 
 #v(2pt)
-*Here LuminAIR is ahead.* Its proofs are 0.34 to 0.92 MiB and verify in 3 to 7 ms, whatever the network; tt-zkml's are 0.35 to 7.3 MiB and verify in 4 to 411 ms. Two reasons: tt-zkml has several components per layer (matmul, requantization, the weights), each of which adds its openings to the proof, where LuminAIR has one table per kind of operation whatever the number of layers; and tt-zkml's verifier rebuilds the quantization of the public input and the constant tables, which grows with the batch and the width. (As shipped, with 3 queries, LuminAIR's proofs are 18 to 41 KiB.)
+*Here LuminAIR is ahead.* Its proofs are 0.34 to 1.1 MiB and verify in 3 to 7 ms, whatever the network; tt-zkml's are 0.35 to 7.3 MiB and verify in 3 to 183 ms. Two reasons: tt-zkml has several components per layer (matmul, requantization, the weights), each of which adds its openings to the proof, where LuminAIR has one table per kind of operation whatever the number of layers; and tt-zkml's verifier rebuilds the quantization of the public input and the constant tables, which grows with the batch and the width. (As shipped, with 3 queries, LuminAIR's proofs are 18 to 46 KiB.)
 
 = Precision <precision>
 
@@ -109,7 +109,7 @@ The output of each against the same network in 64-bit floats: the relative RMS e
 #grid(columns: (1fr, 1.15fr), gutter: 12pt, align: horizon,
   image("results/precision.png", width: 100%),
   [
-    - *LuminAIR is 10 to 24 times more precise.* tt-zkml's error is 1.4 to 3.6 %, LuminAIR's 0.06 to 0.23 %.
+    - *LuminAIR is 6 to 24 times more precise.* tt-zkml's error is 1.4 to 3.6 %, LuminAIR's 0.06 to 0.34 %.
     - Both grow with the depth: every layer rounds again. The 8-layer network is tt-zkml's worst.
     - bf16 input costs tt-zkml little more than f32.
     - "The same argmax" is a hard test on these networks: the weights are random, the outputs of a row are close to each other, and a row changes when two of them differ by less than the error. A trained classifier has larger margins.
@@ -139,7 +139,7 @@ The same networks with a softmax over the outputs of the last layer, per row of 
 #table_verify_softmax
 
 #v(2pt)
-*Time and memory are close to those of the networks without a softmax*: the softmax is work per batch row and class, against batch #sym.times inputs #sym.times outputs for a matmul. Each system is compared here with *itself*, the same network with and without the softmax: adding the softmax costs tt-zkml 0 to 19 % more proving time (for example 194 ms instead of 163 ms for 32 x 64-128-64-32; 7 % for the 1024 classes at a batch of 128, 47 s instead of 44 s), and it costs LuminAIR up to 14 % more (712 ms instead of 625 ms for 32 x 64-64-32). The ratios between the two systems stay where they were (8 to 23 times at the same parameters). LuminAIR ran out of memory at the same networks. tt-zkml's proofs grow with the softmax (15 columns per class and batch row): 27.5 MiB for 1024 classes at a batch of 128, against 7.3 MiB without it.
+*Time and memory are close to those of the networks without a softmax*: the softmax is work per batch row and class, against batch #sym.times inputs #sym.times outputs for a matmul. Each system is compared here with *itself*, the same network with and without the softmax: adding the softmax costs tt-zkml up to 14 % more proving time (for example 174 ms instead of 153 ms for 32 x 64-128-64-32; 1 % for the 1024 classes at a batch of 128, 31.6 s instead of 31.4 s), and it costs LuminAIR up to 11 % more (552 ms instead of 499 ms for 32 x 64-64-32). The ratios between the two systems stay where they were (6 to 22 times at the same parameters). LuminAIR ran out of memory at the same networks. tt-zkml's proofs grow with the softmax (15 columns per class and batch row): 27.5 MiB for 1024 classes at a batch of 128, against 7.3 MiB without it.
 
 == Precision
 
@@ -147,7 +147,7 @@ The outputs are now probabilities, compared with the softmax of the float networ
 
 #table_precision_softmax
 
-#warn[*tt-zkml's softmax loses its precision as the number of classes grows.* Its output is an 8-bit integer in units of 1/128. These networks have random weights, so the probabilities of a row are all of similar size, about 1 / (number of classes): with 32 classes that is 4 units of the output (5 to 11 % error), with 256 classes half a unit (42 %), with 1024 classes an eighth of a unit, and nearly every output is 0 (87 %). The largest output is then shared by many classes, which is why "the same argmax" falls to 32 %. LuminAIR keeps 12 fractional bits and stays between 0.2 and 1.4 %.
+#warn[*tt-zkml's softmax loses its precision as the number of classes grows.* Its output is an 8-bit integer in units of 1/128. These networks have random weights, so the probabilities of a row are all of similar size, about 1 / (number of classes): with 32 classes that is 4 units of the output (5 to 11 % error), with 256 classes half a unit (42 %), with 1024 classes an eighth of a unit, and nearly every output is 0 (87 %). The largest output is then shared by many classes, which is why "the same argmax" falls to 32 %. LuminAIR keeps 12 fractional bits and stays between 0.2 and 2.8 %.
 
 This is the worst case for an 8-bit output: a flat distribution over many classes. A trained classifier puts most of the probability on a few classes, which 1/128 resolves; and the class with the largest *logit* can be read from a network without the softmax (the tables of @precision), where tt-zkml agrees with the float network in 94 to 100 % of the rows. But a use that needs small probabilities over many classes is outside what 8 bits can say.]
 
@@ -165,11 +165,11 @@ Everything above uses random weights, which say little about accuracy: they are 
 
 #table_mnist_accuracy
 
-#figure(image("results/mnist_depth.png", width: 62%), caption: [The networks of width 64. The numbers are tt-zkml's accuracy. LuminAIR could be run to 32 layers on this machine, where it lies on the float line.])
+#figure(image("results/mnist_depth.png", width: 62%), caption: [The networks of width 64. The numbers are tt-zkml's accuracy. LuminAIR could be run to 128 layers on this machine, where it lies on the float line.])
 
 - *Up to 32 layers tt-zkml has the accuracy of the float network* (at most 0.06 points below it), with f32 and with bf16 input. At 128 layers it is 0.4 points below.
 - *At 512 and 1000 layers it does not:* 80.8 % and 65.5 % against 96.7 % and 96.0 %. The rounding of every layer to 8 bits adds up, and at that depth it changes the answer.
-- *LuminAIR is within 0.01 points of the float network* at every depth it could be run (32 layers here, for memory).
+- *LuminAIR is within 0.01 points of the float network* at every depth it could be run (128 layers here, for memory: 116 GiB there).
 
 == How far the outputs are from the float network
 
@@ -192,9 +192,9 @@ LuminAIR at tt-zkml's parameters; one run each.
 #table_mnist_proof
 
 #v(2pt)
-The same picture as with random weights: the forward pass 1,600 to 3,900 times faster on the device, proving 11 to 15 times faster, 13 to 21 times less memory; LuminAIR's proofs smaller and faster to verify. tt-zkml's 1000-layer network is run in 10 ms and proven in 31 s; its proof has 285 MiB.
+The same picture as with random weights: the forward pass 1,100 to 3,500 times faster on the device, proving 9 to 16 times faster, 12 to 30 times less memory; LuminAIR's proofs smaller and faster to verify. tt-zkml's 1000-layer network is run in 10 ms and proven in 26 s, in 27 GiB; its proof has 285 MiB.
 
-#note[One run each, and the load of the host was high when this run started (a load average of 8), so these times are less clean than those of the sections above; the 3-layer networks of this section have layers of 800 inputs, which the earlier ones do not.]
+#note[One run each, and the load of the host was high when this run started (a load average of 7), so these times are less clean than those of the sections above; the 3-layer networks of this section have layers of 800 inputs, which the earlier ones do not.]
 
 = The dense MNIST networks of ZKML-Benchmark <zkb>
 
@@ -205,7 +205,7 @@ ZKML-Benchmark (`github.com/Guy1m0/ZKML-Benchmark`, revision `a525e24`) compares
   [*What is proven*], [The 10 outputs of the last layer, as in upstream's circom circuits; the class is the largest of them. (Upstream's models end in a softmax, which does not change the class.)],
   [*tt-zkml*], [Every width padded with zeros to a multiple of 32 (224-32-32, 800-64-32, 224-32-32-32), which leaves the 10 outputs as they are in floats. A batch of 32 images per proof, its smallest. Activations of 7 bits, and of 10 bits (the weights stay at 7).],
   [*LuminAIR*], [The widths as they are, at tt-zkml's parameters; a batch of 32, and one image per proof, which is what upstream measures.],
-  [*What is measured*], [On 9,984 test images: the accuracy, and the share of images whose class is not that of the float network (upstream's "accuracy loss"). The times are the median of 3 runs. 2026-12-15.],
+  [*What is measured*], [On 9,984 test images: the accuracy, and the share of images whose class is not that of the float network (upstream's "accuracy loss"). The times are the median of 3 runs. 2026-12-16.],
 )
 
 == Accuracy
@@ -221,7 +221,7 @@ ZKML-Benchmark (`github.com/Guy1m0/ZKML-Benchmark`, revision `a525e24`) compares
 #table_zkb_speed
 
 #v(2pt)
-For the same 32 images tt-zkml proves 5 to 9 times faster than LuminAIR with 4 to 11 times less memory. 10-bit activations cost at most 6 % more proving time, which is within the scatter of the runs.
+For the same 32 images tt-zkml proves 4.5 to 8 times faster than LuminAIR with 4 to 10 times less memory. 10-bit activations cost 4 to 18 % more proving time (the 18 % is 20 ms on the smallest network).
 
 == Next to the published numbers
 
@@ -238,8 +238,8 @@ Modulus Labs' paper (eprint 2026/1063, first published in January 2023) does not
   [*Depth suite*], [14 networks of 3 to 500 layers of 100 and 200 units in turn, 32 inputs and 100 outputs up to 40 layers, 784 and 1000 from 50 layers on.],
   [*Layers*], [A bias on every layer, ReLU on all but the last. The widths of every layer are read from the paper's benchmark code (`github.com/Modulus-Labs/benchmarking_master`, by `benchmarks/modulus/architectures.py`); the parameter counts of all 26 agree with the paper's appendix. *The weights are generated here* (the paper's are not published), like those of @setup, with a bias uniform in #sym.plus.minus 1 / sqrt(K).],
   [*tt-zkml*], [A batch of 32 inputs per proof, its smallest. The widths are padded with zeros: to multiples of 32 on one core. A layer whose weights do not fit the memory of one core needs a grid of cores, and a grid of C columns needs every width to be a multiple of 32 C; the benchmark takes the smallest padding of 32, 64, 128, 256, 512 with which the network runs. Activations of 7 and of 10 bits.],
-  [*LuminAIR*], [The widths as they are (the same function: the padding is zeros), at tt-zkml's parameters, for 32 inputs and for one. Not tried beyond 8 million multiply-adds, which is about what fits its memory here (@memory).],
-  [*The machine*], [The same, with 8 threads and a limit of 31 GiB of memory; median of 3 runs. 2026-12-15. The paper used 128 GB and gives its results as charts, which are not repeated here.],
+  [*LuminAIR*], [The widths as they are (the same function: the padding is zeros), at tt-zkml's parameters, for 32 inputs and for one. Not tried beyond 64 million multiply-adds, which is more than fits its memory here (@memory).],
+  [*The machine*], [The same: 16 threads and a limit of 249 GiB of memory; median of 3 runs. 2026-12-16. The paper used 128 GB and gives its results as charts, which are not repeated here.],
 )
 
 == Parameter count suite
@@ -257,14 +257,15 @@ Modulus Labs' paper (eprint 2026/1063, first published in January 2023) does not
 #table_modulus_depth_more
 
 #v(2pt)
-"out of memory": the prover was killed at the limit of 31 GiB. "does not run": the device refuses the network. "not tried": more multiply-adds than LuminAIR fits here. The multiply-adds of tt-zkml are those of what it runs: the padded widths, times 32 inputs. The errors are relative RMS errors of the outputs against the network in floats.
+"out of memory": the prover ran out of the memory of the container (249 GiB; a LuminAIR run is given 90 % of it). "does not run": the device refuses the network. "not tried": more multiply-adds than LuminAIR fits here. The multiply-adds of tt-zkml are those of what it runs: the padded widths, times 32 inputs. The errors are relative RMS errors of the outputs against the network in floats.
 
 == What this shows
 
-- *The same 32 inputs:* where both ran, tt-zkml proves them 7 to 12 times faster than LuminAIR. Per input, tt-zkml's batch costs 11 to 20 times less than a LuminAIR proof of one input.
-- *One input, which is what the paper measures:* tt-zkml has no batch below 32. From about half a million parameters on, a single LuminAIR proof is finished sooner than tt-zkml's batch (2.43 s against 5.43 s) and with less memory, and LuminAIR reaches 7.8 million parameters and 350 layers on this machine where tt-zkml stops at 2.2 million parameters and 150 layers.
-- *The forward pass* on the card takes 0.2 to 18 ms for 32 inputs, for every network the device accepts, including the one of 500 layers.
-- *Precision:* the error of the outputs is 2 to 12 % with 7-bit activations, 1 to 5 % with 10-bit activations, and 0.15 to 1.4 % with LuminAIR. Generated weights are the hard case (@limits). 10-bit activations cost about 3 % more proving time at most.
+- *tt-zkml proves every network the device runs:* 21 of the 26 with 7-bit activations and 24 with 10 bits, up to 500 layers (86 s, 94 GiB) and 11.2 million parameters (138 s, 149 GiB, 10 bits). With 31 GiB it stopped at 150 layers and 2.2 million parameters.
+- *The same 32 inputs:* where both ran, tt-zkml proves them 6 to 13 times faster than LuminAIR, which runs out of memory from about 37 million multiply-adds on. Per input, tt-zkml's batch costs 7 to 21 times less than a LuminAIR proof of one input.
+- *One input, which is what the paper measures:* tt-zkml has no batch below 32. From about half a million parameters on, a single LuminAIR proof is finished sooner than tt-zkml's batch (1.79 s against 4.49 s) and with less memory, and LuminAIR proves all 26 networks that way (18 million parameters in 67 s and 122 GiB), where the range of tt-zkml is ended by the device, not by the prover.
+- *The forward pass* on the card takes 0.14 to 19 ms for 32 inputs, for every network the device accepts, including the one of 500 layers.
+- *Precision:* the error of the outputs is 2 to 12 % with 7-bit activations, 1 to 5 % with 10-bit activations, and 0.15 to 2.9 % with LuminAIR. Generated weights are the hard case (@limits). 10-bit activations cost up to 5 % more proving time.
 
 == Next to the six proof systems of the paper
 
@@ -277,16 +278,16 @@ The paper gives its results as charts of proving time and memory. The proving ti
 
 #v(2pt)
 - *LuminAIR, one input,* lies with the two fastest systems of the paper, Plonky2 and zkCNN, over the whole range, and well ahead of Groth16, Gemini, Halo2 and Winterfell.
-- *tt-zkml per input,* its batch of 32 divided by 32, is 10 to 30 times below Plonky2 and zkCNN on the networks it proves (716 ms against about 10 s at 2.2 million parameters).
+- *tt-zkml per input,* its batch of 32 divided by 32, is 10 to 30 times below Plonky2 and zkCNN on the networks it proves (587 ms against about 10 s at 2.2 million parameters).
 - *tt-zkml for one proof:* who needs one input still pays for 32. Then it is about level with Groth16 and Gemini, faster than Halo2, and 2 to 3 times slower than Plonky2, zkCNN and LuminAIR.
-- *Range:* Halo2, Plonky2 and zkCNN reach 18 million parameters and 350 to 500 layers in the paper, with 128 GB. Here, with 31 GiB, LuminAIR reaches 7.8 million parameters and 350 layers and tt-zkml 2.2 million parameters and 150 layers.
+- *Range:* Halo2, Plonky2 and zkCNN reach 18 million parameters and 350 to 500 layers in the paper, with 128 GB. Here, with 249 GiB, LuminAIR proves all 26 for one input, and tt-zkml everything the device runs: up to 4.1 million parameters (11.2 million with 10-bit activations) and 500 layers.
 
 *Proof size.* The paper does not measure it (nor verification); its only number is that Plonky2 gives proofs of about 70 kB after a step of recursion. Measured here on these suites: tt-zkml #modulus_proof_tt for 32 inputs, growing with the number of layers (every layer has its own components, each with its openings); LuminAIR #modulus_proof_luminair for one input. For orientation, from general knowledge and not from the paper: a Groth16 proof has a constant size of a few hundred bytes. So tt-zkml's proofs are by far the largest of these.
 
-#warn[*This is orientation, not a measurement.* The paper's machine is another (AMD EPYC 7R32 on AWS, 128 GB; here a Ryzen 7 7700X with 8 threads and 31 GiB). Its times leave out witness generation and pre-processing; tt-zkml's include rebuilding the witness. Its circuits have their own fixed-point scaling and each system its own security level; tt-zkml proves a network quantized to 8 bits at 118 queries. Its implementations are those of early 2023. And the weights differ: the paper's are not published.]
+#warn[*This is orientation, not a measurement.* The paper's machine is another (AMD EPYC 7R32 on AWS, 128 GB; here a Ryzen 7 9700X with 16 threads and 249 GiB). Its times leave out witness generation and pre-processing; tt-zkml's include rebuilding the witness. Its circuits have their own fixed-point scaling and each system its own security level; tt-zkml proves a network quantized to 8 bits at 118 queries. Its implementations are those of early 2023. And the weights differ: the paper's are not published.]
 
 #warn[*Limits of the operation that this suite found.*
-  - *Padding.* The paper's widths are not multiples of 32: 100 becomes 128 and 200 becomes 224, which is 43 % more multiply-adds in the depth suite. The networks with wide layers need a grid and are padded to 64, 128 or 256: the one of 4.1 million parameters is run with 224 million multiply-adds instead of the 139 million of a padding to 32, and that is what puts its proof beyond the memory.
+  - *Padding.* The paper's widths are not multiples of 32: 100 becomes 128 and 200 becomes 224, which is 43 % more multiply-adds in the depth suite. The networks with wide layers need a grid and are padded to 64, 128 or 256: the one of 4.1 million parameters is run with 224 million multiply-adds instead of the 139 million of a padding to 32: 39 s and 46 GiB.
   - *Networks the device refuses.* With 7-bit activations, those from 7.8 million parameters on: a grid takes at most 1024 inputs per layer at 7 bits, and their layers are wider. With both, the two largest (15 and 18 million parameters), whose layers do not fit the cores with any padding up to 512.
   - *The batch of 32.* It is what makes tt-zkml's proof of a large network 32 times the work the paper's question asks for.]
 
@@ -307,7 +308,7 @@ LuminAIR is the more general and the more precise framework. tt-zkml is the fast
 
 = Limits of this comparison <limits>
 
-- *One machine, one card.* The host was not idle at the start of the sweep (load average 5). The card had to be reset once (`tt-smi -r 0`): as it was found, every network with 10-bit activations on a grid of cores came back with a wrong output, which the prover refuses; after the reset all of them are right. The 7-bit runs were not affected (each of their proofs was verified); the 10-bit runs of @modulus are those after the reset. The three runs agree within a few percent for the proving times; the sub-millisecond verification times of LuminAIR as shipped scatter.
+- *One machine, one card.* The card was reset before the first suite; the load average was 2 at the start of the sweep. The three runs agree within a few percent for the proving times; the sub-millisecond verification times of LuminAIR as shipped scatter.
 - *Only fully connected layers with ReLU, and a softmax at the end.* No convolution and no other activation; a bias only in @zkb and @modulus.
 - *Random weights in sections 2 to 7 and in @modulus.* They make the outputs of a row similar in size, which is the hard case for "the same argmax" and the worst case for an 8-bit softmax (@softmax). Trained networks are in @mnist and @zkb: one dataset (MNIST), one training run per network.
 - *LuminAIR's range ended at the memory of this container*, see @memory.

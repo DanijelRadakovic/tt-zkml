@@ -8,7 +8,8 @@ export PATH=$HOME/.cargo/bin:$PATH TT_LOGGER_LEVEL=${TT_LOGGER_LEVEL:-error}
 BATCH=${BATCH:-32}
 WIDTHS=${WIDTHS:-"32 64"}
 DEPTHS=${DEPTHS:-"1 2 4 8 16 32 64 128 256 512 1000"}
-LUMINAIR_MACS=${LUMINAIR_MACS:-6500000}   # LuminAIR is tried up to this many multiply-adds (31 GiB of memory here)
+. common/limits.sh
+LUMINAIR_MACS=${LUMINAIR_MACS:-$((LUMINAIR_MAX_MACS * 13 / 16))}   # LuminAIR is tried up to this many multiply-adds (6.5 M with 31 GiB of memory)
 (cd tt-zkml-bench && cargo build --release) || exit 1
 (cd luminair-bench && cargo build --release) || exit 1
 OUT=results/depth_raw.txt
@@ -19,7 +20,7 @@ for w in $WIDTHS; do
         for act in relu softmax; do
             timeout 1800 tt-zkml-bench/target/release/tt-zkml-bench f32 "$BATCH" "$dims" "$act" 2>&1 | grep -a "^bench" >> "$OUT" || echo "failed tt-zkml $w x $d $act" >> "$OUT"
             if [ $((BATCH * w * w * d)) -le "$LUMINAIR_MACS" ]; then
-                (ulimit -v $((50 * 1024 * 1024)); timeout 1800 luminair-bench/target/release/luminair-bench matched "$BATCH" "$dims" "$act" 2>/dev/null | grep -a "^bench") >> "$OUT" || echo "failed LuminAIR $w x $d $act" >> "$OUT"
+                (ulimit -v "$LUMINAIR_MEM_KB"; timeout 1800 luminair-bench/target/release/luminair-bench matched "$BATCH" "$dims" "$act" 2>/dev/null | grep -a "^bench") >> "$OUT" || echo "failed LuminAIR $w x $d $act" >> "$OUT"
             fi
         done
     done

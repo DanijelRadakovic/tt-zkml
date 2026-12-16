@@ -15,7 +15,7 @@ REPS=${REPS:-3}
 BATCH=32
 SYSTEMS=${SYSTEMS:-"tt luminair"}
 # LuminAIR is not tried beyond this many multiply-adds: 6.3 M needed 29 GiB and 16.8 M did not fit 31 GiB (../README.md)
-LUMINAIR_MAX_MACS=${LUMINAIR_MAX_MACS:-8000000}
+. common/limits.sh   # LUMINAIR_MAX_MACS and LUMINAIR_MEM_KB, from the memory of this machine
 NETS=${NETS:-$(cut -d' ' -f2 modulus/architectures.txt)}
 (cd tt-zkml-bench && cargo build --release) || exit 1
 (cd luminair-bench && cargo build --release) || exit 1
@@ -64,7 +64,7 @@ for name in $NETS; do
             continue
         fi
         for _ in $(seq "$REPS"); do
-            line=$( (ulimit -v $((50 * 1024 * 1024)); timeout 3600 $L matched $b "$dims" bias 2>/dev/null | tag "$name" "$suite" "$params") )
+            line=$( (ulimit -v "$LUMINAIR_MEM_KB"; timeout 3600 $L matched $b "$dims" bias 2>/dev/null | tag "$name" "$suite" "$params") )
             if [ -n "$line" ]; then echo "$line" >> "$OUT"; else fail "$name" "LuminAIR" $b "prover: out of memory"; break; fi
         done
     done

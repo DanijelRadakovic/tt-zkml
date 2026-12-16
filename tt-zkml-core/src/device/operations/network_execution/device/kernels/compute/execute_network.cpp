@@ -118,7 +118,7 @@ ALWI void save_end(uint32_t slot, uint32_t tiles) {
 ALWI void run_layer(
     uint32_t l,
     uint32_t cb_in, uint32_t cb_next, uint32_t Kt, uint32_t Nt, bool relu, uint32_t lut_base, uint32_t lut_count, bool lut_fixed, bool softmax, bool last,
-    bool bias, uint32_t skip, uint32_t save) {
+    bool bias, uint32_t skip, uint32_t save, bool keeps_zero) {
 #ifdef PROFILE_KERNEL
     {  // profiling only: how long compute waits for the first tile of this layer's weights (the reader is behind)
         DeviceZoneScopedN("WAIT_W");
@@ -190,7 +190,7 @@ ALWI void run_layer(
             // bias or a skip connection: their sum can be larger, and with the integer requantizer for every layer the kernels of such a
             // network have one requantizer, not two (the text of the kernels and the arguments of the layers share one buffer).
             pack_requant_scaler_rt<true, true>(net::c_acc, net::c_scale_out);
-            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE))));
+            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE), keeps_zero)));
             if (HAS_SOFTMAX && softmax) {
                 requant_softmax_pass_rt<true>(net::c_acc, cb_out, Mt, Nt);
             } else if (relu) {
@@ -200,7 +200,7 @@ ALWI void run_layer(
             }
         } else {
             pack_requant_scaler_rt<false, true, ACT_MAG>(net::c_acc, net::c_scale_out);
-            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE))));
+            PACK((zkml::act::select(lut_base, lut_count, lut_fixed, softmax, softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE), keeps_zero)));
             if (HAS_SOFTMAX && softmax) {
                 requant_softmax_pass_rt<false, WIDE>(net::c_acc, cb_out, Mt, Nt);
             } else if (relu) {
@@ -253,6 +253,7 @@ void kernel_main() {
         const bool odd = (l & 1) != 0;
         run_layer(
             l, odd ? net::c_act_b : net::c_act_a, odd ? net::c_act_a : net::c_act_b, Kt, Nt, relu, lut_base, lut_count, lut_fixed, softmax, l + 1 == L,
-            EXTRAS && net::layer_arg_bias(w), EXTRAS ? net::layer_arg_skip(w) : net::skip_none, EXTRAS ? net::layer_arg_save(w) : 0);
+            EXTRAS && net::layer_arg_bias(w), EXTRAS ? net::layer_arg_skip(w) : net::skip_none, EXTRAS ? net::layer_arg_save(w) : 0,
+            net::layer_arg_keeps_zero(w));
     }
 }

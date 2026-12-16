@@ -59,6 +59,16 @@ fn chain_ref(k: i32) -> i64 {
 fn nominal_ref(k: i32, bits: u32, otherwise: i64) -> i64 {
     if k == 127 { bits as i64 } else { otherwise }
 }
+/// The exponent an all-zero tensor of activations counts as for the layer that reads it (2026-12-16), written again here: the bits
+/// of the activations, or, when the layer's bias does not fit at that scale, the largest exponent below them at which every
+/// `|RNE(b * 2^(z + kw))|` is below 2^23 (at most 64 below).
+fn zin_ref(bias: &[f32], kw: i32, bits: u32) -> i64 {
+    let mut z = bits as i64;
+    while z > bits as i64 - 64 && bias.iter().any(|&b| rne_ref(b, z + chain_ref(kw)).abs() >= 1 << 23) {
+        z -= 1;
+    }
+    z
+}
 
 /// `RNE(b * 2^k)` in f64 (exact: a float times a power of two; independent of `quantize_float_bits`).
 fn rne_ref(b: f32, k: i64) -> i64 {
@@ -70,7 +80,9 @@ fn rne_ref(b: f32, k: i64) -> i64 {
 fn check_against_definition(w: &NetworkWitness, what: &str) {
     let bits = w.specs[0].bits;
     let fixed = |a: &Activation| matches!(a, Activation::Sigmoid | Activation::Tanh | Activation::Softmax);
-    let mut e_in = nominal_ref(w.specs[0].kx, bits, w.specs[0].kx as i64);
+    let zins: Vec<i64> = w.specs.iter().enumerate().map(|(l, s)| zin_ref(&w.b_float[l], s.kw, bits)).collect();
+    assert_eq!(w.specs.iter().map(|s| s.zin as i64).collect::<Vec<_>>(), zins, "{what}: the exponents of all-zero input tensors");
+    let mut e_in = if w.specs[0].kx == 127 { zins[0] } else { w.specs[0].kx as i64 };
     let mut e_outs = vec![e_in]; // index 0: the input
     for (l, s) in w.specs.iter().enumerate() {
         let e_acc = e_in + chain_ref(s.kw);
@@ -100,7 +112,9 @@ fn check_against_definition(w: &NetworkWitness, what: &str) {
         assert_eq!(exponents(&w.specs)[l].0, e, "{what}: layer {l}: the exponent of the requantized values");
         let pre: Vec<i32> = acc.iter().map(|&a| activate(a, s)).collect();
         assert_eq!(w.out[l], s.act.apply_layer_bits(e, s.n, &pre, bits), "{what}: layer {l}: the output at the table of e = {e}");
-        e_in = if fixed(&s.act) { bits as i64 } else { e };
+        // (an all-zero tensor of activations has the exponent the next layer gives it; behind the last layer, the bits)
+        let zero = s.ko == 127 && !matches!(s.act, Activation::Sigmoid | Activation::Softmax);
+        e_in = if zero { zins.get(l + 1).copied().unwrap_or(bits as i64) } else if fixed(&s.act) { bits as i64 } else { e };
         assert_eq!(exponents(&w.specs)[l].1, e_in, "{what}: layer {l}: the exponent of the output");
         e_outs.push(e_in);
     }
@@ -204,7 +218,7 @@ fn every_other_exponent_is_refused(proof: &Proof, public: &PublicInputs, what: &
 /// `== 127` there).
 #[test]
 fn the_mark_has_one_spelling() {
-    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1) };
+    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1), zin: 7 };
     assert!(validate(&[spec(127, 127, 127)]).is_ok());
     assert!(validate_exponents(&[spec(127, 127, 127)]).is_ok());
     assert_eq!((acc_exponent(&[spec(127, 127, 127)], 0), skip_shift(&[spec(127, 127, 127)], 0), exponents(&[spec(127, 127, 127)])), (7, Some(0), vec![(7, 7)]));
@@ -217,7 +231,7 @@ fn the_mark_has_one_spelling() {
         assert!(validate(&[spec(ko, 5, 5)]).is_err(), "ko = {ko}");
     }
     for ko in 10..127 {
-        assert!(validate(&[LayerSpec { bits: 10, ..spec(ko, 5, 5) }]).is_err(), "wide ko = {ko}");
+        assert!(validate(&[LayerSpec { bits: 10, zin: 10, ..spec(ko, 5, 5) }]).is_err(), "wide ko = {ko}");
     }
     // 126 is a real exponent: it stays one in the chain (and, with the weights at 6, puts a bias out of its range: refused, no panic)
     assert_eq!(acc_exponent(&[spec(-3, 6, 126)], 0), 132);
@@ -621,4 +635,155 @@ fn a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding() {
     assert_eq!(skip_shift(&w.specs, 1), Some(-59));
     assert_eq!(w.acc[1], vec![0, 0], "0 @ w + RNE(a / 2^11) = 0");
     proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).unwrap();
+}
+
+/// 2026-12-16: an all-zero tensor of activations counts as the largest exponent, up to the bits of the activations, at which the bias
+/// of the layer that reads it fits. With the bits alone (the rule of the day before) a blank batch of a model with a large bias was
+/// refused where its ordinary batches ran: the case seen on the device, inputs up to 2 and a bias of 250.5 with 10-bit activations.
+/// Here that case and larger biases, on the first layer and behind an all-zero layer: each is proven, the bias is the rounding at the
+/// exponent the definition gives, the commitment of the model carries the exponents, and the verifier takes them from there.
+#[test]
+fn a_blank_batch_is_not_refused_for_a_large_bias() {
+    use Activation::*;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for (largest, kw_scale) in [(250.5f32, 1.0f32), (4000.0, 1.0), (1.0e6, 1.0), (3.0e9, 1.0), (250.5, 1.0 / 64.0), (0.75, 4096.0)] {
+            // a bias on the first layer; and only on the third, behind two layers that are all zero for a blank input
+            for (bias, acts) in [([true, false, false], [Relu, Tanh, None]), ([false, false, true], [Relu, Tanh, None]), ([true, true, true], [None, Gelu, None])] {
+                let what = format!("{bits} bits, bias up to {largest}, weights x {kw_scale}, bias on {bias:?}");
+                let mut net = Net::new(2, &[4, 4, 4, 3], &acts, &bias, &[NO, NO, NO], 91);
+                net.w.iter_mut().for_each(|w| w.iter_mut().for_each(|v| *v *= kw_scale));
+                net.b.iter_mut().filter(|b| !b.is_empty()).for_each(|b| {
+                    b.iter_mut().for_each(|v| *v *= largest);
+                    b[0] = -largest;
+                });
+                // the ordinary input of this model: up to 2 in magnitude
+                net.x.iter_mut().for_each(|v| *v *= 2.0);
+                let ordinary = net.witness(Dtype::F32, bits);
+                net.x.iter_mut().for_each(|v| *v = 0.0);
+                let w = proven(&net, Dtype::F32, bits, &what);
+                assert_eq!(w.specs[0].kx, 127, "{what}");
+                // the exponents are the model's: the same for the ordinary input (where they are not used), and in the commitment
+                let public = w.public_inputs();
+                let zins: Vec<i32> = w.specs.iter().map(|s| s.zin).collect();
+                assert_eq!((0..3).map(|l| public.model.zero_exponent(l)).collect::<Vec<_>>(), zins, "{what}: the commitment");
+                if let Ok(o) = &ordinary {
+                    assert_eq!(o.specs.iter().map(|s| s.zin).collect::<Vec<_>>(), zins, "{what}: the exponents do not depend on the input");
+                    assert_eq!(o.public_inputs().model.id(), public.model.id(), "{what}: one model, one commitment");
+                }
+                // a bias at the bits of the activations would not fit: the exponent is lower exactly then
+                for l in (0..3).filter(|&l| bias[l]) {
+                    let fits = |z: i64| net.b[l].iter().all(|&b| rne_ref(b, z + chain_ref(w.specs[l].kw)).abs() < 1 << 23);
+                    let z = zins[l] as i64;
+                    assert!(fits(z), "{what}: layer {l}");
+                    assert!(z == bits as i64 || !fits(z + 1), "{what}: layer {l}: {z} is not the largest exponent");
+                }
+                // the statement is like any other: another output, and another exponent of the zero tensors, are refused
+                let proof = prove_witness(&w).unwrap();
+                let mut forged = proof.clone();
+                forged.output[0] += 1;
+                assert!(proof::verify(&forged, &public).is_err(), "{what}: a forged output verifies");
+                for l in 0..3 {
+                    for dz in [-1, 1] {
+                        let mut other = proof.clone();
+                        other.specs[l].zin += dz;
+                        assert!(proof::verify(&other, &public).is_err(), "{what}: the exponent of layer {l} moved by {dz} verifies");
+                        // a prover that works with another exponent has no proof for this model either
+                        let mut liar = w.clone();
+                        liar.specs[l].zin += dz;
+                        if let Ok(p) = prove_unchecked(&liar) {
+                            assert!(proof::verify(&p, &public).is_err(), "SOUNDNESS: {what}: a proof with the exponent of layer {l} moved by {dz} verifies");
+                        }
+                    }
+                }
+                // and a commitment with other exponents is another model: another id, and the honest proof is not a proof of it
+                let mut other_model = public.clone();
+                other_model.model.zero_exponents = zins.iter().map(|z| z - 1).collect();
+                assert_ne!(other_model.model.id(), public.model.id(), "{what}");
+                assert!(proof::verify(&proof, &other_model).is_err(), "{what}: verified against a commitment with other exponents");
+                let json = public.model.to_json();
+                assert_eq!(ModelCommitment::from_json(&json).unwrap().id(), public.model.id(), "{what}: the commitment through JSON");
+                assert_eq!(json.contains("zero_exponents"), zins.iter().any(|&z| z != bits as i32), "{what}: written only when it says something");
+            }
+        }
+    }
+}
+
+
+/// Zero accumulators under a sigmoid or a softmax do NOT give an all-zero tensor (sigmoid(0) is a half, a softmax of zeros is
+/// uniform): the next layer reads values at the fixed exponent, the bits of the activations, like after any other input. So a bias
+/// of the next layer that does not fit at that exponent is refused there, although the layer's own exponent of a zero input tensor
+/// (`zin`, which the commitment carries) is lower and would hold it. After a tanh or a ReLU, which keep the zero, it is used.
+/// (Found by the mutation run of 2026-12-16: no test told the two apart.)
+#[test]
+fn zero_accumulators_under_a_sigmoid_or_a_softmax_are_not_a_zero_tensor() {
+    use Activation::*;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        for (act, keeps_zero) in [(Sigmoid, false), (Softmax, false), (Tanh, true), (Relu, true), (None, true), (Gelu, true)] {
+            let what = format!("{bits} bits, {act:?}");
+            let mut net = Net::new(2, &[4, 4, 3], &[act, None], &[false, true], &[NO, NO], 95);
+            net.b[1] = vec![4000.0, -3000.0, 2500.0]; // too large at the bits of the activations
+            net.x.iter_mut().for_each(|v| *v = 0.0);
+            let w = net.witness(Dtype::F32, bits);
+            if keeps_zero {
+                let w = w.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(w.specs[0].ko == 127 && (w.specs[1].zin as u32) < bits, "{what}");
+                assert_eq!(acc_exponent(&w.specs, 1), w.specs[1].zin as i64 + w.specs[1].kw as i64, "{what}: the layer's exponent of a zero input");
+                proven(&net, Dtype::F32, bits, &what);
+            } else {
+                let e = w.err().unwrap_or_else(|| panic!("{what}: a bias that does not fit behind non-zero activations has a witness")).to_string();
+                assert!(e.contains("bias"), "{what}: {e}");
+                // with a bias that fits at the bits of the activations the same network is proven, at that exponent
+                net.b[1] = vec![0.5, -0.25, 0.125];
+                let w = proven(&net, Dtype::F32, bits, &what);
+                assert_eq!(acc_exponent(&w.specs, 1), bits as i64 + w.specs[1].kw as i64, "{what}");
+                assert!(w.out[0].iter().all(|&v| v != 0), "{what}: the activations are not zero");
+                // and the chain of a statement does not take the next layer's exponent of a ZERO input for them, whatever it is
+                // (here: a statement in which layer 1 has a lower one, as a model with a large bias there would)
+                let mut lower = w.specs.clone();
+                lower[1].bias = true;
+                lower[1].zin = bits as i32 - 5;
+                assert_eq!(lower[0].ko, 127, "{what}: the accumulators of layer 0 are zero");
+                assert_eq!(exponents(&lower)[0].1, bits as i64, "{what}: the exponent of the activations after layer 0");
+                assert_eq!(acc_exponent(&lower, 1), bits as i64 + lower[1].kw as i64, "{what}: the exponent of the accumulator of layer 1");
+            }
+        }
+    }
+}
+
+/// The exponent of an all-zero input tensor has a range: at most the bits of the activations, at most 64 below them, and exactly
+/// the bits for a layer without a bias. A commitment with a value outside it (a statement with the same value agrees with it) is
+/// not a model a proof can be about: without the range, a layer without a bias could be given any exponent for a blank input, and
+/// with it any shift of a skip connection that adds a source that is not zero.
+#[test]
+fn an_exponent_of_a_zero_tensor_outside_its_range_is_refused() {
+    use Activation::*;
+    for bits in [BITS_NARROW, BITS_WIDE] {
+        let mut net = Net::new(2, &[4, 4, 3], &[Relu, None], &[true, false], &[NO, NO], 96);
+        net.x.iter_mut().for_each(|v| *v = 0.0);
+        let w = proven(&net, Dtype::F32, bits, "blank input");
+        let public = w.public_inputs();
+        let proof = prove_witness(&w).unwrap();
+        assert!(public.model.zero_exponents.is_empty(), "the default everywhere");
+        let b = bits as i32;
+        // (layer, the exponent): above the bits; too far below; a layer without a bias with another exponent than the bits
+        for (l, z) in [(0usize, b + 1), (0, b - 65), (0, i32::MIN), (0, i32::MAX), (1, b - 1), (1, b + 1), (1, 0)] {
+            let mut model = public.clone();
+            model.model.zero_exponents = vec![b, b];
+            model.model.zero_exponents[l] = z;
+            let mut stated = proof.clone();
+            stated.specs[l].zin = z;
+            assert!(proof::verify(&stated, &model).is_err(), "{bits} bits: layer {l} with the exponent {z} verifies");
+            let mut liar = w.clone();
+            liar.specs[l].zin = z;
+            assert!(liar.check().is_err(), "{bits} bits: a witness with layer {l} at {z} passes its check");
+            if let Ok(Ok(p)) = catch_unwind(AssertUnwindSafe(|| prove_unchecked(&liar))) {
+                assert!(proof::verify(&p, &model).is_err(), "SOUNDNESS: {bits} bits: a proof with layer {l} at the exponent {z} verifies");
+            }
+        }
+        // control: inside the range, for the layer with a bias, the commitment and the statement agree and it is another model
+        let mut model = public.clone();
+        model.model.zero_exponents = vec![b - 3, b];
+        assert_ne!(model.model.id(), public.model.id());
+        assert!(proof::verify(&proof, &model).is_err(), "the honest proof is not about the other model");
+    }
 }

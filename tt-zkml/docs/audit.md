@@ -1290,10 +1290,18 @@ independent review.
   operations, on the whole grid): `tests/proof.rs`, `tests/abi.rs`, `tests/r11_device.rs` (694 runs, 645 proved, 49 refused, no
   finding), and the C++ suites `test_execute_network` (52), `test_execute_layer` (12), `test_pot_quantize_per_tensor` (9),
   `test_pot_quant_m31` (4), `test_model_api` (5), `test_sequential` (4), `test_l1_check` (10).
-* **What is left.** No test of this repository sets the bits before a run (the reproduction needs ttnn; the scripts are not in the
-  repository), so a later change that drops the call would not be caught. Other registers that tt-metal leaves behind and these
-  kernels do not set were not searched for: this one was found because it showed. And it is a tt-metal behaviour worth reporting
-  upstream: an untilize changes the results of an unrelated later program on the same card.
+* **A test of the repository** (2026-12-16): `TheDestRemapOfAnEarlierProgram` in `test_execute_network.cpp` sets the two bits on
+  every worker core itself, with a kernel of one line (`tests/.../kernels/leave_dest_remap.cpp`), and then runs 10-bit networks on
+  one core and on grids, with a table activation and a softmax, and a 7-bit one. With the call in `hw_startup.hpp` taken out it
+  fails (1257, 1278, 6653 and 20789 wrong values in the four 10-bit runs, none in the 7-bit one); with it, it passes.
+* **Other state an earlier program leaves** (2026-12-16): not searched register by register, but run against: after the whole mix
+  of ttnn operations of the reproduction (112 operations: element-wise, binary, matmul, softmax and reductions, convolution and
+  pooling, integer types, data movement) on the card, without a reset, every device suite passes: the C++ suites (53, 12, 9, 4, 5,
+  4 tests) and `tests/proof.rs`, `tests/abi.rs`, `tests/r11_device.rs` (694 runs, 663 proved, 31 refused, no mismatch). So nothing
+  else that those operations leave shows in what the suites cover. A register that none of them touches is not excluded.
+* **What is left.** It is a tt-metal behaviour worth reporting upstream: an untilize changes the results of an unrelated later
+  program on the same card (`pack_untilize_init` calls `llk_math_reconfig_remap(true)`, and neither `pack_untilize_uninit` nor a
+  kernel start calls it with `false`). Not reported from here.
 
 ## 24. The range of a bias, and larger requantization shifts
 
@@ -1360,9 +1368,12 @@ exponent comes from integer code); only the host's limit moved (`max_requant_shi
   runs that moved were refused for their requantization shift). The C++ suites `test_execute_network` (52), `test_model_api` (5),
   `test_execute_layer` (12). And the whole Rust suite.
 
-Not done: the benchmarks were not measured again (a layer at a large shift has three more columns per row; no other proof
-changed), and the 7-bit shift 22 was not reached on the device (it needs a layer of 8192 inputs, which does not fit one core:
-proven from the simulation only).
+The 7-bit shift 22 cannot be reached on this device (checked 2026-12-16): it needs every term at its largest, and so a layer of
+8192 inputs (`127 * 2^20 + 127 * 127 * K + 2^23 > 127 * 2^21` only from K = 7750 on). Such a layer needs 1.87 MB of the L1 of one
+core in bf16 (2.92 MB in fp32) and 1.46 MB are free; a grid takes at most 1024 inputs per layer with 7 bits. The largest layer
+that runs has 4096 inputs, with which the accumulator stays below `127 * 2^21`. So on the device the 7-bit requantizer is
+exercised up to the shift 21 and the 10-bit one up to its largest, 20; the shift 22 is proven from the simulation, and the
+device's integer code for it is the one of every other shift (a left shift by `24 - s` bits, 2 here).
 
 
 ## 25. An all-zero tensor of activations has a nominal exponent
@@ -1405,3 +1416,66 @@ or gives it the 7-bit exponent with 10-bit activations. All 14 are caught: the s
 device (and four of them also end to end on the card), the eight of the C++ sides end to end on the card, six of them also by the
 kernel test against the C++ reference. (The two mutations of the host's check alone are seen only end to end: the kernel test
 compares the device with the reference, not with the host's check.)
+
+## 26. A blank batch is not refused for its bias: the exponent of an all-zero tensor is the model's
+
+2026-12-16. Changes the rule of section 25 where it was too tight. No independent review.
+
+**The problem** (section 25, "what it costs"): an all-zero tensor of activations counted as the bits of the activations, which is
+right for inputs of the range `[-1, 1)`. A model with larger inputs, or with a large bias, could be refused for a blank batch where
+its ordinary batches ran, because the bias did not fit (`|b_q| < 2^23`) at that finer scale. Seen on the device: inputs up to 2, a
+bias of 250.5, 10-bit activations.
+
+**The rule now.** An all-zero tensor of activations counts, for the layer that reads it, as `zero_input_exponent` of that layer:
+the bits of the activations, or, when the layer's bias would not fit there, the largest exponent below them at which it does (at
+most 64 below; a bias that does not fit there is refused, as any bias that is too large). The largest magnitude of the bias decides
+(the rounding is monotonic). Everything else is as in section 25: the input of the network and the results of a layer with zero
+accumulators under an activation that keeps a zero are such tensors, all-zero weights count as 0.
+
+**Who knows the value.** It depends on the bias and on the exponent of the weights of the layer, so on the model alone, not on the
+execution. But a verifier has neither. So:
+
+* **The commitment of the model carries it** (`ModelCommitment::zero_exponents`, one per layer; left out, and then not part of the
+  identifier, when every layer has the default, so the commitments of models without large biases are what they were). The
+  statement of a proof has it per layer (`LayerSpec::zin`), and the verifier refuses a statement whose values are not the
+  commitment's. A prover chooses nothing.
+* **What a wrong value in a commitment would mean.** The committer could write another exponent (in its range) than the rule gives.
+  That is not a forgery: for a tensor of zeros every exponent is a true one, and the commitment then defines a model that
+  quantizes its bias more coarsely for blank batches, the same for every proof against it. An honest prover (whose device follows
+  the rule) has no proof against such a commitment. It is the model owner who commits, as for the weights.
+* **The device does not compute it** (on a grid a core has only its columns of the bias, and a further run-time argument per layer
+  would cost depth: the arguments share a buffer with the kernel text). The host computes it when the parameters are loaded and
+  writes `2^z` into the second row of the tile row of the bias (every element), where the pack RISC-V of every core reads it when
+  the tensor it has just seen was marked all zero (`quantize_bias`, `State::in_zero`). A layer without a bias has the bits.
+
+**Where.** `spec.rs` (`zero_input_exponent`, `input_exponent`, `exponents`, `LayerSpec::zin` and its range in `validate`),
+`witness.rs` (the simulation, and the witness of a device run), `proof.rs` (the commitment, its identifier, the verifier's
+comparison); `network_layout.hpp` (`zero_input_exponent`, for the host and the reference of the C++ tests), `model.cpp`
+(`load_parameters` computes and writes it, `finish_into` checks a run with it), `act_lut.hpp` (`note_input`, `select`,
+`quantize_bias`), `execute_network.hpp` (the contract of the bias tile row: row 0 the bias, row 1 the exponent).
+
+**Tests.**
+
+* `r10_zero.rs`: the chain written again from the definition, now with the rule above (`zin_ref`, in f64, not the library's
+  integer code), and `a_blank_batch_is_not_refused_for_a_large_bias`: biases of 250.5 to 3 * 10^9 and weights of three scales, on
+  the first layer and behind two all-zero layers, 7 and 10 bits. Each is proven; the exponent is the largest at which the bias
+  fits; it does not depend on the input; the commitment has it; a proof whose statement has another exponent, a prover that works
+  with another one, and a commitment with other exponents (another identifier) are refused.
+* On the device (a Blackhole p300c): `test_execute_network` has blank inputs with biases up to 4000, 10^6 and 10^9 (one core, a
+  grid, bf16, behind all-zero layers) against the C++ reference; `tests/proof.rs` proves blank batches with the biases times 4000
+  and times 10^6 end to end. The C++ suites (52, 5, 12, 4 tests), the whole Rust suite; `tests/r11_device.rs`: 694 runs, 663 proved
+  and verified, 31 refused, no mismatch (the blank batch that section 25 saw refused is proven again, with the exponent 9).
+* `docs/mutation_r16.py` (results in `mutation_r16.txt`): 22 mutations of the rule, of the places that use it, carry it and check
+  it, on both sides. 21 are caught (13 of the proofs' side by the Rust tests, 8 of the C++ sides on the card). One is not, and
+  changes nothing in a supported run: the kernel marking zero accumulators under a sigmoid or a softmax as an all-zero tensor. The
+  next layer's bias then would be quantized at the layer's own exponent of a zero input, which differs from the right one only
+  when the bias does not fit at the right one, and such a run the host refuses anyway. The first run of the script had three more
+  uncaught, each a gap of the tests, closed since: the same condition in the proofs' chain (now
+  `zero_accumulators_under_a_sigmoid_or_a_softmax_are_not_a_zero_tensor`), the range of the exponent in a statement
+  (`an_exponent_of_a_zero_tensor_outside_its_range_is_refused`), and the host taking the exponent of bf16 weights from the floats
+  as given (a device case in `tests/proof.rs`, with a weight at the boundary of its exponent).
+
+**The benchmarks** (`benchmarks/`) were all measured again on 2026-12-16, after the changes of sections 23 to 26, on the machine of
+that day (a Ryzen 7 9700X, 249 GiB, a Blackhole p300c: another one than before, so the numbers are not comparable with the earlier
+ones). With that memory tt-zkml proves every network of the Modulus suites that the device runs (up to 500 layers and, with 10-bit
+activations, 11.2 million parameters).

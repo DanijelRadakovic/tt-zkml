@@ -125,7 +125,9 @@ impl Net {
         let absmax = |v: &[f32]| effective(v, self.model.dtype).iter().fold(0.0f32, |a, x| a.max(x.abs()));
         let kx = pot_exponent_for(absmax(&self.input), (1 << self.model.activation_bits) - 1);
         let kw = pot_exponent_for(absmax(&self.model.weights[0]), 127);
-        spec::input_exponent(kx, self.model.activation_bits) + spec::chain_exponent(kw)
+        // (an all-zero input counts as the exponent layer 0 gives it: from its bias and the exponent of its weights)
+        let e_in = if kx >= 127 { spec::zero_input_exponent(&effective(self.model.bias(0), self.model.dtype), kw, self.model.activation_bits) as i64 } else { kx as i64 };
+        e_in + spec::chain_exponent(kw)
     }
 }
 
@@ -419,18 +421,14 @@ fn edge_cases(device: &Device, st: &mut Stats) {
                     "zero input" => net.input.iter_mut().for_each(|v| *v = 0.0),
                     _ => {}
                 }
-                // An all-zero input has the nominal exponent of an input of the range [-1, 1) (2026-12-15): with 10-bit activations
-                // that is 10, where the ordinary input of this case (largest value 2) has 9, so the largest biases here (250.5) are
-                // one bit too large for the blank batch: the host refuses it, as the simulation says. With 7 bits they fit.
+                // (An all-zero input counts as the largest exponent, up to the bits of the activations, at which the bias fits
+                // (2026-12-16). For one day it counted as the bits alone, and the blank batch of this case, whose largest bias is
+                // 250.5, was refused with 10-bit activations: its ordinary input, up to 2, has the exponent 9, a blank one had 10.)
                 if variant == "zero input" {
-                    assert_eq!(net.simulate().is_ok(), bits == 7, "the blank batch: {bits} bits");
-                    let out = case(device, st, &net, &both, Expect::Simulation);
-                    if bits == 10 {
-                        assert!(out.iter().all(|o| matches!(o, Outcome::HostRefused(m) if m.contains("bias of layer 0 is too large"))), "{out:?}");
-                    }
-                } else {
-                    case(device, st, &net, &both, Expect::Proved);
+                    let w = net.simulate().unwrap();
+                    assert_eq!(w.specs[0].zin, if bits == 10 { 9 } else { 7 }, "the exponent of the blank batch: {bits} bits");
                 }
+                case(device, st, &net, &both, Expect::Proved);
             }
         }
     }

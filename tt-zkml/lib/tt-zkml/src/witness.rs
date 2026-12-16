@@ -263,7 +263,9 @@ impl NetworkWitness {
         let (mut q_w, mut acc, mut pre, mut out): (Vec<Vec<i32>>, Vec<Vec<i32>>, Vec<Vec<i32>>, Vec<Vec<i32>>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut b_float, mut b_q) = (Vec::new(), Vec::new());
         let mut cur = q_x0.clone();
-        let mut e_in = spec::input_exponent(kx, bits);
+        // the exponent of the activations layer l reads, and whether they are an all-zero tensor (the exponent is then the one the
+        // layer gives it: `zero_input_exponent`)
+        let (mut e_in, mut zero) = (kx as i64, kx >= 127);
         for l in 0..dims.len() - 1 {
             let (k, n) = (dims[l], dims[l + 1]);
             let kw = pot_exponent(absmax(&w_float[l]));
@@ -271,8 +273,12 @@ impl NetworkWitness {
             // the bias at the exponent of the accumulator, and the skip connection (the exponent of the layer itself is not known yet: the
             // spec has a placeholder until the accumulator is)
             let bf = effective(biases.get(l).map_or(&[][..], |b| b.as_slice()), dtype);
+            let zin = spec::zero_input_exponent(&bf, kw, bits);
+            if zero {
+                e_in = zin as i64;
+            }
             let bq = quantize_bias(&bf, e_in + spec::chain_exponent(kw), l)?;
-            specs.push(LayerSpec { m, k, n, act: acts[l], ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: skips.get(l).copied().flatten() });
+            specs.push(LayerSpec { m, k, n, act: acts[l], ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: skips.get(l).copied().flatten(), zin });
             // (only where the new terms need it: the simulation of a plain layer has never validated its shape)
             if specs[l].bias || specs[l].skip_from.is_some() {
                 spec::validate(&specs)?;
@@ -287,6 +293,7 @@ impl NetworkWitness {
             let r: Vec<i32> = a.iter().map(|&v| activate(v, &spec)).collect();
             let e = spec::layer_exponent(e_in, spec.kw, spec.ko, spec.bits);
             cur = apply_activation(&spec, e, &r);
+            zero = spec.ko >= 127 && !matches!(spec.act, Activation::Sigmoid | Activation::Softmax);
             e_in = spec.act.output_exponent_bits(e, spec.bits);
             specs.push(spec);
             q_w.push(qw);
@@ -339,6 +346,8 @@ impl NetworkWitness {
                 bits,
                 bias: layer.bias,
                 skip_from: layer.skip_from,
+                // (from the model alone, as the commitment has it: the bias and the exponent of the weights as the device has them)
+                zin: spec::zero_input_exponent(&effective(model.bias(l), model.dtype), spec::pot_exponent(effective(&model.weights[l], model.dtype).iter().fold(0.0f32, |a, v| a.max(v.abs()))), bits),
             };
             if layer.bias != !model.bias(l).is_empty() || (layer.bias && model.bias(l).len() != layer.out_features as usize) {
                 return Err(WitnessError::Size { what: format!("bias[{l}]"), expected: if layer.bias { layer.out_features as usize } else { 0 }, found: model.bias(l).len() });
@@ -522,7 +531,7 @@ pub(crate) mod tests {
         let mut forged = w.clone();
         forged.specs[0].n = 2000; // more features than a softmax may have (the shapes no longer chain either)
         assert!(forged.check().is_err());
-        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None };
+        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
         assert!(wide.validate(0).is_err());
         assert!(LayerSpec { n: 1024, ..wide }.validate(0).is_ok());
     }

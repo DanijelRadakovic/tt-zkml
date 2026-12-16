@@ -94,11 +94,12 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range
   [-1, 1): it counts as the scale 2^7 with 7-bit activations and 2^10 with 10 bits. The same holds for a layer whose results are all
   zero. All-zero weights add nothing to the scale.
-  - What that means for a model whose ordinary inputs are in [-1, 1): a blank batch gives the first layer's bias the same precision
-    as any other batch.
-  - What it means for a model fed much larger inputs (for example pixels 0..255): a blank batch gets a finer scale than its ordinary
-    batches have, so a first-layer bias that fits for them can be too large for a blank one (`|b_q| < 2^23` at that scale). Such
-    a run is refused with a message. Normalizing the inputs avoids it.
+  - If the bias of the layer that reads such a tensor would be too large at that scale (`|b_q| < 2^23`), the tensor counts as the
+    largest scale below it at which the bias fits. So a blank batch is not refused for a bias that runs with ordinary batches: a
+    model fed inputs up to 255, or with biases in the thousands, proves a blank batch like any other, with the bias at the best
+    precision the limit allows.
+  - That scale depends on the model only (the bias and the scale of the weights of the layer). The commitment of a model carries
+    it (`zero_exponents`, written only where it differs from the default), and a verifier takes it from there.
   - Only a batch that is zero as a whole is concerned: a blank image among others in a batch changes nothing.
 
 ### Rust library

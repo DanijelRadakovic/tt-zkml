@@ -141,19 +141,6 @@ constexpr int32_t skip_round(int32_t a, uint32_t s) {
 /// The same rule on the device (`act_lut.hpp`), on the host (`Model::finish_into`) and in the proofs (`spec.rs`, `chain_exponent`).
 constexpr int32_t zero_tensor_exponent = 127;
 constexpr int32_t chain_exponent(int32_t k) { return k >= zero_tensor_exponent ? 0 : k; }
-/// The INPUT of a network that is all zero counts as a nominal exponent instead: the bits of the activations (7, or 10), the exponent
-/// of an input whose largest magnitude is in [1/2, 1). A batch of zeros is then treated like an ordinary input of the range [-1, 1):
-/// the bias of the first layer is quantized as finely as for one (counted as 0, until 2026-12-15, a small bias under large weights
-/// came out as 0). `input_exponent` of spec.rs; the same four places.
-constexpr int32_t input_exponent(int32_t kx, uint32_t activation_bits) {
-    return kx >= zero_tensor_exponent ? static_cast<int32_t>(activation_bits) : kx;
-}
-/// The exponent of the requantized values of a layer whose accumulator has the exponent `e_acc` (`e_in + kw`): `e_acc + ko`, or, when
-/// its accumulators are all zero (`ko` is the mark), the same nominal exponent: they are an all-zero tensor of activations too.
-/// `layer_exponent` of spec.rs.
-constexpr int64_t layer_exponent(int64_t e_acc, int32_t ko, uint32_t activation_bits) {
-    return ko >= zero_tensor_exponent ? static_cast<int64_t>(activation_bits) : e_acc + ko;
-}
 /// The largest right shift of a requantization that the proofs support (`MAX_SHIFT`, `MAX_SHIFT_WIDE` of spec.rs): the scaler of a
 /// layer's output is at least `2^-22` (`2^-20` with 10-bit activations). That is what the largest accumulator of a layer with a bias
 /// and a skip connection needs: with 7 bits `127 * 2^20 + 127 * 127 * 8192 + 2^23 <= 127 * 2^22`, every supported layer; with 10 bits
@@ -181,8 +168,39 @@ constexpr int32_t quantize_float_bits(uint32_t bits, int32_t k) {
     }
     return (bits >> 31) ? -static_cast<int32_t>(q) : static_cast<int32_t>(q);
 }
+/// An all-zero tensor of ACTIVATIONS (the input of the network; the results of a layer whose accumulators are all zero, under an
+/// activation that keeps a zero: every one but the sigmoid and the softmax) has no scale either, and the layer that reads it needs
+/// one for its bias. It counts as `zero_input_exponent` of that layer: the bits of the activations (7, or 10), the exponent of an
+/// input whose largest magnitude is in [1/2, 1), or, when the bias of the layer would not fit at that scale (`|b_q| < 2^23`), the
+/// largest exponent below it at which it does. So a batch of zeros is treated like an ordinary input of the range [-1, 1), and is
+/// never refused for its bias where a coarser scale would do (2026-12-16; it counted as 0 until 2026-12-15, then as the bits alone).
+/// The value depends on the model only (the bias and the exponent of the weights of the layer). The device does not compute it: the
+/// host writes `2^z` into row 1 of the tile row of the bias (every element; row 0 is the bias), where the pack RISC-V of every core
+/// reads it. `zero_input_exponent` of spec.rs; the proofs have it in the commitment of the model.
+constexpr int32_t zero_exponent_span = 64;  // (at most this far below the bits: a bias that does not fit there is refused)
+/// `max_bias_bits`: the float bits of the bias of the largest magnitude, the sign cleared (as the device reads it: bf16 rounded).
+/// `kw_chain`: the exponent of the layer's weights in the chain (`chain_exponent`).
+constexpr int32_t zero_input_exponent(bool bias, uint32_t max_bias_bits, int32_t kw_chain, uint32_t activation_bits) {
+    int32_t z = static_cast<int32_t>(activation_bits);
+    if (!bias) {
+        return z;
+    }
+    const int32_t z_min = z - zero_exponent_span;
+    while (z > z_min && quantize_float_bits(max_bias_bits & 0x7fffffffu, z + kw_chain) >= (int32_t{1} << bias_magnitude_bits)) {
+        z--;
+    }
+    return z;
+}
+/// The exponent of the requantized values of a layer whose accumulator has the exponent `e_acc` (`e_in + kw`): `e_acc + ko`, or, when
+/// its accumulators are all zero (`ko` is the mark), the bits of the activations (it selects the table of a table activation, and
+/// every table has the same entry for 0). Whether the results are an all-zero tensor: `keeps_zero`.
+constexpr int64_t layer_exponent(int64_t e_acc, int32_t ko, uint32_t activation_bits) {
+    return ko >= zero_tensor_exponent ? static_cast<int64_t>(activation_bits) : e_acc + ko;
+}
 constexpr bool layer_arg_relu(uint32_t w) { return layer_arg_activation(w) == act_relu; }
 constexpr bool layer_arg_softmax(uint32_t w) { return layer_arg_activation(w) == act_softmax; }
+/// The activation of the layer maps 0 to 0: zero accumulators give an all-zero tensor (not after a sigmoid or a softmax).
+constexpr bool layer_arg_keeps_zero(uint32_t w) { return layer_arg_activation(w) != act_sigmoid && layer_arg_activation(w) != act_softmax; }
 /// The output of the layer's table activation has the fixed exponent 7.
 constexpr bool layer_arg_fixed(uint32_t w) {
     return layer_arg_activation(w) == act_sigmoid || layer_arg_activation(w) == act_tanh || layer_arg_activation(w) == act_softmax;

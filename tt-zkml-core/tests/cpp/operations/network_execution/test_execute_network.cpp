@@ -23,10 +23,13 @@
 #include <tuple>
 #include <vector>
 
+#include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <ttnn/device.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/types.hpp>
+
+#include "common/kernel_path.hpp"
 
 #include "common/activation.hpp"
 #include "common/pot_reference.hpp"
@@ -66,7 +69,8 @@ NetModel host_model(
     const int32_t kx = zkml::reference::pot_k(zkml::reference::absmax(x), 8);
     // (in the chain of exponents an all-zero tensor, whose scaler is 2^127, counts as 0: zkml::network::chain_exponent)
     const auto chain = [](int32_t k) { return static_cast<int64_t>(zkml::network::chain_exponent(k)); };
-    int64_t e = zkml::network::input_exponent(kx, 7);  // the exponent of the activations (an all-zero input: the nominal one)
+    // the exponent of the activations (an all-zero input of a layer without a bias: the bits of the activations)
+    int64_t e = kx >= zkml::network::zero_tensor_exponent ? 7 : kx;
     net.scaler_x = std::ldexp(1.0f, kx);
     std::vector<int32_t> qx = zkml::reference::pot_quantize(x, kx, 8);
     uint32_t K = K0;
@@ -440,6 +444,19 @@ struct NetExtras {
     /// set if a skip connection of the run has a negative shift (its added values are rounded)
     bool* rounded = nullptr;
 };
+// The exponent an all-zero tensor of activations counts as for the layer that reads it (zkml::network::zero_input_exponent), from the
+// layer's bias (empty: none) and weights as the device has them.
+static int32_t zero_exponent_of(const std::vector<float>& bias, const std::vector<float>& weights, uint32_t bits) {
+    uint32_t max_bias = 0;
+    for (const float b : bias) {
+        uint32_t v;
+        std::memcpy(&v, &b, 4);
+        max_bias = std::max(max_bias, v & 0x7FFFFFFFu);
+    }
+    const int32_t kw = zkml::reference::pot_k(zkml::reference::absmax(weights), 8);
+    return zkml::network::zero_input_exponent(!bias.empty(), max_bias, zkml::network::chain_exponent(kw), bits);
+}
+
 static size_t run_net(
     uint32_t bits, MeshDevice* dev, DataType dtype, uint32_t M, uint32_t K0, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
     float lo = -1.f, float hi = 1.f, std::optional<zkml::prim::NetworkGrid> grid = std::nullopt, const std::vector<float>& slopes = {}, const NetExtras& extras = {});
@@ -476,11 +493,13 @@ static size_t run_net(
             ws.back() = fmt(ws.back());
         }
         if (has_bias(l)) {
-            // [K + 32, N]: the weights, the bias, and 31 rows the operation must not read
+            // [K + 32, N]: the weights, the bias, a row of 2^z (z: the exponent an all-zero input of the layer counts as), and 30 rows
+            // the operation must not read
             biases[l] = fmt(uniform(Ns[l], seed + 1000 + static_cast<uint32_t>(l), -extras.bias_range, extras.bias_range));
             std::vector<float> with = ws.back();
             with.insert(with.end(), biases[l].begin(), biases[l].end());
-            const auto junk = fmt(uniform(31 * static_cast<size_t>(Ns[l]), seed + 2000 + static_cast<uint32_t>(l), -100.f, 100.f));
+            with.insert(with.end(), Ns[l], std::ldexp(1.0f, zero_exponent_of(biases[l], ws.back(), bits)));
+            const auto junk = fmt(uniform(30 * static_cast<size_t>(Ns[l]), seed + 2000 + static_cast<uint32_t>(l), -100.f, 100.f));
             with.insert(with.end(), junk.begin(), junk.end());
             tws.push_back(to_dev(with, K + 32, Ns[l]));
         } else {
@@ -501,8 +520,10 @@ static size_t run_net(
     std::vector<int32_t> q = zkml::reference::pot_quantize(x, kx, bits + 1);
     // (in the chain of exponents an all-zero tensor, whose scaler is 2^127, counts as 0: zkml::network::chain_exponent)
     const auto chain = [](int32_t k) { return static_cast<int64_t>(zkml::network::chain_exponent(k)); };
-    // (an all-zero INPUT counts as the nominal exponent of an input in [-1, 1): zkml::network::input_exponent)
-    int64_t e = zkml::network::input_exponent(kx, bits);  // the exponent of the activations: selects the table of a table activation
+    // the exponent of the activations: selects the table of a table activation. An all-zero tensor of activations has the exponent the
+    // layer that reads it gives it (zkml::network::zero_input_exponent: from its bias and the exponent of its weights).
+    int64_t e = kx;
+    bool zero = kx >= zkml::network::zero_tensor_exponent;
     // the outputs of the layers and their exponents, for the skip connections (index 0: the input of the network)
     std::vector<std::vector<int32_t>> outs = {q};
     std::vector<int64_t> out_e = {e};
@@ -515,6 +536,9 @@ static size_t run_net(
     for (size_t l = 0; l < Ns.size(); l++) {
         const uint32_t N = Ns[l];
         const int32_t kw = zkml::reference::pot_k(zkml::reference::absmax(ws[l]), 8);
+        if (zero) {
+            e = zero_exponent_of(has_bias(l) ? biases[l] : std::vector<float>{}, ws[l], bits);
+        }
         const auto qw = zkml::reference::pot_quantize(ws[l], kw, 8);
         bad += scalers[1 + l] != std::ldexp(1.0f, kw);
         std::vector<int64_t> acc(static_cast<size_t>(M) * N, 0);
@@ -647,7 +671,8 @@ static size_t run_net(
         }
         outs.push_back(q);
         out_e.push_back(e);
-        zero_out.push_back(ko >= zkml::network::zero_tensor_exponent && acts[l] != Activation::Sigmoid && acts[l] != Activation::Softmax);
+        zero = ko >= zkml::network::zero_tensor_exponent && acts[l] != Activation::Sigmoid && acts[l] != Activation::Softmax;
+        zero_out.push_back(zero);
         K = N;
     }
     const auto out = r.output_values();
@@ -676,6 +701,46 @@ static size_t run_net(
     bad += bad_out;
     EXPECT_LE(largest, Q);
     return bad;
+}
+
+// Runs a program on every worker core of the device that leaves DEST_ACCESS_CFG.remap_addrs and .swizzle_32b set, as any tt-metal
+// untilize does (a `ttnn.to_layout` to row-major, a slice, a convolution: kernels/leave_dest_remap.cpp).
+static void leave_dest_remap(MeshDevice* dev) {
+    namespace tm = tt::tt_metal;
+    tm::Program program = tm::CreateProgram();
+    const auto grid = dev->compute_with_storage_grid_size();
+    const CoreRangeSet cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    tm::CreateKernel(program, zkml::common::kernel_path(__FILE__, "kernels/leave_dest_remap.cpp"), cores, tm::ComputeConfig{});
+    auto& cq = dev->mesh_command_queue();
+    tm::distributed::MeshWorkload workload;
+    workload.add_program(tm::distributed::MeshCoordinateRange(dev->shape()), std::move(program));
+    tm::distributed::EnqueueMeshWorkload(cq, workload, true);
+    tm::distributed::Finish(cq);
+}
+
+// The state of the coprocessor that an earlier program left must not change a result. A program launch does not reset the Tensix
+// coprocessor, and tt-metal's untilize leaves the address remap of DST on (two bits of DEST_ACCESS_CFG), which moves the 16-bit rows
+// of DST relative to the 32-bit ones: the 10-bit activations use both views, and with the bits set whole tile rows of their results
+// were wrong, on a card on which ttnn had run before (rows 0..3 and 16..23; docs/audit.md of tt-zkml, section 23). Every compute
+// kernel of this library clears them at its start (hw_startup.hpp). Here: the bits are set on every core, then 10-bit networks on
+// one core and on grids, with a table activation and a softmax, and a 7-bit one. Without `zkml::hw_startup` the 10-bit runs fail.
+TEST_F(ExecuteNetwork, TheDestRemapOfAnEarlierProgram) {
+    using A = Activation;
+    using G = zkml::prim::NetworkGrid;
+    for (int round = 0; round < 2; round++) {
+        SCOPED_TRACE("round " + std::to_string(round));
+        leave_dest_remap(dev());
+        // one tile on one core: the smallest network that showed it
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {32}, {A::None}, 901), 0u);
+        leave_dest_remap(dev());
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 32, {64}, {A::Softmax}, 902), 0u);
+        leave_dest_remap(dev());
+        EXPECT_EQ(run_net(10, dev(), DataType::FLOAT32, 64, 64, {64, 64}, {A::ReLU, A::None}, 903, -1.f, 1.f, G{2, 2}), 0u);
+        leave_dest_remap(dev());
+        EXPECT_EQ(run_net(10, dev(), DataType::BFLOAT16, 256, 256, {256, 256}, {A::Gelu, A::Softmax}, 904, -1.f, 1.f, G{4, 8}), 0u);
+        leave_dest_remap(dev());
+        EXPECT_EQ(run_net(7, dev(), DataType::FLOAT32, 64, 64, {64, 64}, {A::ReLU, A::None}, 905, -1.f, 1.f, G{2, 2}), 0u);
+    }
 }
 
 TEST_F(ExecuteNetwork, WideActivations) {
@@ -794,6 +859,24 @@ TEST_F(ExecuteNetwork, ZeroTensorsBeforeABiasOrASkipConnection) {
         EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 64, 64, {64, 64, 64}, {A::ReLU, A::ReLU, A::None}, 609, {1, 1, 1}, {no, no, 0}, G{2, 2}), 0u);
         // on a grid, the bias only on the last layer: the layers before it are all zero (the mark of a requantization on a grid)
         EXPECT_EQ(zero_input(bits, DataType::FLOAT32, 64, 64, {64, 64, 64}, {A::ReLU, A::None, A::None}, 610, {0, 0, 1}, {no, no, no}, G{2, 2}), 0u);
+        // Large biases under an all-zero input: at the bits of the activations they would not fit (|b_q| < 2^23), so the tensor of zeros
+        // counts as the largest exponent below them at which they do (zero_input_exponent, which the host writes next to the bias:
+        // here about 4, -4 and -14). On the first layer, behind two all-zero layers, in bf16, on a grid.
+        for (const float range : {4000.f, 1.0e6f, 1.0e9f}) {
+            SCOPED_TRACE("biases up to " + std::to_string(range));
+            const auto large = [&](DataType dtype, uint32_t M, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed,
+                                   const std::vector<uint32_t>& bias, std::optional<G> grid = std::nullopt) {
+                bool unsupported = false;
+                const size_t bad = run_net(bits, dev(), dtype, M, 64, Ns, acts, seed, 0.f, 0.f, grid, {}, {bias, {}, range, &unsupported});
+                EXPECT_FALSE(unsupported) << "an all-zero input must be a supported run, whatever the bias";
+                return bad;
+            };
+            EXPECT_EQ(large(DataType::FLOAT32, 32, {32}, {A::None}, 631, {1}), 0u);
+            EXPECT_EQ(large(DataType::BFLOAT16, 32, {64, 32}, {A::ReLU, A::None}, 632, {1, 1}), 0u);
+            EXPECT_EQ(large(DataType::FLOAT32, 32, {64, 64, 32}, {A::ReLU, A::Tanh, A::None}, 633, {0, 0, 1}), 0u);
+            EXPECT_EQ(large(DataType::FLOAT32, 64, {64, 64}, {A::ReLU, A::None}, 634, {1, 1}, G{2, 2}), 0u);
+            EXPECT_EQ(large(DataType::FLOAT32, 64, {64, 64, 64}, {A::None, A::ReLU, A::None}, 635, {0, 0, 1}, G{2, 2}), 0u);
+        }
         // All-zero WEIGHTS of a layer (the mark of the weights), with an input that is not zero: the layer's output is its bias, at the
         // exponent of its input. The first layer, a later one, with a skip connection, with a table activation behind it; on a grid.
         const auto zero_weights = [&](uint32_t M, const std::vector<uint32_t>& Ns, const std::vector<Activation>& acts, uint32_t seed, const std::vector<uint32_t>& bias,

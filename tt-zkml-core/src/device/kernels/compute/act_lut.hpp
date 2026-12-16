@@ -429,6 +429,7 @@ ZKML_SOFTMAX_FN inline void softmax_results_of_counts(const SoftmaxRow& r, const
 struct State {
     int32_t last = 0;                // the exponent of the scaler packed last
     bool last_zero = false;          // that scaler was the mark 2^127 of an all-zero tensor
+    bool in_zero = false;            // the activations the next layer reads are an all-zero tensor (their exponent is nominal)
     int32_t e = 0;                   // the exponent of the activations the next layer reads
     int32_t kw = 0;                  // the exponent of the weights of the current layer
     const uint8_t* bank = nullptr;   // the tables in L1
@@ -455,8 +456,10 @@ inline void note_scaler(uint32_t cb) {
 }
 
 // The scaler noted last is the one of the INPUT of the network: its exponent is the exponent of the activations layer 0 reads. An
-// all-zero input counts as the nominal exponent of `zkml::network::input_exponent` (7, or 10), not as 0.
+// all-zero input has a nominal exponent (`zkml::network::zero_input_exponent`): the bits of the activations, 7 or 10, until a layer
+// with a bias reads it, whose `quantize_bias` takes the exponent the host has put next to the bias.
 inline void note_input() {
+    state.in_zero = state.last_zero;
     state.e = state.last_zero ? static_cast<int32_t>(wide_act ? zkml::network::act_bits_wide : zkml::network::act_bits_narrow) : state.last;
 }
 
@@ -476,8 +479,10 @@ inline void begin(uint32_t cb_lut, uint32_t tiles) {
 
 // The table of the layer whose requantization scaler was noted last: `base` its first table (or `no_lut`), `count` its number of tables (one per
 // exponent from `e_min`, or 1), `fixed`: its output has the exponent 7, `softmax`: the tables are the softmax's tables of exp, two faces each. Also
-// moves the running exponent to the output of the layer.
-inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes) {
+// moves the running exponent to the output of the layer. `keeps_zero`: the activation of the layer maps 0 to 0 (every one but the sigmoid
+// and the softmax), so that zero accumulators give an all-zero tensor of activations (`state.in_zero`).
+inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes, bool keeps_zero) {
+    state.in_zero = state.last_zero && keeps_zero;
     // (a layer whose accumulators are all zero has the nominal exponent of an all-zero tensor of activations: `layer_exponent`)
     const int32_t e = state.last_zero ? static_cast<int32_t>(wide_act ? zkml::network::act_bits_wide : zkml::network::act_bits_narrow) : state.e + state.kw + state.last;
     state.e = e;
@@ -537,6 +542,14 @@ inline void quantize_bias(uint32_t cb_w, uint32_t first, uint32_t nt, uint32_t c
     const uint8_t* src = reserved_bytes(cb_w) + first * w_tile;  // (this RISC-V never writes the buffer: its write pointer is the start)
     llk_wait_for_free_tiles<false, false, false>(cb_bias, cap);
     uint32_t* dst = reinterpret_cast<uint32_t*>(reserved_bytes(cb_bias));
+    if (state.in_zero) {
+        // The layer reads an all-zero tensor: its exponent is the one the host chose for this layer (`zero_input_exponent`: the largest
+        // up to the bits of the activations at which the bias fits) and wrote as 2^z into row 1 of the bias tiles (element 16 of the
+        // first face: every core has it in its own tiles).
+        const uint8_t* zp = src + (fp32 ? 64 : 32);
+        const uint32_t zbits = fp32 ? reinterpret_cast<const softmax_word*>(zp)[0] : static_cast<uint32_t>(reinterpret_cast<const wide_half*>(zp)[0]) << 16;
+        state.e = static_cast<int32_t>((zbits >> 23) & 0xff) - 127;
+    }
     const int32_t k = state.e + state.kw;
     for (uint32_t t = 0; t < nt; t++) {
         for (uint32_t face = 0; face < 2; face++) {

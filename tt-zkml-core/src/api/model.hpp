@@ -162,6 +162,7 @@ private:
     DataType dtype_;
     uint32_t activation_bits_ = 7;
     std::vector<ttnn::Tensor> weights_;      // a layer with a bias: [in + 32, out], the bias in the row after the weights
+    std::vector<int32_t> zero_in_;  // per layer: the exponent an all-zero input tensor of the layer counts as (`zero_input_exponent`)
     std::vector<std::vector<uint32_t>> bias_bits_;  // per layer: the bits of its bias as the device sees it (for the range check of a run)
     std::vector<ttnn::Tensor> lut_;  // the lookup tables of the table activations: empty, or one tensor
 };

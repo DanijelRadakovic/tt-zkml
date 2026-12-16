@@ -14,9 +14,15 @@ import matplotlib.pyplot as plt
 TT, LU, LD = "tt-zkml f32", "LuminAIR matched", "LuminAIR default"
 BLUE, ORANGE, INK, MUTED = "#257de0", "#f47230", "#191919", "#666666"  # categorical slots 1 and 2 of the palette, text inks
 
-rows, order = {}, []
+rows, order, why_failed, MEM_GIB = {}, [], {}, None
 for line in open("results/raw.txt"):
     kind, _, body = line.partition(" ")
+    if kind == "#" and MEM_GIB is None and " GB" in body:
+        # the first line of the raw file: "... 16 threads, 249 GB, load ..." (the memory of the container)
+        MEM_GIB = int(body.split(" GB")[0].split()[-1])
+    if kind == "failed" and body.startswith("{"):
+        d = json.loads(body)
+        why_failed[((d["batch"], d["dims"], d.get("last", "none")), d["system"])] = d.get("why", "")
     if kind != "bench":
         continue
     d = json.loads(body)
@@ -42,14 +48,19 @@ def name(key):
     return f"{key[0]} x {'-'.join(w)}"
 
 
-def t(v):
+def why(key, system):
+    """Why a run has no result: the memory, or (LuminAIR, exit status 101: an assertion of stwo) a table larger than stwo can commit."""
+    return "too large for stwo" if "exit status 101" in why_failed.get((key, system), "") else "out of memory"
+
+
+def t(v, reason="out of memory"):
     if v is None:
-        return "out of memory"
+        return reason
     return f"{v / 1000:.2f} s" if v >= 1000 else f"{v:.0f} ms" if v >= 10 else f"{v:.2f} ms"
 
 
-def mem(v):
-    return "out of memory" if v is None else f"{v / 1024:.1f} GiB" if v >= 1024 else f"{v:.0f} MiB"
+def mem(v, reason="out of memory"):
+    return reason if v is None else f"{v / 1024:.1f} GiB" if v >= 1024 else f"{v:.0f} MiB"
 
 
 def size(v):
@@ -78,12 +89,12 @@ for suffix, nets in [("", [k for k in order if k[2] == "none"]), ("_softmax", [k
     typ.append(f"#let table_forward{suffix} = " + table(
         ["4.1cm", "1fr", "1fr", "1fr", "1fr"],
         ["Network (batch x widths)", "Multiply-adds", "tt-zkml (device)", "LuminAIR (CPU)", "LuminAIR / tt-zkml"],
-        [[name(k), f"{macs(k) / 1e6:.2f} M", t(med(k, TT, "execute_ms")), t(med(k, LU, "execute_ms")), ratio(med(k, TT, "execute_ms"), med(k, LU, "execute_ms"), 0)] for k in nets]))
+        [[name(k), f"{macs(k) / 1e6:.2f} M", t(med(k, TT, "execute_ms")), t(med(k, LU, "execute_ms"), why(k, LU)), ratio(med(k, TT, "execute_ms"), med(k, LU, "execute_ms"), 0)] for k in nets]))
     typ.append(f"#let table_prove{suffix} = " + table(
         ["4.1cm", "1fr", "1fr", "1fr", "1fr", "1fr", "1fr"],
         ["Network (batch x widths)", "Multiply-adds", "tt-zkml", "LuminAIR, same parameters", "LuminAIR / tt-zkml", "LuminAIR as shipped", "LuminAIR / tt-zkml"],
-        [[name(k), f"{macs(k) / 1e6:.2f} M", t(med(k, TT, "prove_ms")), t(med(k, LU, "prove_ms")), ratio(med(k, TT, "prove_ms"), med(k, LU, "prove_ms")),
-          t(med(k, LD, "prove_ms")), ratio(med(k, TT, "prove_ms"), med(k, LD, "prove_ms"))] for k in nets]))
+        [[name(k), f"{macs(k) / 1e6:.2f} M", t(med(k, TT, "prove_ms")), t(med(k, LU, "prove_ms"), why(k, LU)), ratio(med(k, TT, "prove_ms"), med(k, LU, "prove_ms")),
+          t(med(k, LD, "prove_ms"), why(k, LD)), ratio(med(k, TT, "prove_ms"), med(k, LD, "prove_ms"))] for k in nets]))
 
 
     def total(k, s):
@@ -94,11 +105,11 @@ for suffix, nets in [("", [k for k in order if k[2] == "none"]), ("_softmax", [k
     typ.append(f"#let table_total{suffix} = " + table(
         ["4.1cm", "1fr", "1fr", "1fr"],
         ["Network (batch x widths)", "tt-zkml: forward + prove", "LuminAIR: forward + prove", "LuminAIR / tt-zkml"],
-        [[name(k), t(total(k, TT)), t(total(k, LU)), ratio(total(k, TT), total(k, LU))] for k in nets]))
+        [[name(k), t(total(k, TT)), t(total(k, LU), why(k, LU)), ratio(total(k, TT), total(k, LU))] for k in nets]))
     typ.append(f"#let table_memory{suffix} = " + table(
         ["4.1cm", "1fr", "1fr", "1fr"],
         ["Network (batch x widths)", "tt-zkml", "LuminAIR, same parameters", "LuminAIR / tt-zkml"],
-        [[name(k), mem(med(k, TT, "peak_rss_mib")), mem(med(k, LU, "peak_rss_mib")), ratio(med(k, TT, "peak_rss_mib"), med(k, LU, "peak_rss_mib"))] for k in nets]))
+        [[name(k), mem(med(k, TT, "peak_rss_mib")), mem(med(k, LU, "peak_rss_mib"), why(k, LU)), ratio(med(k, TT, "peak_rss_mib"), med(k, LU, "peak_rss_mib"))] for k in nets]))
     typ.append(f"#let table_verify{suffix} = " + table(
         ["4.1cm", "1fr", "1fr", "1fr", "1fr"],
         ["Network (batch x widths)", "tt-zkml: verify", "LuminAIR: verify", "tt-zkml: proof", "LuminAIR: proof"],
@@ -137,7 +148,7 @@ def panel(ax, field, title, unit, scale=1.0, limit=None):
         ax.annotate(label, (xs[-1], ys[-1]), xytext=(6, -9 if limit is not None else 0), textcoords="offset points", va="center", fontsize=8.5, color=INK)
     if limit is not None:
         ax.axhline(limit, color="#bbbbbb", linewidth=0.8, linestyle=(0, (4, 3)), zorder=1)
-        ax.annotate("memory of the container (31 GiB)", (2.5e4, limit), xytext=(0, 3), textcoords="offset points", fontsize=7.5, color=MUTED)
+        ax.annotate(f"memory of the container ({limit:.0f} GiB)", (2.5e4, limit), xytext=(0, 3), textcoords="offset points", fontsize=7.5, color=MUTED)
     ax.set_xscale("log")
     ax.set_yscale("log")
     if limit is not None:
@@ -154,7 +165,7 @@ def panel(ax, field, title, unit, scale=1.0, limit=None):
 fig, axes = plt.subplots(1, 3, figsize=(11, 3.5))
 panel(axes[0], "execute_ms", "Forward pass", "milliseconds")
 panel(axes[1], "prove_ms", "Proving", "seconds", 1e-3)
-panel(axes[2], "peak_rss_mib", "Peak memory", "GiB", 1 / 1024, limit=31)
+panel(axes[2], "peak_rss_mib", "Peak memory", "GiB", 1 / 1024, limit=MEM_GIB)
 fig.tight_layout(w_pad=2.5)
 fig.savefig("results/speed_memory.png", dpi=200)
 

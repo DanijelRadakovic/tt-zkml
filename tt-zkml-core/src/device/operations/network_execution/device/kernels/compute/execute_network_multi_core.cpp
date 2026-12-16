@@ -204,6 +204,7 @@ struct Layer {
     bool relu, lut_fixed, softmax;
     bool bias;
     uint32_t skip, save;
+    bool keeps_zero;  // the activation maps 0 to 0
 };
 
 // Layer `l`: reads `cb_in` (the output of layer l - 1), writes `cb_next` or the ring. `nonce`, `col`: for the softmax of the layer.
@@ -272,7 +273,7 @@ ALWI void run_layer(uint32_t l, uint32_t cb_in, uint32_t cb_next, const Layer& y
             }
         }
         PACK((zkml::act::select(
-            y.lut_base, y.lut_count, y.lut_fixed, y.softmax, y.softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE))));
+            y.lut_base, y.lut_count, y.lut_fixed, y.softmax, y.softmax ? SOFTMAX_E_MIN : LUT_E_MIN, net::no_lut, net::lut_bytes_of(WIDE), y.keeps_zero)));
         const bool ring = EXCHANGE || last;
         const uint32_t cb_out = ring ? mc::c_out : cb_next;
         const uint32_t pages = ring ? mc::out_ring_pages : CAP_ACT;
@@ -360,7 +361,8 @@ void kernel_main() {
             net::layer_arg_softmax(w),
             EXTRAS && net::layer_arg_bias(w),
             EXTRAS ? net::layer_arg_skip(w) : net::skip_none,
-            EXTRAS ? net::layer_arg_save(w) : 0};
+            EXTRAS ? net::layer_arg_save(w) : 0,
+            net::layer_arg_keeps_zero(w)};
         const bool odd = (l & 1) != 0;
         run_layer(l, odd ? mc::c_act_b : mc::c_act_a, odd ? mc::c_act_a : mc::c_act_b, y, l + 1 == L, nonce, col);
     }

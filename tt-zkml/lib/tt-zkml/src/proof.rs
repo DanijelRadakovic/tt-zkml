@@ -144,6 +144,11 @@ pub struct ModelCommitment {
     /// arithmetic that is proven (`[-127, 127]` or `[-1023, 1023]` for the input of the network and the output of every layer).
     #[serde(default = "bits_narrow", skip_serializing_if = "is_bits_narrow")]
     pub activation_bits: u32,
+    /// Per layer, the exponent an all-zero input tensor of the layer counts as (`spec::zero_input_exponent`: it depends on the bias
+    /// and on the exponent of the weights, which a verifier does not have). Empty (and not written): the bits of the activations
+    /// for every layer, which is what every layer without a bias has, and every layer whose bias fits at that scale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zero_exponents: Vec<i32>,
 }
 
 fn bits_narrow() -> u32 {
@@ -188,7 +193,19 @@ impl ModelCommitment {
             hasher.update(b"activation bits");
             hasher.update(&self.activation_bits.to_le_bytes());
         }
+        // (and so has a model whose all-zero tensors have the exponent of the bits everywhere)
+        if !self.zero_exponents.is_empty() {
+            hasher.update(b"zero exponents");
+            for z in &self.zero_exponents {
+                hasher.update(&z.to_le_bytes());
+            }
+        }
         hasher.finalize().0
+    }
+
+    /// The exponent an all-zero input tensor of layer `l` counts as (`LayerSpec::zin`).
+    pub fn zero_exponent(&self, l: usize) -> i32 {
+        self.zero_exponents.get(l).copied().unwrap_or(self.activation_bits as i32)
     }
 
     /// The commitment as a small JSON document (the architecture and the root).
@@ -261,7 +278,12 @@ impl ModelCommitment {
             columns
         }).collect_vec());
         tree.commit(&mut Blake2sChannel::default());
-        Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits })
+        // the exponent an all-zero input tensor of each layer counts as: from its bias and the exponent of its weights
+        let zs: Vec<i32> = (0..layers.len())
+            .map(|l| spec::zero_input_exponent(bias_of(l), spec::pot_exponent(weights[l].iter().fold(0.0f32, |a, v| a.max(v.abs()))), activation_bits))
+            .collect();
+        let zero_exponents = if zs.iter().all(|&z| z == activation_bits as i32) { Vec::new() } else { zs };
+        Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits, zero_exponents })
     }
 }
 
@@ -281,7 +303,7 @@ pub struct VerifyingKey {
 fn shape_specs(layers: &[Layer], batch: usize, bits: u32) -> Vec<LayerSpec> {
     layers
         .iter()
-        .map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko: -1, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from })
+        .map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko: -1, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, zin: bits as i32 })
         .collect()
 }
 
@@ -489,6 +511,8 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
         || layers.iter().zip(&proof.specs).any(|(l, s)| {
             l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act || l.bias != s.bias || l.skip_from != s.skip_from
         })
+        // the exponent of an all-zero input tensor of every layer is the model's (a prover does not choose it)
+        || proof.specs.iter().enumerate().any(|(l, s)| s.zin != model.zero_exponent(l))
         // the width of the activations is the model's (every layer states it; `validate` made them agree)
         || first.bits != model.activation_bits
     {

@@ -262,6 +262,17 @@ void Model::load_parameters(const std::vector<std::vector<float>>& weights, cons
     }
     std::vector<ttnn::Tensor> loaded;
     std::vector<std::vector<uint32_t>> bits(layers_.size());
+    std::vector<int32_t> zero_in(layers_.size(), static_cast<int32_t>(activation_bits_));
+    // a float as the device has it: rounded to bf16 (to nearest, ties to even) in a bf16 model
+    const auto device_bits = [this](float f) {
+        uint32_t v;
+        std::memcpy(&v, &f, sizeof v);
+        if (dtype_ == DataType::BFloat16) {
+            v += 0x7FFF + ((v >> 16) & 1);
+            v &= 0xFFFF0000u;
+        }
+        return v;
+    };
     for (size_t l = 0; l < weights.size(); l++) {
         const auto& s = layers_[l];
         if (weights[l].size() != static_cast<size_t>(s.in_features) * s.out_features) {
@@ -278,26 +289,41 @@ void Model::load_parameters(const std::vector<std::vector<float>>& weights, cons
             continue;
         }
         // The operation takes the bias as one more tile row of the weight tensor: [in + 32, out], the bias in the first row after the
-        // weights (the other 31 rows are not read).
+        // weights, and in the second one the exponent of an all-zero input (below). The other 30 rows are not read.
         std::vector<float> with = weights[l];
         with.insert(with.end(), biases[l].begin(), biases[l].end());
         with.resize(static_cast<size_t>(s.in_features + 32) * s.out_features, 0.0f);
-        loaded.push_back(ttnn::Tensor::from_vector(with, matrix_spec(s.in_features + 32, s.out_features, dtype_), mesh_.get()));
+        uint32_t max_bias = 0;
         for (const float b : biases[l]) {
             if (!std::isfinite(b)) {
                 throw std::invalid_argument("load_parameters: layer " + std::to_string(l) + " has a bias that is not finite");
             }
-            uint32_t v;
-            std::memcpy(&v, &b, sizeof v);
-            if (dtype_ == DataType::BFloat16) {  // the device has the float rounded to bf16 (to nearest, ties to even)
-                v += 0x7FFF + ((v >> 16) & 1);
-                v &= 0xFFFF0000u;
-            }
-            bits[l].push_back(v);
+            bits[l].push_back(device_bits(b));
+            max_bias = std::max(max_bias, bits[l].back() & 0x7FFFFFFFu);
         }
+        // The exponent an all-zero input of this layer counts as (`zero_input_exponent`: the bits of the activations, or the largest
+        // below them at which the bias fits), from the bias and the exponent of the weights, as the device will see them. Written as
+        // 2^z into the second row after the weights, where the pack RISC-V of every core reads it.
+        uint32_t max_weight = 0;
+        for (const float w : weights[l]) {
+            max_weight = std::max(max_weight, device_bits(w) & 0x7FFFFFFFu);
+        }
+        float absmax;
+        std::memcpy(&absmax, &max_weight, sizeof absmax);
+        int32_t kw = zkml::network::zero_tensor_exponent;  // all-zero weights: the mark
+        if (absmax != 0.0f) {
+            while (std::ldexp(static_cast<double>(absmax), kw) > 127.0) {
+                kw--;
+            }
+        }
+        zero_in[l] = zkml::network::zero_input_exponent(true, max_bias, zkml::network::chain_exponent(kw), activation_bits_);
+        const float mark = std::ldexp(1.0f, zero_in[l]);
+        std::fill_n(with.begin() + static_cast<size_t>(s.in_features + 1) * s.out_features, s.out_features, mark);
+        loaded.push_back(ttnn::Tensor::from_vector(with, matrix_spec(s.in_features + 32, s.out_features, dtype_), mesh_.get()));
     }
     weights_ = std::move(loaded);
     bias_bits_ = std::move(bits);
+    zero_in_ = std::move(zero_in);
 }
 
 namespace {
@@ -405,8 +431,9 @@ void Model::finish_into(Run run, TraceDest& dest) const {
     dest.scaler_x = scalers.at(0);
     // (the chain of exponents: the scaler 2^127 of an all-zero tensor counts as 0, as on the device)
     const auto chain = [](float scaler) { return static_cast<int64_t>(zkml::network::chain_exponent(std::ilogb(scaler))); };
-    // (an all-zero input counts as the nominal exponent of an input in [-1, 1): `input_exponent`)
-    int64_t e = zkml::network::input_exponent(std::ilogb(dest.scaler_x), activation_bits_);
+    // (an all-zero tensor of activations has the exponent the layer that reads it gives it: `zero_input_exponent`, `zero_in_`)
+    int64_t e = std::ilogb(dest.scaler_x);
+    bool zero = e >= zkml::network::zero_tensor_exponent;
     std::vector<int64_t> out_e = {e};  // the exponents of the outputs (index 0: the input of the network), for the skip connections
     // Which of them the run marks as all zero (the scaler 2^127): such a source is added with any shift (`source_is_zero` of spec.rs)
     const auto marked = [](float scaler) { return std::ilogb(scaler) >= zkml::network::zero_tensor_exponent; };
@@ -416,6 +443,9 @@ void Model::finish_into(Run run, TraceDest& dest) const {
         dest.scaler_out[l] = scalers.at(1 + r.layers() + l);
         // A bias and a skip connection are added at the exponent of the accumulator, which this run has now: the device computes with
         // any numbers, but only inside these ranges is the result the defined one (and can be proven).
+        if (zero) {
+            e = zero_in_.at(l);
+        }
         const int64_t e_acc = e + chain(dest.scaler_w[l]);
         if (layers_[l].bias) {
             for (const uint32_t b : bias_bits_.at(l)) {
@@ -446,7 +476,8 @@ void Model::finish_into(Run run, TraceDest& dest) const {
                 " (a bias or a skip connection far above the layer's own values)");
         }
         // (all zero by the mark: zero accumulators, and an activation that maps 0 to 0, which the sigmoid and the softmax do not)
-        zero_out.push_back(marked(dest.scaler_out[l]) && layers_[l].activation != Activation::Sigmoid && layers_[l].activation != Activation::Softmax);
+        zero = marked(dest.scaler_out[l]) && layers_[l].activation != Activation::Sigmoid && layers_[l].activation != Activation::Softmax;
+        zero_out.push_back(zero);
         const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
         e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_exponent_of(activation_bits_)
                                                               : zkml::network::layer_exponent(e + chain(dest.scaler_w[l]), std::ilogb(dest.scaler_out[l]), activation_bits_);

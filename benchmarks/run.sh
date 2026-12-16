@@ -11,7 +11,7 @@ REPS=${REPS:-3}
 NETS=${NETS:-"32:32,32 32:64,64,32 32:64,128,64,32 32:64,64,64,64,64,64,64,64,64 32:128,128,128,128 32:256,256,256 32:256,256,256,256 32:512,512,512 64:512,512,512,512 128:1024,1024,1024
 32:64,64,32:softmax 32:64,128,64,32:softmax 32:64,64,64,64,64,64,64,64,64:softmax 32:128,128,128,128:softmax 32:256,256,256:softmax 32:256,256,256,256:softmax 32:512,512,512:softmax 64:512,512,512,512:softmax 128:1024,1024,1024:softmax"}
 # LuminAIR's memory grows with batch x inputs x outputs of every layer: an address-space limit turns "the machine swaps" into "out of memory"
-LUMINAIR_MEM_KB=${LUMINAIR_MEM_KB:-$((50 * 1024 * 1024))}
+. common/limits.sh   # LUMINAIR_MEM_KB, from the memory of this machine
 # (a container may have a smaller limit of its own, which kills the process: exit status 137)
 LUMINAIR_TIMEOUT=${LUMINAIR_TIMEOUT:-1800}
 (cd tt-zkml-bench && cargo build --release) || exit 1
@@ -39,7 +39,7 @@ for net in $NETS; do
             if [ -n "$line" ]; then
                 echo "$line" >> "$OUT"
             else
-                case $rc in 137 | 134) why="out of memory (killed, exit status $rc)" ;; 124) why="not finished after $LUMINAIR_TIMEOUT s" ;; *) why="exit status $rc" ;; esac
+                case $rc in 137 | 134) why="out of memory (killed, exit status $rc)" ;; 124) why="not finished after $LUMINAIR_TIMEOUT s" ;; 101) why="its table is larger than stwo can commit (an assertion of stwo, exit status 101)" ;; *) why="exit status $rc" ;; esac
                 echo "failed {\"system\":\"LuminAIR $pcs\",\"batch\":$batch,\"dims\":\"$dims\",\"last\":\"$last\",\"why\":\"$why\"}" >> "$OUT"
             fi
         done
