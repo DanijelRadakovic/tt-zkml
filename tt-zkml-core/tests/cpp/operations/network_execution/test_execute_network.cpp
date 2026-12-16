@@ -66,7 +66,7 @@ NetModel host_model(
     const int32_t kx = zkml::reference::pot_k(zkml::reference::absmax(x), 8);
     // (in the chain of exponents an all-zero tensor, whose scaler is 2^127, counts as 0: zkml::network::chain_exponent)
     const auto chain = [](int32_t k) { return static_cast<int64_t>(zkml::network::chain_exponent(k)); };
-    int64_t e = chain(kx);  // the exponent of the activations
+    int64_t e = zkml::network::input_exponent(kx, 7);  // the exponent of the activations (an all-zero input: the nominal one)
     net.scaler_x = std::ldexp(1.0f, kx);
     std::vector<int32_t> qx = zkml::reference::pot_quantize(x, kx, 8);
     uint32_t K = K0;
@@ -119,7 +119,7 @@ NetModel host_model(
             lm.out[i] = (acc[i] < 0 && q != 0) ? static_cast<uint8_t>(0x80 | q) : static_cast<uint8_t>(q);
         }
         // A table activation: every requantized value r becomes T[r], the table of the exponent e = e_in + kw + ko of the layer.
-        e += chain(kw) + chain(ko);
+        e = zkml::network::layer_exponent(e + chain(kw), ko, 7);
         net.exponents.push_back(e);
         if (acts[l] == Activation::Softmax) {
             // row by row: the table of exp of the exponent, the integer sum and the division (common/activation.hpp)
@@ -501,7 +501,8 @@ static size_t run_net(
     std::vector<int32_t> q = zkml::reference::pot_quantize(x, kx, bits + 1);
     // (in the chain of exponents an all-zero tensor, whose scaler is 2^127, counts as 0: zkml::network::chain_exponent)
     const auto chain = [](int32_t k) { return static_cast<int64_t>(zkml::network::chain_exponent(k)); };
-    int64_t e = chain(kx);  // the exponent of the activations: selects the table of a table activation
+    // (an all-zero INPUT counts as the nominal exponent of an input in [-1, 1): zkml::network::input_exponent)
+    int64_t e = zkml::network::input_exponent(kx, bits);  // the exponent of the activations: selects the table of a table activation
     // the outputs of the layers and their exponents, for the skip connections (index 0: the input of the network)
     std::vector<std::vector<int32_t>> outs = {q};
     std::vector<int64_t> out_e = {e};
@@ -619,7 +620,7 @@ static size_t run_net(
             }
             q[i] = static_cast<int32_t>(v < 0 ? -m : m);
         }
-        e += chain(kw) + chain(ko);
+        e = zkml::network::layer_exponent(e + chain(kw), ko, bits);
         if (const auto lut = zkml::prim::lut_of(acts[l]); lut && *lut != zkml::activation::Lut::Softmax) {
             const float slope = l < slopes.size() ? slopes[l] : 0.f;
             if (wide) {

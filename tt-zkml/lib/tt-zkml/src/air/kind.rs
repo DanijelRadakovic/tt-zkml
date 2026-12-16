@@ -191,8 +191,14 @@ pub struct BCols {
     pub v1: Vec<usize>,
     pub v2: Vec<usize>,
     pub nowrap: Vec<usize>,
+    /// `2^23 - 1 - qa >= 0`: the quantized bias is below `2^23` in magnitude, the documented limit and the device's (before 2026-12-15 a
+    /// bias that rounds to exactly `2^23`, a tie at the shift 1, had a row: audit R9-B1).
+    pub top: Vec<usize>,
     pub total: usize,
 }
+
+/// The largest magnitude of a quantized bias.
+pub const BIAS_QMAX: u32 = (1 << 23) - 1;
 
 impl BCols {
     pub fn new() -> Self {
@@ -217,7 +223,8 @@ impl BCols {
             v1: limbs(3),
             v2: limbs(4),
             nowrap: limbs(5),
-            total: 13 + 6 * ACC_LIMBS,
+            top: limbs(6),
+            total: 13 + 7 * ACC_LIMBS,
         }
     }
 }
@@ -534,9 +541,42 @@ pub struct RqWide {
 pub struct RqRelu {
     pub p: usize,
     pub ap: usize,
+    /// `ap >= 0` and, for `p = 0`, `-acc >= 0`. Empty with the bound of a large shift ([`RqBig`]), where the sign bit of the accumulator
+    /// says both: `p = 1 - sg`.
     pub ap_limbs: Vec<usize>,
     pub neg_limbs: Vec<usize>,
 }
+
+/// The bound `|acc| <= qmax * 2^shift` of a LARGE shift ([`bound_is_big`]: 22 with 7-bit activations, 19 and 20 with 10 bits), where
+/// `2 * qmax * 2^shift` is no longer below `2^29 - 2`, what the four limbs of `u1`, `u2` hold, and at the largest one not even below
+/// the modulus. The accumulator as a sign and a magnitude instead:
+///
+/// ```text
+///   sg (sg - 1) = 0        M = (1 - 2 sg) acc        D = B - M        B = qmax * 2^shift < 2^30
+/// ```
+///
+/// `M` and `D` are five limbs each: four in the range table (their sum at most `2^29 - 2`) and a top limb of weight `2^28` that the
+/// constraint `t (t - 1) (t - 2) = 0` holds to 0, 1 or 2. So both are integers in `[0, 2^30 - 2]`, their sum is below the modulus
+/// `2^31 - 1`, and `D + M = B` holds in the integers: `0 <= M <= B`, and `acc = +-M` is in `[-B, B]`.
+#[derive(Debug, Clone)]
+pub struct RqBig {
+    pub sg: usize,
+    pub m: Vec<usize>,
+    pub d: Vec<usize>,
+}
+
+/// Limbs of [`RqBig`]: four of the range table and the top one.
+pub const BIG_LIMBS: usize = ACC_LIMBS + 1;
+/// The weight of the top limb of [`RqBig`], and its largest value.
+pub const BIG_TOP_WEIGHT: u32 = 1 << 28;
+pub const BIG_TOP_MAX: u32 = 2;
+/// The bound check of a right shift by `shift` uses [`RqBig`]: `2 * qmax * 2^shift` does not fit the four limbs of `u1`, `u2`.
+pub fn bound_is_big(qmax: i32, shift: u32) -> bool {
+    (qmax as u64) << (shift + 1) > (1 << 29) - 2
+}
+const _: () = assert!(BIG_TOP_MAX as u64 * BIG_TOP_WEIGHT as u64 + (1 << 29) - 2 < ((1u64 << 31) - 1) / 2);
+const _: () = assert!((1023u64 << super::spec::MAX_SHIFT_WIDE) <= BIG_TOP_MAX as u64 * BIG_TOP_WEIGHT as u64 + (1 << 29) - 2);
+const _: () = assert!((127u64 << super::spec::MAX_SHIFT) <= BIG_TOP_MAX as u64 * BIG_TOP_WEIGHT as u64 + (1 << 29) - 2);
 
 #[derive(Debug, Clone)]
 pub struct RqRight {
@@ -545,9 +585,10 @@ pub struct RqRight {
     pub half: usize,
     pub v1_limbs: Vec<usize>,
     pub v2_limbs: Vec<usize>,
-    /// `127 * 2^shift -+ acc >= 0`: no accumulator exceeds what the exponent allows.
+    /// `127 * 2^shift -+ acc >= 0`: no accumulator exceeds what the exponent allows. Empty for a large shift, which has `big` instead.
     pub u1_limbs: Vec<usize>,
     pub u2_limbs: Vec<usize>,
+    pub big: Option<RqBig>,
 }
 
 #[derive(Debug, Clone)]
@@ -664,15 +705,21 @@ impl RqCols {
         if mode == Mode::Zero {
             return Self { acc: 0, out: 1, relu: None, right: None, left_scaled: None, hit: None, act: table.then_some(2), wide: None, total: 2 + table as usize };
         }
+        let big = matches!(mode, Mode::Right(shift) if bound_is_big(spec.qmax(), shift));
         let relu = spec.relu().then(|| {
             let [p, ap] = take(2)[..] else { unreachable!() };
-            RqRelu { p, ap, ap_limbs: take(ACC_LIMBS), neg_limbs: take(ACC_LIMBS) }
+            let n = if big { 0 } else { ACC_LIMBS };
+            RqRelu { p, ap, ap_limbs: take(n), neg_limbs: take(n) }
         });
         let right = match mode {
             Mode::Right(shift) => {
                 let [e, half] = take(2)[..] else { unreachable!() };
                 let n = limbs_for(shift);
-                Some(RqRight { shift, e, half, v1_limbs: take(n), v2_limbs: take(n), u1_limbs: take(ACC_LIMBS), u2_limbs: take(ACC_LIMBS) })
+                let (v1_limbs, v2_limbs) = (take(n), take(n));
+                let u = if big { 0 } else { ACC_LIMBS };
+                let (u1_limbs, u2_limbs) = (take(u), take(u));
+                let big = big.then(|| RqBig { sg: take(1)[0], m: take(BIG_LIMBS), d: take(BIG_LIMBS) });
+                Some(RqRight { shift, e, half, v1_limbs, v2_limbs, u1_limbs, u2_limbs, big })
             }
             _ => None,
         };
@@ -869,7 +916,7 @@ impl Kind {
                     Use::Pow2 { sh: Src::Col(b.sh2), p2: Src::Col(b.n2) },
                     range0(b.diff),
                 ];
-                uses.extend(b.ml.iter().chain(&b.qal).chain(&b.half).chain(&b.v1).chain(&b.v2).chain(&b.nowrap).map(|&i| range0(i)));
+                uses.extend(b.ml.iter().chain(&b.qal).chain(&b.half).chain(&b.v1).chain(&b.v2).chain(&b.nowrap).chain(&b.top).map(|&i| range0(i)));
                 uses
             }
             Kind::Tensor { layer, which, kexp, tid, .. } => {
@@ -941,6 +988,11 @@ impl Kind {
                     uses.extend(limbs(&r.v2_limbs));
                     uses.extend(limbs(&r.u1_limbs));
                     uses.extend(limbs(&r.u2_limbs));
+                    if let Some(b) = &r.big {
+                        // (the top limb of each is held to 0, 1, 2 by a constraint, not by the table)
+                        uses.extend(limbs(&b.m[..ACC_LIMBS]));
+                        uses.extend(limbs(&b.d[..ACC_LIMBS]));
+                    }
                 } else if let Some(sa) = c.left_scaled {
                     // the raw accumulator is at most 127 (wide: 1023) in magnitude, so `acc * 2^ko` cannot wrap, and `|acc| * 2^ko <= 127`
                     // (1023) also under a ReLU
@@ -1077,6 +1129,8 @@ impl Kind {
                 // B3: qa * 2^sh stays below the modulus: n2 = 2^(26 - sh) (the table), n2 - 1 - qa >= 0 (limbs)
                 eval.add_constraint(cols[b.sh2].clone() - (c(26) - sh));
                 eval.add_constraint(limb_sum(&b.nowrap) - (cols[b.n2].clone() - one.clone() - qa.clone()));
+                // B3': qa <= 2^23 - 1 (both sides are sums of four limbs, below 2^29: no wrap)
+                eval.add_constraint(limb_sum(&b.top) - (c(BIAS_QMAX as u64) - qa.clone()));
                 // B4: m = qa * 2^sh + r, round half to even: |r| <= 2^(sh-1) - 1, or a tie (r = +-2^(sh-1)) with an even qa
                 eval.add_constraint(r.clone() - (m - qa.clone() * p2.clone()));
                 let half_p2 = p2 * c(1 << 30); // 2^(sh-1): the inverse of 2 is 2^30 in M31
@@ -1249,8 +1303,14 @@ impl Kind {
                     let ap = cols[r.ap].clone();
                     eval.add_constraint(p.clone() * (p.clone() - one.clone())); // p is a bit
                     eval.add_constraint(ap.clone() - p.clone() * acc.clone()); // ap = p ? acc : 0
-                    eval.add_constraint(ap.clone() - limb_sum(&r.ap_limbs)); // ap >= 0
-                    eval.add_constraint((p - one.clone()) * acc.clone() - limb_sum(&r.neg_limbs)); // p = 0  =>  -acc >= 0
+                    match rc.right.as_ref().and_then(|r| r.big.as_ref()) {
+                        // a large shift: acc = (1 - 2 sg) M with M >= 0 (below), so p = 1 - sg says acc >= 0 for p = 1, acc <= 0 for p = 0
+                        Some(b) => eval.add_constraint(p + cols[b.sg].clone() - one.clone()),
+                        None => {
+                            eval.add_constraint(ap.clone() - limb_sum(&r.ap_limbs)); // ap >= 0
+                            eval.add_constraint((p - one.clone()) * acc.clone() - limb_sum(&r.neg_limbs)); // p = 0  =>  -acc >= 0
+                        }
+                    }
                     ap
                 } else {
                     acc.clone()
@@ -1278,8 +1338,25 @@ impl Kind {
                         // no accumulator exceeds the exponent: -127 * 2^s <= acc <= 127 * 2^s (wide: 1023 * 2^s, s <= 18: inside the four
                         // limbs), for the raw accumulator, also under a ReLU
                         let bound = c(qmax << sh);
-                        eval.add_constraint(limb_sum(&r.u1_limbs) - (bound.clone() - acc.clone()));
-                        eval.add_constraint(limb_sum(&r.u2_limbs) - (bound + acc.clone()));
+                        match &r.big {
+                            None => {
+                                eval.add_constraint(limb_sum(&r.u1_limbs) - (bound.clone() - acc.clone()));
+                                eval.add_constraint(limb_sum(&r.u2_limbs) - (bound + acc.clone()));
+                            }
+                            // a large shift: the accumulator as a sign and a magnitude, 0 <= M <= bound (see `RqBig`)
+                            Some(b) => {
+                                let big_sum = |idx: &[usize]| limb_sum(&idx[..ACC_LIMBS]) + cols[idx[ACC_LIMBS]].clone() * c(BIG_TOP_WEIGHT as u64);
+                                let sg = cols[b.sg].clone();
+                                eval.add_constraint(sg.clone() * (sg.clone() - one.clone()));
+                                for idx in [&b.m, &b.d] {
+                                    let t = cols[idx[ACC_LIMBS]].clone();
+                                    eval.add_constraint(t.clone() * (t.clone() - one.clone()) * (t - c(2)));
+                                }
+                                let m = big_sum(&b.m);
+                                eval.add_constraint(m.clone() - (one.clone() - sg * c(2)) * acc.clone());
+                                eval.add_constraint(big_sum(&b.d) - (bound - m));
+                            }
+                        }
                     }
                     Mode::Zero => unreachable!(),
                 }

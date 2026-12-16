@@ -255,7 +255,8 @@ inline void requant_tile(uint32_t idst) {
 //   z = mag << K21 (K21 = 21 + k, left in LReg7 by acc_absmax_to_scaler<10>), q in bits 21..30 and the fraction in bits 0..20
 //   q = (z + 0xFFFFF + ((z >> 21) & 1)) >> 21     round half to even
 // and the result is stored with SFPSTORE in INT8 mode, which writes the FPU's integer type into the 16-bit view of DST: the sign in bit
-// 31 of the register (not in bit 7 of a byte), set only if q != 0. k >= -20 (so that K21 >= 1 and the sign shifts out) needs
+// 31 of the register (not in bit 7 of a byte), set only if q != 0. k >= -20 (so that K21 >= 1 and the sign shifts out; -20 is the largest
+// shift the host accepts, `max_requant_shift`, reached by a skip connection with a large shift) needs
 // |acc| <= 1023 * 2^20, which K <= 4096 gives (K * 1023 * 127 < 2^29). Needs LReg4 = the sign bit, LReg5 = 2^20 - 1, LReg6 = 1.
 constexpr std::uint32_t REQUANT_WIDE_FRACTION = 21;
 

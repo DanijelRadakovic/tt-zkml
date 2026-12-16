@@ -11,6 +11,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
 #define ZKML_ACT_WIDE (get_compile_time_arg_val(11) == 10)  // act_lut.hpp: the tables and the values of 10-bit activations
+#include "device/kernels/compute/hw_startup.hpp"
 #include "device/kernels/compute/layer_stages.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
 
@@ -225,7 +226,7 @@ void kernel_main() {
     const uint32_t save_x = EXTRAS ? net::layers_arg_save_x(get_arg_val<uint32_t>(0)) : 0;  // the quantized input is saved for a skip connection
     slot_full[0] = slot_full[1] = false;
     const uint32_t Kt0 = net::layer_arg_kt(get_arg_val<uint32_t>(1));
-    compute_kernel_hw_startup(net::c_x, net::c_out);
+    zkml::hw_startup(net::c_x, net::c_out);
     lut_cursor.reset();
     PACK((zkml::act::begin(net::c_lut, LUT_TILES)));
 
@@ -233,7 +234,7 @@ void kernel_main() {
     {
         DeviceZoneScopedN("QUANT_X");
         scale_pass_rt<true, ACT_MAG>(net::c_x, net::c_scale_x, Mt * Kt0);
-        PACK((zkml::act::state.e = zkml::act::state.last));
+        PACK((zkml::act::note_input()));
         quant_pass_rt<false, false, true, false, false, WIDE>(net::c_x, net::c_act_a, Mt * Kt0, CAP_ACT, 0, save_begin(save_x));
         save_end(save_x, Mt * Kt0);
         PACK((zkml::act::note_saved(save_x)));

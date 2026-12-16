@@ -143,10 +143,21 @@ fn r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven() {
     let ok = net(16, BITS_WIDE).unwrap();
     assert_eq!(ok.specs[0].ko, -17);
     proof::verify(&prove_witness(&ok).unwrap(), &ok.public_inputs()).unwrap();
-    // R9W-2 (info): d = 19 is inside MAX_SKIP_SHIFT but the wide requantization has no shift for it
-    let far = net(19, BITS_WIDE).unwrap();
-    assert_eq!(skip_shift(&far.specs, 0), Some(19));
-    assert!(far.specs[0].ko < -(MAX_SHIFT_WIDE as i32));
+    // R9W-2, FIXED (2026-12-15): d = 18 and 19 with a source at full scale need the shifts 19 and 20, which the wide requantization
+    // has now (the sign-and-magnitude form of its bound check)
+    for (d, shift) in [(18, 19), (19, 20)] {
+        let far = net(d, BITS_WIDE).unwrap();
+        assert_eq!((skip_shift(&far.specs, 0), far.specs[0].ko), (Some(d as i64), -shift));
+        far.check().unwrap();
+        let proof = prove_witness(&far).unwrap();
+        proof::verify(&proof, &far.public_inputs()).unwrap();
+        let mut forged = proof.clone();
+        forged.output[0] -= 1;
+        assert!(proof::verify(&forged, &far.public_inputs()).is_err());
+    }
+    // what is left: d = 20 with a source at full scale would need 21, and `1023 * 2^21` is above the modulus of the field
+    let far = net(20, BITS_WIDE).unwrap();
+    assert_eq!((skip_shift(&far.specs, 0), far.specs[0].ko), (Some(20), -21));
     assert!(far.check().is_err() && prove_witness(&far).is_err());
 }
 

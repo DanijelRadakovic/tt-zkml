@@ -398,22 +398,28 @@ fn bias_at_the_extreme_exponents_of_the_accumulator() {
     }
 }
 
-/// FINDING (low, R9-B1): the documented range of a quantized bias is `|b_q| < 2^23` (spec.rs `BIAS_BITS` and the doc of
-/// `quantize_float_bits`: "None if the result would not be below 2^BIAS_BITS"; the device host refuses a run with `|b_q| >= 2^23`,
-/// tt-zkml-core/src/api/model.cpp), but a float with the shift 1 and the significand `2^24 - 1` rounds UP (a tie, to even) to exactly
-/// `2^23`: `quantize_float_bits` returns `Some(8388608)`, and the proof of that execution verifies. The value is the correct rounding, so
-/// no false arithmetic is accepted: the proof system accepts one more value than the device and the documentation say is supported.
+/// R9-B1, FIXED (2026-12-15): the range of a quantized bias is `|b_q| < 2^23` (spec.rs `BIAS_BITS`; the device host refuses a run with
+/// `|b_q| >= 2^23`), and a float with the shift 1 and the significand `2^24 - 1` rounds UP (a tie, to even) to exactly `2^23`. Such a
+/// bias had a witness and a proof; now `quantize_float_bits` returns `None` for it, there is no witness, and the bias row has the
+/// range check `2^23 - 1 - qa >= 0` (`BCols::top`; the row test of `row_exhaustive.rs` offers the value to the constraints).
 #[test]
-fn finding_a_bias_of_exactly_2_pow_23_is_proven() {
+fn a_bias_that_rounds_to_2_pow_23_is_refused() {
     for bits in [BITS_NARROW, BITS_WIDE] {
         for sign in [0u32, 1] {
             let (w, kexp) = edge_net(bits, &|kexp| vec![float_of(sign, (1 << 24) - 1, 150 - kexp - 1), 0.25]);
-            let w = w.unwrap(); // CURRENT behaviour: a witness exists
-            assert_eq!(w.b_q[0][0].unsigned_abs(), 1 << BIAS_BITS, "kexp {kexp}"); // not BELOW 2^23
-            assert_eq!(quantize_float_bits(w.b_float[0][0].to_bits(), kexp).map(|q| q.unsigned_abs()), Some(1 << BIAS_BITS));
+            assert!(w.is_err(), "{bits} bits, sign {sign}: a bias of 2^23 has a witness");
+            let f = float_of(sign, (1 << 24) - 1, 150 - kexp - 1);
+            assert_eq!(quantize_float_bits(f.to_bits(), kexp), Option::None);
+            // and no row: neither with the correct rounding 2^23 nor with the value below it
+            let q = if sign == 1 { -(1i32 << BIAS_BITS) } else { 1 << BIAS_BITS };
+            assert!(bias_row(kexp as i32, &BCols::new(), 0, float_parts(f), q).is_err());
+            assert!(bias_row(kexp as i32, &BCols::new(), 0, float_parts(f), q - q.signum()).is_err());
+            // control: the largest magnitude below 2^23, from the significand 2^24 - 2, is proven
+            let (w, kexp) = edge_net(bits, &|kexp| vec![float_of(sign, (1 << 24) - 2, 150 - kexp - 1), 0.25]);
+            let w = w.unwrap();
+            assert_eq!(w.b_q[0][0].unsigned_abs(), (1 << BIAS_BITS) - 1, "kexp {kexp}");
             w.check().unwrap();
-            let p = prove_witness(&w).unwrap();
-            assert!(proof::verify(&p, &w.public_inputs()).is_ok()); // CURRENT behaviour: accepted
+            assert!(proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).is_ok());
         }
     }
     // control: one unit in the last place more needs a left shift and has no witness
@@ -421,13 +427,13 @@ fn finding_a_bias_of_exactly_2_pow_23_is_proven() {
     assert!(w.is_err());
 }
 
-/// FINDING (info, R9-B2): with a bias the accumulator of a layer can exceed what the largest right shift of the requantization covers.
-/// `MAX_SHIFT = 20` was chosen because `127 * 127 * 8192 < 127 * 2^20` ("no honest layer needs more", spec.rs); a bias adds up to 2^23 to
-/// that, and an honest execution with K = 8192 saturated inputs and weights and a bias of 2^21 units needs the shift 21: it cannot be proven
-/// (refused, not unsound). The same margin is missing for 10 bits (`MAX_SHIFT_WIDE`, K = 2048).
+/// R9-B2, FIXED (2026-12-15): with a bias the accumulator of a layer can exceed what the largest right shift of a plain layer covers
+/// (`127 * 127 * 8192 < 127 * 2^20`; a bias adds up to 2^23 to that). An honest execution with K at its maximum, saturated inputs and
+/// weights and a bias of 2^22 units needs the shift 21 (7 bits) or 19 (10 bits), which had no proof. `MAX_SHIFT` is 22 and
+/// `MAX_SHIFT_WIDE` 20 now, and it is proven.
 #[test]
-fn finding_a_saturated_layer_with_a_bias_needs_a_shift_above_the_maximum() {
-    for (bits, k, max_shift) in [(BITS_NARROW, MAX_K, MAX_SHIFT), (BITS_WIDE, MAX_K_WIDE, MAX_SHIFT_WIDE)] {
+fn a_saturated_layer_with_a_large_bias_is_proven() {
+    for (bits, k, plain_shift) in [(BITS_NARROW, MAX_K, 20i32), (BITS_WIDE, MAX_K_WIDE, 18)] {
         let run = |bias_units: i64| {
             // inputs of qmax and weights of 127 everywhere: both exponents are 0, q_x = qmax, q_w = 127, and a bias float is its own value
             let (x, w) = (vec![((1 << bits) - 1) as f32; k], vec![127.0f32; k]);
@@ -440,19 +446,26 @@ fn finding_a_saturated_layer_with_a_bias_needs_a_shift_above_the_maximum() {
         // control: a small bias is fine
         let small = run(1000).unwrap();
         small.check().unwrap();
-        assert_eq!(small.specs[0].ko, -(max_shift as i32));
-        // 2^21 units (far below the limit 2^23 of a bias): the honest accumulator is above qmax * 2^max_shift
-        let large = run(1 << 22).unwrap();
-        assert_eq!(large.b_q[0][0], 1 << 22);
-        assert!(large.acc[0][0] as i64 > ((1i64 << bits) - 1) << max_shift);
-        assert_eq!(large.specs[0].ko, -(max_shift as i32) - 1);
-        assert!(large.check().is_err() || prove_witness(&large).is_err()); // CURRENT behaviour: no proof of this honest execution
+        assert_eq!(small.specs[0].ko, -plain_shift);
+        // 2^22 units (below the limit 2^23 of a bias), of either sign: the accumulator is above qmax * 2^plain_shift
+        for sign in [1i64, -1] {
+            let large = run(sign * (1 << 22)).unwrap();
+            assert_eq!(large.b_q[0][0] as i64, sign * (1 << 22));
+            assert_eq!(large.specs[0].ko, if sign > 0 { -plain_shift - 1 } else { -plain_shift }, "{bits} bits, sign {sign}");
+            large.check().unwrap();
+            let proof = prove_witness(&large).unwrap();
+            proof::verify(&proof, &large.public_inputs()).unwrap();
+            let mut forged = proof.clone();
+            forged.output[0] += 1;
+            assert!(proof::verify(&forged, &large.public_inputs()).is_err());
+        }
     }
 }
 
 /// R9-B3, FIXED: a network whose first layer has a bias, on an all-zero input (a blank image). The exponent of an all-zero tensor is the
-/// mark 127, which now counts as 0 in the chain of exponents (`chain_exponent`): the accumulator has the exponent of the weights, the
-/// bias is quantized there, and the execution is proven. Before, the chain was 127 off and the statement was refused (as the device's
+/// mark 127; in the chain of exponents an all-zero input counts as the nominal exponent of an input of the range [-1, 1)
+/// (`input_exponent`: the bits of the activations; it counted as 0 until 2026-12-15): the accumulator has that exponent plus the
+/// weights', the bias is quantized there, and the execution is proven. Before, the chain was 127 off and the statement was refused (as the device's
 /// host refused the run).
 #[test]
 fn an_all_zero_input_of_a_layer_with_a_bias_is_proven() {
@@ -464,9 +477,9 @@ fn an_all_zero_input_of_a_layer_with_a_bias_is_proven() {
             zero.check().unwrap();
             let s = zero.specs[0];
             assert_eq!(s.kx, 127, "the input is all zero");
-            assert_eq!(acc_exponent(&zero.specs, 0), s.kw as i64, "the accumulator has the exponent of the weights");
+            assert_eq!(acc_exponent(&zero.specs, 0), bits as i64 + s.kw as i64, "the accumulator has the nominal exponent of the input plus the weights'");
             // the accumulator of every row is the bias at that exponent
-            let want: Vec<i32> = b.iter().map(|v| quantize_float_bits(v.to_bits(), s.kw as i64).unwrap()).collect();
+            let want: Vec<i32> = b.iter().map(|v| quantize_float_bits(v.to_bits(), bits as i64 + s.kw as i64).unwrap()).collect();
             assert_eq!(zero.b_q[0], want);
             assert!(zero.acc[0].chunks(n).all(|row| row == want));
             let proof = prove_witness(&zero).unwrap();

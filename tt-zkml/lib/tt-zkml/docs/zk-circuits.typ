@@ -339,7 +339,7 @@ the element: $n_(l+1)$, and $1$ for the last layer whose output is public). Colu
   [Mode], [Condition and columns],
   [Zero], [$k_o = 127$ ($max |a| = 0$). Columns: $a, o$.],
   [Left($k_o$)], [$0 <= k_o <= 6$. Columns: $a, o$, [ReLU: $p, a_p, "ap"[4], "ng"[4]$], $s_a$, $h_p, h_n, h_v[4]$.],
-  [Right($s$)], [$k_o = -s$, $1 <= s <= 20$. Columns: $a, o$, [ReLU columns], $e, "half", v_1[n_s], v_2[n_s], u_1[4], u_2[4]$, $h_p, h_n, h_v[4]$ with $n_s = ceil(s slash 7)$.],
+  [Right($s$)], [$k_o = -s$, $1 <= s <= 22$. Columns: $a, o$, [ReLU columns], $e, "half", v_1[n_s], v_2[n_s], u_1[4], u_2[4]$, $h_p, h_n, h_v[4]$ with $n_s = ceil(s slash 7)$. For $s = 22$ (the _large_ shift): $"sg", M[5], D[5]$ in place of $u_1, u_2$, and no $"ap"$, $"ng"$.],
 )
 
 Let $a' = a_p$ with a ReLU and $a' = a$ without; $H = 2^(s-1)$; $"rem" := a' - o dot 2^s$; $T$ = the smallest integer with $T dot 2^(k_o + 1) > 127$
@@ -358,7 +358,9 @@ Let $a' = a_p$ with a ReLU and $a' = a$ without; $H = 2^(s-1)$; $"rem" := a' - o
   [R7], [Right: $e ("rem"^2 - H^2) = 0$], [a tie has $|"rem"| = H$],
   [R8], [Right: $e (o - 2 "half") = 0$], [and an even $o$],
   [R9, R10], [Right: $(1 - e)(sum v_1 - (H - 1 + "rem")) = 0$, $(1 - e)(sum v_2 - (H - 1 - "rem")) = 0$], [not a tie: $|"rem"| <= H - 1$ (two-sided bound)],
-  [R11, R12], [Right: $sum u_1 - (127 dot 2^s - a) = 0$, $sum u_2 - (127 dot 2^s + a) = 0$], [$|a| <= 127 dot 2^s$ for the *raw* accumulator ($op("Limbs")$)],
+  [R11, R12], [Right, $s <= 21$: $sum u_1 - (127 dot 2^s - a) = 0$, $sum u_2 - (127 dot 2^s + a) = 0$], [$|a| <= 127 dot 2^s$ for the *raw* accumulator ($op("Limbs")$)],
+  [R11b], [Right, $s = 22$: $"sg" ("sg" - 1) = 0$, $t (t - 1)(t - 2) = 0$ for the top limb $t$ of $M$ and of $D$, $M - (1 - 2 "sg") a = 0$, $D - (127 dot 2^s - M) = 0$], [the same bound as a sign and a magnitude. $M$ and $D$ are four limbs ($op("Limbs")$) plus $2^(28) t$, so both are in $[0, 2^(30) - 2]$, their sum is below $p$ and $M + D = 127 dot 2^s$ holds in the integers: $0 <= M <= 127 dot 2^s$, $a = plus.minus M$. ($254 dot 2^(22)$ does not fit the four limbs of $u_1$, $u_2$.)],
+  [R12b], [Right, $s = 22$, ReLU: $p + "sg" - 1 = 0$ in place of R3, R4], [$p = 1 ==> a = M >= 0$, $p = 0 ==> a = -M <= 0$],
   [R13, R14], [$h_p (h_p - 1) = 0$, $h_n (h_n - 1) = 0$], [bits: the "largest" row has a positive / negative accumulator],
   [R15], [$(h_p + h_n)(1 - "real") = 0$], [only a real row can be it],
   [R16], [$h_p (a - T) + h_n (-a - T) - sum h_v = 0$], [$|a| >= T$ on that row ($op("Limbs")$), i.e. $|a| dot 2^(k_o+1) > 127$],
@@ -562,21 +564,22 @@ The verifier's work is proportional to the input and the output, not to the mode
 = Supported ranges and the integer bounds that prevent wrap-around
 
 Statements outside these ranges are refused by prover and verifier (never unsound):
-$k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 20$; at most 1024 layers (the depth the device runs); every tensor at most $2^(24)$ elements;
+$k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 22$ (a layer without a bias and a skip connection needs at most 20; with them, which this document does not describe, the accumulator is $b_q + a_s dot 2^d + x dot w$ with $|b_q| < 2^(23)$ and $d <= 20$, and needs up to 22); at most 1024 layers (the depth the device runs); every tensor at most $2^(24)$ elements;
 a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the slope of a leaky ReLU is in $[0, 1]$; a softmax layer has at most 1024 features; the total number of range and
 activation lookups of all components (rows times lookups per row, padding included) must be below $p$.
 
 #ctable((auto, auto, 1fr),
   [Quantity], [Bound], [Why it is below $p = 2^31 - 1$ (no wrap-around)],
   [$x$, $w$, $o$], [$[-127, 127]$], [range checked],
-  [$a$], [$|a| <= 127^2 dot 8192 < 2^(28)$], [$K <= 8192$],
+  [$a$], [$|a| <= 127^2 dot 8192 < 2^(28)$; with a bias and a skip connection $<= 127 dot 2^(22) < 2^(29)$], [$K <= 8192$; the bound of the requantization (R11, R12, R11b)],
   [$m$], [$< 2^(24)$ (input), $< 2^(29)$ (weights)], [input: pinned to the public float by the `Float` lookup; weights: the committed value, limb checked (T0c)],
   [$q_a p_2$], [$<= 127 dot 2^(24) = 2.13 dot 10^9$], [$"sh" <= 24$ unless $c = 1$, where $q_a = 0$],
-  [$o dot 2^s$, $s <= 20$], [$<= 127 dot 2^(20)$], [$o$ is range checked],
+  [$o dot 2^s$, $s <= 22$], [$<= 127 dot 2^(22)$], [$o$ is range checked],
   [$a dot 2^(k_o)$, $k_o <= 6$], [$<= 127 dot 64$], [$|a| <= 127$ is range checked in Left mode (and $s_a$ checks the scaled value)],
   [range and `Act` lookup counts], [$< p$], [checked for the whole statement (LogUp counts are modulo $p$)],
   [$t = T[r]$], [$[-127, 127]$], [a row of an activation table (constants)],
   [limb sums], [$< 2^(29)$], [four limbs of at most 254],
-  [$u_1, u_2 = 127 dot 2^s plus.minus a$], [$<= 254 dot 2^(20) < 2^(29)$], [$|a| <= 127 dot 2^s$ and $s <= 20$],
+  [$u_1, u_2 = 127 dot 2^s plus.minus a$], [$<= 254 dot 2^(21) < 2^(29)$], [$|a| <= 127 dot 2^s$ and $s <= 21$],
+  [$M$, $D$ ($s = 22$)], [$<= 2^(30) - 2 < p slash 2$], [four limbs of at most 254 and a top limb of 0, 1 or 2 with the weight $2^(28)$],
   [$h_v = 2m - 127 p_2 - 1$], [$< 2^(25)$], [$"sh" <= 20$ is forced when $h = 1$],
 )

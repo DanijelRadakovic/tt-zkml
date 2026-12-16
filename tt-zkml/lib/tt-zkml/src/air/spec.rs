@@ -15,11 +15,16 @@ pub const BITS_NARROW: u32 = 7;
 pub const BITS_WIDE: u32 = 10;
 /// Wide activations: `1023 * 127 * K < 2^28` keeps every accumulator-sized value inside the limbs, as [`MAX_K`] does for 7 bits.
 pub const MAX_K_WIDE: usize = 2048;
-/// Wide activations: the largest right shift of the requantization. `max|acc| <= 1023 * 127 * MAX_K_WIDE < 1023 * 2^18`, and the bound check
-/// `1023 * 2^s -+ acc >= 0` needs `2 * 1023 * 2^s` inside its four limbs (at most `254 * (128^4 - 1) / 127 = 2^29 - 2`): `s <= 18`.
-pub const MAX_SHIFT_WIDE: u32 = 18;
+/// Wide activations: the largest right shift of the requantization. The bound `1023 * 2^s` of the accumulators has to stay below half
+/// the modulus (`2^30`), so that a signed accumulator is one field element without doubt: `s <= 20` (`1023 * 2^20 < 2^30`). That
+/// covers every layer with a bias and a skip connection whose shift is at most 19: `1023 * 2^19 + 1023 * 127 * MAX_K_WIDE + 2^23 <
+/// 1023 * 2^20`. (A skip connection with the shift 20 and added values near 1023 would need `s = 21`, which a field of 31 bits cannot
+/// hold: it is refused.) Until 2026-12-15 the limit was 18, what the four limbs of the two-sided bound check hold; shifts of 19 and 20
+/// use the sign-and-magnitude form of the check (`RqBig` in kind.rs).
+pub const MAX_SHIFT_WIDE: u32 = 20;
 const _: () = assert!(1023 * 127 * (MAX_K_WIDE as u64) < 1 << 28);
-const _: () = assert!(2 * 1023 * (1u64 << MAX_SHIFT_WIDE) <= (1 << 29) - 2 && 1023 * 127 * (MAX_K_WIDE as u64) <= 1023 << MAX_SHIFT_WIDE);
+const _: () = assert!((1023u64 << MAX_SHIFT_WIDE) < 1 << 30);
+const _: () = assert!((1023u64 << 19) + 1023 * 127 * (MAX_K_WIDE as u64) + (1 << 23) <= 1023 << MAX_SHIFT_WIDE);
 fn bits_narrow() -> u32 {
     BITS_NARROW
 }
@@ -30,9 +35,13 @@ pub const LIMB_BASE: u32 = 1 << LIMB_BITS;
 pub const ACC_LIMBS: usize = 4;
 /// `127 * 127 * K < 2^28` keeps every accumulator-sized value inside the limbs (and far below the M31 modulus).
 pub const MAX_K: usize = 8192;
-/// Largest right shift of the requantization. `max|acc| <= 127 * 127 * MAX_K < 127 * 2^20`, so no honest layer needs more, and `254 * 2^20` fits the
-/// four limbs of the bound check (`< 2^29`) with no wrap-around in M31.
-pub const MAX_SHIFT: u32 = 20;
+/// Largest right shift of the requantization: what the largest accumulator of a layer with a bias and a skip connection needs,
+/// `127 * 2^20 + 127 * 127 * MAX_K + 2^23 <= 127 * 2^22` (a plain layer, `127 * 127 * MAX_K < 127 * 2^20`, needs 20, the limit until
+/// 2026-12-15). Up to 21 the bound check is the two-sided one in four limbs (`254 * 2^21 <= 2^29 - 2`); 22 uses the sign-and-magnitude
+/// form (`RqBig` in kind.rs). `127 * 2^22 < 2^30`: no wrap-around in M31.
+pub const MAX_SHIFT: u32 = 22;
+const _: () = assert!((127u64 << MAX_SKIP_SHIFT) + 127 * 127 * (MAX_K as u64) + (1 << 23) <= 127 << MAX_SHIFT);
+const _: () = assert!((127u64 << MAX_SHIFT) < 1 << 30);
 /// Limits that keep a verifier's work and memory bounded by the statement it is given.
 ///
 /// `MAX_LAYERS` is the depth the device runs (`max_layers` of tt-zkml-core, set by the run-time arguments of its kernels). Nothing in the
@@ -132,7 +141,8 @@ pub struct LayerSpec {
     pub n: usize,
     pub act: Activation,
     /// The exponent of `scaler_out`: `out` is `acc * 2^ko` rounded. `ko >= 41` stands for "all accumulators are zero" (the device writes 127).
-    /// (An all-zero tensor, here or by `kw` or `kx`, counts as the exponent 0 in the chain of exponents: [`chain_exponent`].)
+    /// (An all-zero tensor, here or by `kw`, counts as the exponent 0 in the chain of exponents: [`chain_exponent`]; an all-zero
+    /// input, `kx`, as the nominal one of [`input_exponent`].)
     pub ko: i32,
     /// The exponent of `scaler_w`: `q_w = round_half_even(w * 2^kw)`. `kw >= 127` stands for "all weights are zero".
     pub kw: i32,
@@ -157,6 +167,12 @@ pub struct LayerSpec {
 
 /// The largest shift of the activations a skip connection adds: `1023 * 2^20` stays below `2^30`, so the sum in the matmul constraint
 /// (the dot product below `2^28`, the bias below `2^24`) cannot reach the modulus. The device has the same limit.
+///
+/// This is the limit of the CONSTRAINT, not what always has a proof: a large `a * 2^d` can make the accumulator need a requantization
+/// shift above the largest one (18 with 10-bit activations, 20 with 7), and that run is refused. Always provable: `d <= 18` with 10-bit
+/// activations (19 and 20 are refused when the source is near +-1023) and `d <= 19` with 7 bits (20 is refused when an added +-127
+/// meets a dot product of the same sign). Audit finding C1 / R9W-2; `d` near 19 means a source about a million times coarser than
+/// the accumulator, which a residual network does not have.
 pub const MAX_SKIP_SHIFT: i64 = 20;
 /// A skip connection whose source is FINER than the accumulator (`d < 0`) is rounded to the accumulator's exponent: the added value is
 /// `RNE(a / 2^s)` with `s = min(-d, MAX_SKIP_ROUND)` ([`skip_round`]). Beyond 11 bits every activation (at most 1023) rounds to 0, so
@@ -193,12 +209,16 @@ pub fn quantize_float_bits(bits: u32, k: i64) -> Option<i32> {
     } else {
         return None;
     };
+    // (a tie at the shift 1 rounds the largest significand up to exactly 2^BIAS_BITS: not below it, so not a supported bias)
+    if q >> BIAS_BITS != 0 {
+        return None;
+    }
     Some(if bits >> 31 != 0 { -(q as i32) } else { q as i32 })
 }
 
 /// The exponent of the accumulator of layer `l`: of its input plus of its weights (a bias and a skip connection are added at this scale).
 pub fn acc_exponent(specs: &[LayerSpec], l: usize) -> i64 {
-    let e_in = if l == 0 { chain_exponent(specs[0].kx) } else { exponents(specs)[l - 1].1 };
+    let e_in = if l == 0 { input_exponent(specs[0].kx, specs[0].bits) } else { exponents(specs)[l - 1].1 };
     e_in + chain_exponent(specs[l].kw)
 }
 
@@ -209,6 +229,25 @@ pub fn acc_exponent(specs: &[LayerSpec], l: usize) -> i64 {
 /// (`zkml::network::chain_exponent`).
 pub fn chain_exponent(k: i32) -> i64 {
     if k >= 127 { 0 } else { k as i64 }
+}
+
+/// The exponent of the INPUT of a network in the chain: its own, `kx`, or, for an input that is all zero (the mark 127), a nominal
+/// one: the bits of the activations (7, or 10), which is the exponent of an input whose largest magnitude is in `[1/2, 1)`. So a
+/// batch of zeros is treated like an ordinary input of the range `[-1, 1)`: the bias of the first layer is quantized as finely as
+/// for one. (Until 2026-12-15 it counted as 0, like the other all-zero tensors: the bias then had the precision of the weights'
+/// exponent alone, and with large weights a small bias was proven as 0: audit Z2.) An all-zero input of a model whose ordinary
+/// inputs are much larger than 1 gets a FINER scale than they do, and a bias that fits for them can be too large for it
+/// (`|b_q| < 2^23`): refused, with a message. The device and its host use the same rule (`zkml::network::input_exponent`).
+pub fn input_exponent(kx: i32, bits: u32) -> i64 {
+    if kx >= 127 { bits as i64 } else { kx as i64 }
+}
+
+/// The exponent of the requantized values of a layer: `e_in + kw + ko`, or, for a layer whose accumulators are all zero (`ko` is the
+/// mark 127), the same nominal exponent as an all-zero input has ([`input_exponent`]): its values are an all-zero tensor of
+/// activations too. (Counted as `e_in + kw + 0`, an all-zero first layer under an all-zero input would hand the nominal exponent of
+/// the input PLUS the exponent of its weights to the next layer, whose bias would then be quantized far too finely to fit.)
+pub fn layer_exponent(e_in: i64, kw: i32, ko: i32, bits: u32) -> i64 {
+    if ko >= 127 { bits as i64 } else { e_in + chain_exponent(kw) + ko as i64 }
 }
 
 /// The shift `d` of the skip connection of layer `l` (`None`: the layer has none): the added activations `a` enter the accumulator as
@@ -223,7 +262,7 @@ pub fn skip_shift(specs: &[LayerSpec], l: usize) -> Option<i64> {
     if source_is_zero(specs, s) {
         return Some(0);
     }
-    let e_src = if s < 0 { chain_exponent(specs[0].kx) } else { exponents(specs).get(s as usize)?.1 };
+    let e_src = if s < 0 { input_exponent(specs[0].kx, specs[0].bits) } else { exponents(specs).get(s as usize)?.1 };
     Some(acc_exponent(specs, l) - e_src)
 }
 
@@ -395,11 +434,11 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
 /// table activation) and the exponent of its output, which is the `e_in` of the next layer (`kx` for layer 0). `e_out` is `e`, or 7 after a sigmoid
 /// a tanh or a softmax (10 with 10-bit activations). The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
 pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
-    let mut e_in = specs.first().map_or(0, |s| chain_exponent(s.kx));
+    let mut e_in = specs.first().map_or(0, |s| input_exponent(s.kx, s.bits));
     specs
         .iter()
         .map(|s| {
-            let e = e_in + chain_exponent(s.kw) + chain_exponent(s.ko);
+            let e = layer_exponent(e_in, s.kw, s.ko, s.bits);
             e_in = s.act.output_exponent_bits(e, s.bits);
             (e, e_in)
         })
@@ -536,12 +575,17 @@ mod activation_tests {
     fn exponents_follow_the_layers() {
         let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None };
         let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
-        // (the last layer has zero weights and zero accumulators: their mark 127 counts as 0 in the chain, the exponent stays 6)
-        assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (6, 6)]);
+        // (the last layer has zero accumulators: an all-zero tensor of activations, which has the nominal exponent, the 7 bits)
+        assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (7, 7)]);
+        assert_eq!(acc_exponent(&specs, 3), 6, "all-zero weights count as the exponent 0: the accumulator keeps the exponent of its input");
         assert_eq!((chain_exponent(126), chain_exponent(127), chain_exponent(200), chain_exponent(-122)), (126, 0, 0, -122));
-        // an all-zero input: the accumulator of layer 0 has the exponent of its weights
+        assert_eq!((input_exponent(5, 7), input_exponent(127, 7), input_exponent(127, 10), input_exponent(-3, 10)), (5, 7, 10, -3));
+        assert_eq!((layer_exponent(5, 6, -8, 7), layer_exponent(5, 6, 127, 7), layer_exponent(5, 127, 127, 10), layer_exponent(5, 127, -2, 10)), (3, 7, 10, 3));
+        // an all-zero input: as if it were an ordinary input of the range [-1, 1), the nominal exponent 7 (10 with 10-bit activations)
         let zero_x = [LayerSpec { kx: 127, ..spec(Activation::Relu, -8, 6) }];
-        assert_eq!((acc_exponent(&zero_x, 0), exponents(&zero_x)), (6, vec![(-2, -2)]));
+        assert_eq!((acc_exponent(&zero_x, 0), exponents(&zero_x)), (13, vec![(5, 5)]));
+        let zero_wide = [LayerSpec { kx: 127, bits: 10, ..spec(Activation::Relu, -8, 6) }];
+        assert_eq!((acc_exponent(&zero_wide, 0), exponents(&zero_wide)), (16, vec![(8, 8)]));
     }
 
     #[test]

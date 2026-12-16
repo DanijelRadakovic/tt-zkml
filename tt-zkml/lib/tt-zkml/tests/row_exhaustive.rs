@@ -30,7 +30,7 @@ use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::SecureField;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, Relation};
 
-use tt_zkml::air::kind::{ActUse, QCols, RqCols, SmCols, act_table_id, tag_acc, tag_fhit, tag_hit, tag_pre, tag_w, tag_x};
+use tt_zkml::air::kind::{ActUse, BIAS_QMAX, BIG_TOP_WEIGHT, QCols, RqCols, SmCols, act_table_id, tag_acc, tag_fhit, tag_hit, tag_pre, tag_w, tag_x};
 use tt_zkml::air::spec::{Activation, BITS_NARROW, BITS_WIDE, LayerSpec, Mode, activate};
 use tt_zkml::air::{Kind, Lookups, NetEval, Which};
 
@@ -171,6 +171,9 @@ fn limbs(value: BaseField, n: usize) -> Option<Vec<BaseField>> {
 /// then holds, and only the range check of that limb can refuse the row. That is what notices a missing range check of a limb where the
 /// range matters (audit round 9: with canonical or zero limbs only, no row ever offered a limb outside the table).
 fn put(cols: &mut [BaseField], idx: &[usize], value: BaseField) {
+    if idx.is_empty() {
+        return;
+    }
     if let Some(l) = limbs(value, idx.len()) {
         for (&i, l) in idx.iter().zip(l) {
             cols[i] = l;
@@ -235,6 +238,8 @@ fn assert_limb_groups_were_tried(labels: &[&str]) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Dev {
     None,
+    /// the bound of a large shift: the magnitude column is this value, not `+-acc`
+    BigM(i64),
     Ap(i64),
     Sa(i64),
     Half(i64),
@@ -263,7 +268,8 @@ fn field_int(v: SecureField) -> Option<i64> {
 // Requantization rows
 
 /// The only row a prover can build for these interface values and flags (every other column is forced), if its limb groups have a decomposition.
-fn requant_row(spec: &LayerSpec, c: &RqCols, acc: i64, out: i64, p: u32, e: u32, hp: u32, hn: u32, dev: Dev) -> Option<Vec<BaseField>> {
+/// `big`: for the bound of a large shift (`RqBig`), the free choices of its columns: the sign flag and the top limbs of `M` and of `D`.
+fn requant_row(spec: &LayerSpec, c: &RqCols, acc: i64, out: i64, p: u32, e: u32, hp: u32, hn: u32, dev: Dev, big: (u32, u32, u32)) -> Option<Vec<BaseField>> {
     let mut cols = vec![BaseField::from(0u32); c.total];
     cols[c.acc] = f(acc);
     cols[c.out] = f(out);
@@ -315,6 +321,16 @@ fn requant_row(spec: &LayerSpec, c: &RqCols, acc: i64, out: i64, p: u32, e: u32,
             }
             put(&mut cols, &r.u1_limbs, f(qmax << s) - f(acc));
             put(&mut cols, &r.u2_limbs, f(qmax << s) + f(acc));
+            if let Some(b) = &r.big {
+                let (sg, tm, td) = big;
+                let top = f(BIG_TOP_WEIGHT as i64);
+                cols[b.sg] = BaseField::from(sg);
+                let m = if let Dev::BigM(v) = dev { f(v) } else { (f(1) - BaseField::from(2 * sg)) * f(acc) };
+                cols[b.m[4]] = BaseField::from(tm);
+                put(&mut cols, &b.m[..4], m - BaseField::from(tm) * top);
+                cols[b.d[4]] = BaseField::from(td);
+                put(&mut cols, &b.d[..4], f(qmax << s) - m - BaseField::from(td) * top);
+            }
             if let Some(hl) = c.wide.as_ref().and_then(|w| w.half.as_ref()) {
                 let half = cols[r.half];
                 put(&mut cols, hl, half + f(qmax / 2));
@@ -347,12 +363,22 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
         Mode::Right(s) => acc.abs() <= qmax << s,
     };
     let t = spec.hit_threshold() as i64;
-    // An accumulator is a field element; the integer it stands for is its signed representative (the matmul pins it to an integer below 2^28 in
-    // magnitude). Values given as other representatives are the same rows.
+    // An accumulator is a field element; the integer it stands for is its signed representative (the bound of the requantization is below
+    // half the modulus at every shift). Values given as other representatives are the same rows.
     let mut accs: Vec<i64> = accs.iter().map(|&a| { let r = a.rem_euclid(P); if r > P / 2 { r - P } else { r } }).collect();
     accs.sort();
     accs.dedup();
     let accs = &accs[..];
+    // the bound of a large shift: every sign flag (also one that is not a bit) with every top limb (also the ones above 2, up to 7:
+    // with them a magnitude and its difference to the bound reach every field element)
+    let is_big = c.right.as_ref().is_some_and(|r| r.big.is_some());
+    let bigs: Vec<(u32, u32, u32)> = if is_big {
+        (0..3u32).flat_map(|sg| (0..8u32).flat_map(move |tm| (0..8u32).map(move |td| (sg, tm, td)))).collect()
+    } else {
+        vec![(0, 0, 0)]
+    };
+    // (with a magnitude that is not the accumulator's: the honest choices of the rest)
+    let bigs_dev: Vec<(u32, u32, u32)> = (0..2u32).flat_map(|sg| (0..3u32).flat_map(move |tm| (0..3u32).map(move |td| (sg, tm, td)))).collect();
     let flags: Vec<(u32, u32, u32, u32)> = if spec.mode() == Mode::Zero {
         vec![(0, 0, 0, 0)]
     } else {
@@ -368,13 +394,20 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
             let honest_out = if bound_ok(acc) { Some(activate(acc as i32, &spec) as i64) } else { None };
             for &out in outs {
                 for &(p, e, hp, hn) in &flags {
-                  let devs: Vec<Dev> = if deviations {
+                  let big_devs = |acc: i64| -> Vec<Dev> {
+                      let bound = match spec.mode() { Mode::Right(s) => qmax << s, _ => 0 };
+                      vec![Dev::BigM(0), Dev::BigM(bound), Dev::BigM(acc.abs() % (bound + 1)), Dev::BigM(1)]
+                  };
+                  let devs: Vec<Dev> = if is_big {
+                      std::iter::once(Dev::None).chain(big_devs(acc)).collect()
+                  } else if deviations {
                       vec![Dev::None, Dev::Ap(acc), Dev::Ap(0), Dev::Ap(-acc), Dev::Ap(acc.abs()), Dev::Sa(0), Dev::Sa(out), Dev::Half(0), Dev::Half((out - 1) / 2), Dev::Half(out)]
                   } else {
                       vec![Dev::None]
                   };
                   for dev in devs {
-                    let Some(cols) = requant_row(&spec, &c, acc, out, p, e, hp, hn, dev) else { continue };
+                   for &big in if matches!(dev, Dev::BigM(_)) { &bigs_dev } else { &bigs } {
+                    let Some(cols) = requant_row(&spec, &c, acc, out, p, e, hp, hn, dev, big) else { continue };
                     count.candidates += 1;
                     let mut interface = vec![oracle.tensor(tag_acc(0), i, j, f(acc)), oracle.tensor(tag_x(1), i, j, f(out))];
                     if c.hit.is_some() {
@@ -389,6 +422,9 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
                         }
                         if let Some(r) = &c.right {
                             groups.extend([("requant v1", &r.v1_limbs[..]), ("requant v2", &r.v2_limbs[..]), ("requant u1", &r.u1_limbs[..]), ("requant u2", &r.u2_limbs[..])]);
+                            if let Some(b) = &r.big {
+                                groups.extend([("requant big m", &b.m[..4]), ("requant big d", &b.d[..4])]);
+                            }
                         }
                         if let Some(h) = &c.hit {
                             groups.push(("requant hit", &h.limbs[..]));
@@ -422,6 +458,7 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
                     } else {
                         honest_accepted = true;
                     }
+                   }
                   }
                 }
             }
@@ -480,6 +517,59 @@ fn requantization_rows_exhaustive() {
     }
     println!("requantization rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
     assert!(count.accepted > 100);
+}
+
+/// The LARGE shifts (22 with 7-bit activations, 19 and 20 with 10 bits; and 21 with 7 bits, the last one of the two-sided bound check):
+/// the accumulator as a sign and a magnitude (`RqBig`). Accumulators around the rounding boundaries of a few quotients, around the
+/// bound `qmax * 2^s` on both sides, around the weights of the top limbs (`2^28`, `2^29`, `2^29 - 2 + t * 2^28`), around half the
+/// modulus (where an integer and its negative are one field element) and the values a wrap-around would use. Every sign flag 0, 1, 2
+/// and every top limb 0 to 3 is offered for every row. With and without a ReLU (whose range checks are replaced by `p = 1 - sg` here).
+#[test]
+fn large_shift_requantization_rows() {
+    let oracle = Oracle::new();
+    let mut count = Count::default();
+    for (bits, shifts) in [(BITS_NARROW, vec![21u32, 22]), (BITS_WIDE, vec![19, 20])] {
+        let qmax = (1i64 << bits) - 1;
+        for s in shifts {
+            let (unit, half, bound) = (1i64 << s, 1i64 << (s - 1), qmax << s);
+            let mut accs: Vec<i64> = Vec::new();
+            for q in [0i64, 1, qmax / 2, qmax - 1, qmax, qmax + 1] {
+                for d in [-half - 1, -half, -half + 1, 0, half - 1, half, half + 1] {
+                    accs.extend([q * unit + d, -(q * unit + d)]);
+                }
+            }
+            for v in [bound, 1 << 28, 1 << 29, (1 << 29) - 2, (1 << 29) - 2 + (1 << 28), (1 << 30) - 2, 1 << 30, P / 2, (P + 1) / 2, P - bound, P - 1, 2 * bound] {
+                for d in -1..=1 {
+                    accs.extend([v + d, -(v + d)]);
+                }
+            }
+            // magnitudes that only a top limb above 2 holds (their difference to the bound is then another such value)
+            for t in 3..=7i64 {
+                for j in [0i64, 1, (1 << 29) - 2] {
+                    accs.extend([t * (1 << 28) + j, -(t * (1 << 28) + j)]);
+                }
+            }
+            accs.sort();
+            accs.dedup();
+            let mut outs: Vec<i64> = (0..=2).chain(qmax / 2..=qmax / 2 + 1).chain(qmax - 1..=qmax + 2).collect();
+            outs.extend(outs.clone().iter().map(|o| -o));
+            let wrap = 1i64 << (31 - s);
+            for q in [0i64, qmax] {
+                outs.extend([q + wrap, -q - wrap, q - wrap]);
+            }
+            outs.retain(|o| o.abs() <= (P - 1) / 2);
+            outs.sort();
+            outs.dedup();
+            for relu in [false, true] {
+                let sp = LayerSpec { bits, ..spec(relu, -(s as i32)) };
+                assert_eq!(RqCols::new(&sp).right.unwrap().big.is_some(), (bits, s) != (BITS_NARROW, 21), "which shifts have the large bound");
+                check_requant(&oracle, sp, &accs, &outs, false, &mut count);
+            }
+        }
+    }
+    println!("large shifts: {} candidate rows, {} accepted", count.candidates, count.accepted);
+    assert!(count.accepted > 100);
+    assert_limb_groups_were_tried(&["requant big m", "requant big d", "requant v1", "requant v2", "requant hit"]);
 }
 
 /// The same for the 10-bit activations (`bits: 10`: outputs in `[-1023, 1023]`, the range checks by limbs). The outputs tried are the ones around
@@ -1055,6 +1145,7 @@ fn bias_rows_exhaustive() {
     use tt_zkml::air::kind::{BCols, tag_b};
     let oracle = Oracle::new();
     let mut count = Count::default();
+    let mut refused_at_the_limit = 0;
     let b = BCols::new();
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum BDev {
@@ -1205,6 +1296,7 @@ fn bias_rows_exhaustive() {
                             if dev != BDev::ZeroNowrap {
                                 group(&mut cols, &b.nowrap, n2 - f(1) - qa, raw_of(dev, BDev::RawNowrap));
                             }
+                            put(&mut cols, &b.top, f(BIAS_QMAX as i64) - qa);
                             if e == 1 {
                                 group(&mut cols, &b.half, qa * f(1 << 30), raw_of(dev, BDev::RawHalf));
                             } else {
@@ -1225,8 +1317,9 @@ fn bias_rows_exhaustive() {
                                 let Some(nums) = oracle.accept(&kind, &pre, &[f(ms_), f(mm), f(me)], &cols, &interface) else { continue };
                                 count.accepted += 1;
                                 refuse_limbs_outside_the_table(&oracle, &kind, &pre, &[f(ms_), f(mm), f(me)], &cols, &interface, &[
-                                    ("bias m", &b.ml[..]), ("bias qa", &b.qal[..]), ("bias half", &b.half[..]), ("bias v1", &b.v1[..]), ("bias v2", &b.v2[..]), ("bias nowrap", &b.nowrap[..]),
+                                    ("bias m", &b.ml[..]), ("bias qa", &b.qal[..]), ("bias half", &b.half[..]), ("bias v1", &b.v1[..]), ("bias v2", &b.v2[..]), ("bias nowrap", &b.nowrap[..]), ("bias top", &b.top[..]),
                                 ]);
+                                assert!(q.abs() <= BIAS_QMAX as i64, "SOUNDNESS: a bias of 2^23 or more is accepted: raw {raw} m {m} sign {sign} q {q}");
                                 let ctx = format!("raw {raw} m {m} sign {sign} q {q} flags c={cl} e={e} real {real} deviation {dev:?}");
                                 assert!(bit, "SOUNDNESS: a row of a float whose sign is not a bit is accepted: {ctx}");
                                 assert!((0..=1).contains(&cl) && (0..=1).contains(&e), "SOUNDNESS: a row with a flag that is not a bit is accepted: {ctx}");
@@ -1240,7 +1333,13 @@ fn bias_rows_exhaustive() {
                     }
                 }
                 // an honest float (a significand below 2^24) with a supported shift has its row
-                if bit && raw >= 1 && raw - 25 <= 254 && m < 1 << 24 {
+                // (but not the one whose rounding is exactly 2^23, the tie of the largest significand at the shift 1: outside the range of a bias)
+                let too_large = raw == 1 && m == (1 << 24) - 1;
+                if bit && too_large {
+                    assert!(!honest_accepted, "SOUNDNESS: the bias that rounds to 2^23 has a row");
+                    refused_at_the_limit += 1;
+                }
+                if bit && raw >= 1 && raw - 25 <= 254 && m < 1 << 24 && !too_large {
                     assert!(honest_accepted, "COMPLETENESS: the honest bias row is not accepted: raw {raw} m {m} sign {sign}");
                 }
             }
@@ -1248,7 +1347,8 @@ fn bias_rows_exhaustive() {
     }
     println!("bias rows: {} candidate rows, {} accepted", count.candidates, count.accepted);
     assert!(count.accepted > 200);
-    assert_limb_groups_were_tried(&["bias m", "bias qa", "bias half", "bias v1", "bias v2", "bias nowrap"]);
+    assert!(refused_at_the_limit > 0, "the bias that rounds to 2^23 was not among the candidates");
+    assert_limb_groups_were_tried(&["bias m", "bias qa", "bias half", "bias v1", "bias v2", "bias nowrap", "bias top"]);
 }
 
 /// A matmul row of a layer with a bias and a skip connection: `acc = x @ w + b + a * 2^d`. Every combination of small values, biases up to
@@ -1415,7 +1515,7 @@ fn table_activation_rows(bits: u32) {
                             };
                             for value in values {
                                 for &(e, hp, hn) in &flags {
-                                    let Some(mut cols) = requant_row(&spec, &c, acc, out, 0, e, hp, hn, Dev::None) else { continue };
+                                    let Some(mut cols) = requant_row(&spec, &c, acc, out, 0, e, hp, hn, Dev::None, (0, 0, 0)) else { continue };
                                     cols[act_col] = f(value);
                                     count.candidates += 1;
                                     // the row yields `value` (the activation column) to the next layer

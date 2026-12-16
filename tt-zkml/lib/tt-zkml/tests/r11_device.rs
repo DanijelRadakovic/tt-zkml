@@ -125,7 +125,7 @@ impl Net {
         let absmax = |v: &[f32]| effective(v, self.model.dtype).iter().fold(0.0f32, |a, x| a.max(x.abs()));
         let kx = pot_exponent_for(absmax(&self.input), (1 << self.model.activation_bits) - 1);
         let kw = pot_exponent_for(absmax(&self.model.weights[0]), 127);
-        spec::chain_exponent(kx) + spec::chain_exponent(kw)
+        spec::input_exponent(kx, self.model.activation_bits) + spec::chain_exponent(kw)
     }
 }
 
@@ -419,7 +419,18 @@ fn edge_cases(device: &Device, st: &mut Stats) {
                     "zero input" => net.input.iter_mut().for_each(|v| *v = 0.0),
                     _ => {}
                 }
-                case(device, st, &net, &both, Expect::Proved);
+                // An all-zero input has the nominal exponent of an input of the range [-1, 1) (2026-12-15): with 10-bit activations
+                // that is 10, where the ordinary input of this case (largest value 2) has 9, so the largest biases here (250.5) are
+                // one bit too large for the blank batch: the host refuses it, as the simulation says. With 7 bits they fit.
+                if variant == "zero input" {
+                    assert_eq!(net.simulate().is_ok(), bits == 7, "the blank batch: {bits} bits");
+                    let out = case(device, st, &net, &both, Expect::Simulation);
+                    if bits == 10 {
+                        assert!(out.iter().all(|o| matches!(o, Outcome::HostRefused(m) if m.contains("bias of layer 0 is too large"))), "{out:?}");
+                    }
+                } else {
+                    case(device, st, &net, &both, Expect::Proved);
+                }
             }
         }
     }
@@ -439,8 +450,8 @@ fn edge_cases(device: &Device, st: &mut Stats) {
             case(device, st, &net, &both, Expect::Proved);
         }
     }
-    // ---- (3) the largest bias: just below 2^23 at the accumulator's scale (proved), the tie that rounds to 2^23 (R9-B1: the host refuses,
-    // the prover would accept), and 2^23 itself (refused by both)
+    // ---- (3) the largest bias: just below 2^23 at the accumulator's scale (proved), the tie that rounds to 2^23 (R9-B1: refused by
+    // both since 2026-12-15), and 2^23 itself (refused by both)
     for dtype in [Dtype::F32, Dtype::Bf16] {
         for bits in [7u32, 10] {
             let mut rng = Rng(300 + bits as u64);
@@ -460,11 +471,12 @@ fn edge_cases(device: &Device, st: &mut Stats) {
             net.model.biases[0][5] = (-8388608.0 * scale) as f32;
             case(device, st, &net, &["1x1"], Expect::HostRefuses("too large"));
             if dtype == Dtype::F32 {
-                // R9-B1 (known, open): 2^23 - 0.5 is a tie that rounds to 2^23. The circuit proves it; the host refuses it.
+                // R9-B1 (fixed on 2026-12-15): 2^23 - 0.5 is a tie that rounds to 2^23. The host refuses it, and so does the circuit now
+                // (before, the circuit had a row for it).
                 let mut net = base.clone();
                 net.name = "bias of 2^23 - 0.5 (R9-B1)".into();
                 net.model.biases[0][5] = (8388607.5 * scale) as f32;
-                assert!(net.simulate().is_ok());
+                assert!(net.simulate().is_err());
                 case(device, st, &net, &["1x1"], Expect::HostRefuses("too large"));
             }
         }

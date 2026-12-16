@@ -255,7 +255,7 @@ fn main() {
     }
     // A skip connection from a source that the run marks as all zero has the shift 0, whatever the exponents are (a zero shifted by
     // anything is zero): a network whose skip from the input needs a shift above 20 is refused by the host for an ordinary input and
-    // runs, and is proven, for a blank one. And a run whose accumulators need a requantization shift above the largest (20; 18 with
+    // runs, and is proven, for a blank one. And a run whose accumulators need a requantization shift above the largest (22; 20 with
     // 10-bit activations) is refused by the host with a message, not returned for the prover to refuse.
     for bits in [7u32, 10] {
         let no = Option::None;
@@ -277,14 +277,20 @@ fn main() {
         let (trace, proof) = honest_proof_of(&device, &net, false);
         assert_eq!(tt_zkml::air::spec::skip_shift(&proof.specs, 1), Some(0));
         assert!(proof.output.iter().all(|&v| v == 0) && trace.output_values().iter().all(|&v| v == 0));
-        // a skip after a sigmoid with the largest shift: the added values alone need one bit more than the requantization has
-        // (every weight of layer 1 is 2^-14: their exponent is 20, and so is the shift after a sigmoid, whose results have the
-        // exponent 7 or 10; layer 0 is steep, so that the sigmoid reaches its largest value, which times 2^20 is beyond the range)
+        // a skip after a sigmoid with the largest shift (every weight of layer 1 is 2^-14: their exponent is 20, and so is the shift
+        // after a sigmoid, whose results have the exponent 7 or 10; layer 0 is steep, so that the sigmoid reaches its largest value).
+        // The added values alone need a requantization shift of 21. With 7 bits that is supported since 2026-12-15 (the largest is
+        // 22): the run is proven. With 10 bits 1023 * 2^20 plus the dot product is beyond what a proof can hold: refused.
         let mut net = build(1.0, Sigmoid, &[no, Some(0)]);
         net.model.weights[0].iter_mut().for_each(|v| *v *= 8.0);
         net.model.weights[1].iter_mut().for_each(|v| *v = 2f32.powi(-14));
-        let e = forward(&net).expect_err("a requantization shift above the largest ran without a message").to_string();
-        assert!(e.contains("requantization shift"), "{e}");
+        if bits == 7 {
+            let (_, proof) = honest_proof_of(&device, &net, false);
+            assert_eq!((tt_zkml::air::spec::skip_shift(&proof.specs, 1), proof.specs[1].ko), (Some(20), -21));
+        } else {
+            let e = forward(&net).expect_err("a requantization shift above the largest ran without a message").to_string();
+            assert!(e.contains("requantization shift"), "{e}");
+        }
         println!("a skip from an all-zero source, and a requantization shift above the largest, {bits} bits: ok");
     }
     // ReLU layers whose most negative accumulator is larger in magnitude than the largest positive one: the scaler of the requantization is

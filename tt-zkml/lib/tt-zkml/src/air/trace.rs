@@ -15,9 +15,9 @@ use stwo::prover::poly::circle::CircleEvaluation;
 use stwo_constraint_framework::LogupTraceGenerator;
 
 use super::act::table_len;
-use super::kind::{HIT_MAX_SHIFT, Kind, Lookups, Num, POW2_MAX_SHIFT, POW2_ROWS, QCols, RqCols, SmCols, Src, TABLE_MAX, TABLE_ROWS, Use, Which, layout};
+use super::kind::{BIG_TOP_MAX, BIG_TOP_WEIGHT, HIT_MAX_SHIFT, Kind, Lookups, Num, POW2_MAX_SHIFT, POW2_ROWS, QCols, RqCols, SmCols, Src, TABLE_MAX, TABLE_ROWS, Use, Which, layout};
 use super::spec::Activation;
-use super::spec::{LIMB_BASE, LayerSpec, Mode};
+use super::spec::{ACC_LIMBS, LIMB_BASE, LayerSpec, Mode};
 use crate::witness::{NetworkWitness, WitnessError, float_parts, shift_of};
 
 #[cfg(any(test, feature = "forgery"))]
@@ -127,8 +127,11 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
         cols[r.p] = BaseField::from(p as u32);
         let ap = if p { acc } else { 0 };
         cols[r.ap] = BaseField::from(ap);
-        put(&mut cols, &r.ap_limbs, ap as u32)?;
-        put(&mut cols, &r.neg_limbs, if p { 0 } else { acc.unsigned_abs() })?;
+        if !r.ap_limbs.is_empty() {
+            // (a large shift has no limbs here: the sign bit of `RqBig` says both)
+            put(&mut cols, &r.ap_limbs, ap as u32)?;
+            put(&mut cols, &r.neg_limbs, if p { 0 } else { acc.unsigned_abs() })?;
+        }
         ap
     } else {
         acc
@@ -179,9 +182,22 @@ fn requant_row_inner(spec: &LayerSpec, c: &RqCols, row: usize, acc: i32, out: i3
                 return Err(bad("the output is not the rounded quotient"));
             }
             let bound = (qmax as i64) << sh;
-            if enforce_bound {
-            put(&mut cols, &r.u1_limbs, u32::try_from(bound - acc as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
-            put(&mut cols, &r.u2_limbs, u32::try_from(bound + acc as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
+            if let Some(b) = &r.big {
+                // a large shift: the sign and the magnitude of the accumulator (five limbs, the top one 0, 1 or 2), and `bound - magnitude`
+                let m = acc.unsigned_abs();
+                cols[b.sg] = BaseField::from((acc < 0) as u32);
+                let put_big = |cols: &mut Vec<BaseField>, idx: &[usize], v: u32| -> Result<(), WitnessError> {
+                    let top = (v / BIG_TOP_WEIGHT).min(BIG_TOP_MAX);
+                    cols[idx[ACC_LIMBS]] = BaseField::from(top);
+                    put(cols, &idx[..ACC_LIMBS], v - top * BIG_TOP_WEIGHT)
+                };
+                put_big(&mut cols, &b.m, m)?;
+                if enforce_bound {
+                    put_big(&mut cols, &b.d, u32::try_from(bound - m as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
+                }
+            } else if enforce_bound {
+                put(&mut cols, &r.u1_limbs, u32::try_from(bound - acc as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
+                put(&mut cols, &r.u2_limbs, u32::try_from(bound + acc as i64).map_err(|_| bad("an accumulator exceeds 127 * 2^s"))?)?;
             }
             if rem.abs() == h {
                 if out % 2 != 0 {
@@ -260,6 +276,7 @@ pub fn bias_row(kexp: i32, b: &super::kind::BCols, row: usize, parts: (u32, u32,
     put(&mut cols, &b.ml, m as i64)?;
     put(&mut cols, &b.qal, qa)?;
     put(&mut cols, &b.nowrap, (1i64 << (26 - sh)) - 1 - qa)?;
+    put(&mut cols, &b.top, super::kind::BIAS_QMAX as i64 - qa).map_err(|_| bad("the quantized bias is 2^23 or more in magnitude"))?;
     if tie {
         put(&mut cols, &b.half, qa / 2)?;
     } else {

@@ -50,9 +50,14 @@ impl Net {
     }
 }
 
-/// The rule under review, written again here (not the library's function): the mark 127 is 0 in the chain.
+/// The rule under review, written again here (not the library's functions): the mark 127 of all-zero WEIGHTS is 0 in the chain; an
+/// all-zero tensor of ACTIVATIONS (the input, `kx = 127`; the requantized values of a layer, `ko = 127`) has the nominal exponent, the
+/// bits of the activations, as an ordinary input of the range [-1, 1) would (2026-12-15; before, they counted as 0 too).
 fn chain_ref(k: i32) -> i64 {
     if k == 127 { 0 } else { k as i64 }
+}
+fn nominal_ref(k: i32, bits: u32, otherwise: i64) -> i64 {
+    if k == 127 { bits as i64 } else { otherwise }
 }
 
 /// `RNE(b * 2^k)` in f64 (exact: a float times a power of two; independent of `quantize_float_bits`).
@@ -65,7 +70,7 @@ fn rne_ref(b: f32, k: i64) -> i64 {
 fn check_against_definition(w: &NetworkWitness, what: &str) {
     let bits = w.specs[0].bits;
     let fixed = |a: &Activation| matches!(a, Activation::Sigmoid | Activation::Tanh | Activation::Softmax);
-    let mut e_in = chain_ref(w.specs[0].kx);
+    let mut e_in = nominal_ref(w.specs[0].kx, bits, w.specs[0].kx as i64);
     let mut e_outs = vec![e_in]; // index 0: the input
     for (l, s) in w.specs.iter().enumerate() {
         let e_acc = e_in + chain_ref(s.kw);
@@ -91,7 +96,7 @@ fn check_against_definition(w: &NetworkWitness, what: &str) {
         }
         assert_eq!(w.acc[l], acc, "{what}: layer {l}: the accumulators");
         assert_eq!(s.ko == 127, acc.iter().all(|&a| a == 0), "{what}: layer {l}: ko is the mark exactly for zero accumulators");
-        let e = e_acc + chain_ref(s.ko);
+        let e = nominal_ref(s.ko, bits, e_acc + s.ko as i64);
         assert_eq!(exponents(&w.specs)[l].0, e, "{what}: layer {l}: the exponent of the requantized values");
         let pre: Vec<i32> = acc.iter().map(|&a| activate(a, s)).collect();
         assert_eq!(w.out[l], s.act.apply_layer_bits(e, s.n, &pre, bits), "{what}: layer {l}: the output at the table of e = {e}");
@@ -202,7 +207,7 @@ fn the_mark_has_one_spelling() {
     let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1) };
     assert!(validate(&[spec(127, 127, 127)]).is_ok());
     assert!(validate_exponents(&[spec(127, 127, 127)]).is_ok());
-    assert_eq!((acc_exponent(&[spec(127, 127, 127)], 0), skip_shift(&[spec(127, 127, 127)], 0), exponents(&[spec(127, 127, 127)])), (0, Some(0), vec![(0, 0)]));
+    assert_eq!((acc_exponent(&[spec(127, 127, 127)], 0), skip_shift(&[spec(127, 127, 127)], 0), exponents(&[spec(127, 127, 127)])), (7, Some(0), vec![(7, 7)]));
     for k in (128..300).chain([i32::MAX]) {
         assert!(validate(&[spec(-3, k, 5)]).is_err(), "kw = {k}");
         assert!(validate(&[spec(-3, 5, k)]).is_err(), "kx = {k}");
@@ -292,8 +297,9 @@ fn accumulators_that_cancel_and_all_three_marks_are_proven() {
         net.w.iter_mut().for_each(|w| w.iter_mut().for_each(|v| *v = 0.0));
         let w = proven(&net, Dtype::F32, bits, "all marks");
         assert!(w.specs.iter().all(|s| s.kx == 127 && s.kw == 127) && w.specs[0].ko == 127 && w.specs[1].ko == 127 && w.specs[2].ko < 41);
-        assert_eq!(acc_exponent(&w.specs, 2), 0);
-        assert_eq!(w.b_q[2], net.b[2].iter().map(|&b| rne_ref(b, 0) as i32).collect::<Vec<_>>(), "the bias in units of 1");
+        // (the all-zero output of layer 1 has the nominal exponent, the bits of the activations; the all-zero weights add 0)
+        assert_eq!(acc_exponent(&w.specs, 2), bits as i64);
+        assert_eq!(w.b_q[2], net.b[2].iter().map(|&b| rne_ref(b, bits as i64) as i32).collect::<Vec<_>>(), "the bias in units of 2^-bits");
     }
 }
 
@@ -329,7 +335,9 @@ fn the_mark_and_the_exponent_zero_are_not_interchangeable() {
             let public = w.public_inputs();
             let proof = prove_witness(&w).unwrap();
             tried += every_other_exponent_is_refused(&proof, &public, &what);
-            // proving again with the mark written as 0 (every derived constant is the same; the values are the same)
+            // proving again with the mark written as the exponent it counts as in the chain: 0 for weights, the nominal exponent (the
+            // bits of the activations) for the input, and for a layer the `ko` that gives its values that exponent (every derived
+            // constant is the same; the values are the same)
             let marks: Vec<(usize, u8)> = (0..w.specs.len())
                 .flat_map(|l| [(l, 0u8), (l, 1), (l, 2)])
                 .filter(|&(l, f)| [w.specs[l].kx, w.specs[l].kw, w.specs[l].ko][f as usize] == 127 && (f != 0 || l == 0))
@@ -338,13 +346,13 @@ fn the_mark_and_the_exponent_zero_are_not_interchangeable() {
             for (l, f) in marks {
                 let mut liar = w.clone();
                 match f {
-                    0 => liar.specs.iter_mut().for_each(|s| s.kx = 0),
+                    0 => liar.specs.iter_mut().for_each(|s| s.kx = bits as i32),
                     1 => liar.specs[l].kw = 0,
-                    _ => liar.specs[l].ko = 0,
+                    _ => liar.specs[l].ko = (bits as i64 - acc_exponent(&w.specs, l)) as i32,
                 }
                 assert_eq!(exponents(&liar.specs), exponents(&w.specs), "the chain does not tell the two statements apart");
                 let field = ["kx", "kw", "ko"][f as usize];
-                proofs += refused(prove_unchecked(&liar), &public, &format!("{what}: {field}[{l}] = 0 for an all-zero tensor")) as usize;
+                proofs += refused(prove_unchecked(&liar), &public, &format!("{what}: {field}[{l}] an ordinary exponent for an all-zero tensor")) as usize;
             }
         }
         // ---- the exponent 0 claimed as the mark ----
@@ -559,30 +567,41 @@ fn the_mark_of_a_source_cannot_be_claimed_for_the_shift() {
     }
 }
 
-/// FINDING (info, accuracy of the DEFINITION, not soundness): after an all-zero input the bias of the first layer is quantized at
-/// `2^kw` alone (the input contributes the exponent 0). With weights of magnitude 100 (`kw = 0`) the unit of the bias is 1: a bias of
-/// 0.4 is proven as 0 and the proven output of the blank input is all zero, where the network's own answer is 0.4. With an ordinary
-/// input (`kx = 7`) the same bias is 51 / 128.
+/// Z2, FIXED (2026-12-15): after an all-zero input the bias of the first layer was quantized at `2^kw` alone (the input counted as the
+/// exponent 0). With weights of magnitude 100 (`kw = 0`) the unit of the bias was 1: a bias of 0.4 was proven as 0 and the proven
+/// output of the blank input was all zero, where the network's own answer is 0.4. Now an all-zero input has the nominal exponent of
+/// an ordinary input of the range [-1, 1) (7, or 10 with 10-bit activations), and the bias is what it is for such an input.
 #[test]
-fn finding_the_bias_after_an_all_zero_input_has_the_resolution_of_the_weights_alone() {
+fn the_bias_after_an_all_zero_input_has_the_precision_of_an_ordinary_input() {
     let (m, k, n) = (2usize, 4usize, 3usize);
     let mut w0 = floats(k * n, 81, -100.0, 100.0);
     w0[0] = 100.0;
     let b = vec![0.4f32, -0.4, 0.3];
-    let run = |x: &[f32]| NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], x, &[w0.clone()], Dtype::F32, BITS_NARROW, &[b.clone()], &[NO]).unwrap();
-    let blank = run(&vec![0.0; m * k]);
-    assert_eq!((blank.specs[0].kx, blank.specs[0].kw, blank.specs[0].ko), (127, 0, 127));
-    assert_eq!(blank.b_q[0], vec![0, 0, 0]);
-    assert!(blank.output().iter().all(|&v| v == 0));
-    proof::verify(&prove_witness(&blank).unwrap(), &blank.public_inputs()).unwrap();
-    let ordinary = run(&floats(m * k, 82, -1.0, 1.0));
-    assert_eq!((ordinary.specs[0].kx, ordinary.specs[0].kw), (7, 0));
-    assert_eq!(ordinary.b_q[0], vec![51, -51, 38]);
+    for (bits, want) in [(BITS_NARROW, vec![51, -51, 38]), (BITS_WIDE, vec![410, -410, 307])] {
+        let run = |x: &[f32]| NetworkWitness::simulate_full(m, &[k, n], &[Activation::None], x, &[w0.clone()], Dtype::F32, bits, &[b.clone()], &[NO]).unwrap();
+        let blank = run(&vec![0.0; m * k]);
+        assert_eq!((blank.specs[0].kx, blank.specs[0].kw), (127, 0));
+        assert_eq!(acc_exponent(&blank.specs, 0), bits as i64);
+        assert_eq!(blank.b_q[0], want, "{bits} bits: RNE(b * 2^bits)");
+        assert!(blank.acc[0].chunks(n).all(|row| row == want), "the accumulators of a blank input are the bias");
+        assert!(blank.output().iter().all(|&v| v != 0));
+        check_against_definition(&blank, "blank input, weights of 100");
+        let proof = prove_witness(&blank).unwrap();
+        proof::verify(&proof, &blank.public_inputs()).unwrap();
+        let mut forged = proof.clone();
+        forged.output[0] += 1;
+        assert!(proof::verify(&forged, &blank.public_inputs()).is_err());
+        // the same bias for an ordinary input of the range [-1, 1)
+        let ordinary = run(&floats(m * k, 82, -1.0, 1.0));
+        assert_eq!((ordinary.specs[0].kx, ordinary.specs[0].kw), (bits as i32, 0));
+        assert_eq!(ordinary.b_q[0], want);
+    }
 }
 
 /// Z3 (it was refused between rounds 10 and 13): a statement that the OLD rule proved and the rule of the zero tensors refused. Layer 0 has non-zero input and weights and
 /// accumulators that cancel (`ko = 127` alone); layer 1 adds the input of the network. With weights of magnitude 2^54 and 2^66 the old
-/// chain gave `d = kw0 + 127 + kw1 = 19`; the new one gives `d = kw0 + kw1 = -108`. (Such weights are not a network anyone runs; the
+/// chain gave `d = kw0 + 127 + kw1 = 19`; the rule of round 10 gave `d = kw0 + kw1 = -108`, and with the nominal exponent of an
+/// all-zero layer (2026-12-15: its output has the exponent 7, not `kx + kw0`) it is `d = 7 + kw1 - kx = -59`. (Such weights are not a network anyone runs; the
 /// case shows that "only statements with a zero tensor change, and they only gain" is not exact: the mark used to stand for +127.)
 #[test]
 fn a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding() {
@@ -596,10 +615,10 @@ fn a_statement_of_the_old_rule_with_a_negative_shift_is_proven_by_rounding() {
     assert_eq!((s[0].kx, s[0].kw, s[0].ko, s[1].kw), (6, -48, 127, -60));
     let old_d = (s[0].kx + s[0].kw + s[0].ko + s[1].kw - s[0].kx) as i64;
     assert_eq!(old_d, 19, "the old chain: a supported shift");
-    // Since round 13 a negative shift is a rounding, so the statement has a proof again: the added activations, 108 bits finer than
+    // Since round 13 a negative shift is a rounding, so the statement has a proof again: the added activations, 59 bits finer than
     // the accumulator, round to 0 (the shift of the rounding is capped at 11 bits, where every activation rounds to 0).
     let w = NetworkWitness::simulate_full(1, &[2, 2, 2], &acts, &x, &[w0, w1], Dtype::F32, BITS_NARROW, &[], &[NO, Some(-1)]).unwrap();
-    assert_eq!(skip_shift(&w.specs, 1), Some(-108));
+    assert_eq!(skip_shift(&w.specs, 1), Some(-59));
     assert_eq!(w.acc[1], vec![0, 0], "0 @ w + RNE(a / 2^11) = 0");
     proof::verify(&prove_witness(&w).unwrap(), &w.public_inputs()).unwrap();
 }

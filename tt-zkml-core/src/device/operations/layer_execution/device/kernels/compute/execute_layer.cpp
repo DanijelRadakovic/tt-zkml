@@ -10,6 +10,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "device/kernels/compute/hw_startup.hpp"
 #include "device/kernels/compute/layer_stages.hpp"
 
 // clang-format off
@@ -67,7 +68,7 @@ void kernel_main() {
     static_assert(Kt <= 2080, "K must be at most 66560: K * 127 * 127 must stay below 2^30 (31 magnitude bits)");
     constexpr bool int8_view = !fp32_in;  // bf16: UInt8 buffers, Int8 views by hand
 
-    compute_kernel_hw_startup(c_x, c_out);
+    zkml::hw_startup(c_x, c_out);
 
     // ---- quantize x and W ----
     {

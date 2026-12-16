@@ -11,6 +11,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
 #define ZKML_ACT_WIDE (get_compile_time_arg_val(11) == 10)  // act_lut.hpp: the tables and the values of 10-bit activations
+#include "device/kernels/compute/hw_startup.hpp"
 #include "device/kernels/compute/layer_stages.hpp"
 #include "device/operations/network_execution/device/multi_core_layout.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
@@ -328,7 +329,7 @@ void kernel_main() {
     slot_full[0] = slot_full[1] = false;
     slot_whole[0] = slot_whole[1] = false;
     const uint32_t Kt0 = net::layer_arg_kt(get_arg_val<uint32_t>(1));
-    compute_kernel_hw_startup(mc::c_x, mc::c_out);
+    zkml::hw_startup(mc::c_x, mc::c_out);
     lut_cursor.reset();
     PACK((zkml::act::begin(mc::c_lut, LUT_TILES)));
 
@@ -338,7 +339,7 @@ void kernel_main() {
         if constexpr (AGREE_X) {
             load_global_scaler();
         }
-        PACK((zkml::act::state.e = zkml::act::state.last));
+        PACK((zkml::act::note_input()));
         quant_pass_rt<false, false, true, false, false, WIDE>(mc::c_x, mc::c_act_a, mt * Kt0, CAP_ACT, 0, save_begin(save_x, true));
         save_end(save_x, mt * Kt0);
         PACK((zkml::act::note_saved(save_x)));

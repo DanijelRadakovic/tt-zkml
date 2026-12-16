@@ -387,34 +387,39 @@ fn the_largest_shifts_that_fit_verify() {
     }
 }
 
-/// FINDING (completeness, low): a shift inside the documented range `0 ..= MAX_SKIP_SHIFT` (spec.rs:157-159, spec.rs:197-211) can
-/// need a requantization shift above `MAX_SHIFT` / `MAX_SHIFT_WIDE` (spec.rs:33-35, spec.rs:18-20: "no honest layer needs more" was
-/// derived for `acc = x @ w` alone). `|a| * 2^d` alone reaches `127 * 2^20` (narrow) and exceeds `1023 * 2^18` for `d >= 19` (wide),
-/// so such an honest execution has no proof: `validate` refuses its `ko` (spec.rs:309). With wide activations and a source at full
-/// scale (its largest magnitude is at least 512 whenever its exponent is the largest one), EVERY execution with d = 19 or 20 is
-/// unprovable, although `validate_exponents` accepts the shift.
+/// C1, FIXED (2026-12-15): a shift inside the range `0 ..= MAX_SKIP_SHIFT` could need a requantization shift above the largest one
+/// ("no honest layer needs more" was derived for `acc = x @ w` alone; `|a| * 2^d` alone reaches `127 * 2^20`, and `1023 * 2^19`).
+/// `MAX_SHIFT` is 22 and `MAX_SHIFT_WIDE` 20 now: every 7-bit execution with `d <= 20` and every 10-bit one with `d <= 19` has a
+/// proof. What is left is 10 bits with `d = 20` and added values so near 1023 that the accumulator passes `1023 * 2^20`: the bound of
+/// an accumulator has to stay below half the modulus of the field (2^30), so that one is refused for good.
 #[test]
-fn finding_c1_a_shift_in_range_can_need_an_unsupported_requantization() {
+fn c1_a_shift_in_range_has_its_requantization() {
     use Activation::*;
-    for (bits, kw) in [(BITS_NARROW, 20), (BITS_WIDE, 19), (BITS_WIDE, 20)] {
+    for (bits, kw, top) in [(BITS_NARROW, 20, 127.0 / 128.0), (BITS_WIDE, 19, 1023.0 / 1024.0), (BITS_WIDE, 20, 0.9), (BITS_WIDE, 20, 1023.0 / 1024.0)] {
         let mut net = Net::new(4, &[8, 8], &[None], &[false], &[Some(-1)], 981);
-        // positive input and weights: the largest input (quantized to 127 / at least 512) gets a positive dot product on top
-        net.x.iter_mut().for_each(|v| *v = v.abs().clamp(0.01, 0.9));
-        net.x[3] = 127.0 / 128.0;
+        // positive input and weights: the largest input gets a positive dot product on top
+        net.x.iter_mut().for_each(|v| *v = v.abs().clamp(0.01, 0.85));
+        net.x[3] = top;
         net.w[0].iter_mut().for_each(|v| *v = (v.abs() * 100.0).max(1.0) * 2f32.powi(-kw));
         net.w[0][0] = 100.0 * 2f32.powi(-kw);
-        match net.witness(Dtype::F32, bits) {
-            Err(e) => println!("FINDING C1 ({bits} bits, d = {kw}): the simulation refuses the execution: {e}"),
-            Ok(w) => {
-                let d = skip_shift(&w.specs, 0).unwrap();
-                assert_eq!(d, kw as i64);
-                validate_exponents(&w.specs).unwrap(); // the shift is in its supported range
-                let need = -w.specs[0].ko;
-                assert!(need > if bits == BITS_WIDE { MAX_SHIFT_WIDE as i32 } else { MAX_SHIFT as i32 });
-                // CURRENT behaviour: no proof
-                let e = prove_witness(&w).expect_err("the execution is provable now: finding C1 is fixed");
-                println!("FINDING C1 ({bits} bits, d = {d}): the layer needs a right shift of {need}; prove: {e:?}");
-            }
+        let w = net.witness(Dtype::F32, bits).unwrap();
+        let d = skip_shift(&w.specs, 0).unwrap();
+        assert_eq!(d, kw as i64);
+        validate_exponents(&w.specs).unwrap(); // the shift is in its supported range
+        let need = -w.specs[0].ko;
+        let max = if bits == BITS_WIDE { MAX_SHIFT_WIDE as i32 } else { MAX_SHIFT as i32 };
+        if bits == BITS_WIDE && kw == 20 && top > 0.99 {
+            // the one case that is left: 10 bits, d = 20, a source at full scale
+            assert_eq!(need, 21);
+            assert!(w.check().is_err() && prove_witness(&w).is_err());
+        } else {
+            assert!(need > if bits == BITS_WIDE { 18 } else { 20 } && need <= max, "{bits} bits, d = {d}: shift {need}");
+            w.check().unwrap();
+            let proof = prove_witness(&w).unwrap_or_else(|e| panic!("{bits} bits, d = {d}, shift {need}: {e:?}"));
+            proof::verify(&proof, &w.public_inputs()).unwrap();
+            let mut forged = proof.clone();
+            forged.output[0] += 1;
+            assert!(proof::verify(&forged, &w.public_inputs()).is_err());
         }
     }
 }
@@ -465,7 +470,7 @@ fn c3_wide_layers_with_the_largest_shift_are_proven() {
     net.w[0].iter_mut().for_each(|v| *v *= 100.0 * 2f32.powi(-18));
     net.w[0][0] = 100.0 * 2f32.powi(-18);
     let w = net.witness(Dtype::F32, BITS_WIDE).unwrap();
-    assert_eq!((skip_shift(&w.specs, 0), w.specs[0].ko), (Some(18), -(MAX_SHIFT_WIDE as i32)));
+    assert_eq!((skip_shift(&w.specs, 0), w.specs[0].ko), (Some(18), -18));
     w.check().unwrap();
     // FIXED in round 9 (no proof before: "a value does not fit its limbs")
     proof::verify(&prove_witness(&w).expect("C3: proven"), &w.public_inputs()).unwrap();
@@ -508,6 +513,59 @@ fn a_proof_with_exchanged_skip_sources_is_not_a_proof_of_the_model() {
             Err(_) => panic!("ROBUSTNESS BUG: the verifier panics"),
             Ok(Ok(())) => panic!("SOUNDNESS BUG: a proof of the network with exchanged skip sources is accepted for the model ({bits} bits)"),
             Ok(Err(e)) => assert!(format!("{e:?}").contains("not about this model"), "{e:?}"),
+        }
+    }
+}
+
+/// The largest shifts of the requantization (2026-12-15: 22 with 7-bit activations, 19 and 20 with 10 bits), whose bound check is the
+/// sign-and-magnitude one (`RqBig`): accumulators of either sign, with and without a ReLU (whose range checks are the sign bit there).
+/// Each is proven, verified, and a forged output is refused.
+///
+/// 7 bits needs every term at its largest to get to 22: `acc = b_q + a * 2^20 + x @ w` with a bias just below 2^23, added values of 126
+/// at the shift 20 and 8192 products of 125 * 127 (`127 * 2^21 < 270,557,183 <= 127 * 2^22`). Layer 0 makes the added values, layer 1
+/// the 8192 inputs, layer 2 is the one.
+#[test]
+fn the_largest_requantization_shifts_are_proven() {
+    use Activation::*;
+    let proven = |w: &NetworkWitness, what: &str| {
+        w.check().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let proof = prove_witness(w).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        proof::verify(&proof, &w.public_inputs()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let mut forged = proof.clone();
+        forged.output[0] += 1;
+        assert!(proof::verify(&forged, &w.public_inputs()).is_err(), "{what}: a forged output verifies");
+    };
+    // 7 bits, shift 22
+    for sign in [1.0f32, -1.0] {
+        for act in [None, Relu] {
+            let x = vec![sign * 127.0 / 128.0; 4];
+            let w0: Vec<f32> = (0..16).map(|i| if i / 4 == i % 4 { 127.0 / 128.0 } else { 0.0 }).collect();
+            let w1 = vec![127.0f32 / 128.0; 4 * 8192];
+            let w2 = vec![127.0f32 * 2f32.powi(-22); 8192 * 4];
+            let b2 = vec![sign * ((1 << 23) - 1) as f32 * 2f32.powi(-27); 4];
+            let w = NetworkWitness::simulate_full(
+                1, &[4, 4, 8192, 4], &[None, None, act], &x, &[w0, w1, w2], Dtype::F32, BITS_NARROW, &[vec![], vec![], b2], &[NO, NO, Some(0)],
+            )
+            .unwrap();
+            let s = sign as i32;
+            assert_eq!((w.out[0][0], w.out[1][0], skip_shift(&w.specs, 2), w.b_q[2][0]), (s * 126, s * 125, Some(20), s * ((1 << 23) - 1)));
+            assert_eq!(w.acc[2][0], s * 270_557_183);
+            assert_eq!(w.specs[2].ko, -(MAX_SHIFT as i32));
+            assert!(tt_zkml::air::kind::RqCols::new(&w.specs[2]).right.unwrap().big.is_some());
+            proven(&w, &format!("7 bits, shift 22, sign {sign}, {act:?}"));
+        }
+    }
+    // 10 bits, shifts 19 and 20: a skip from the input at full scale, shifted by 18 or 19, plus a dot product of the same sign
+    for (d, shift) in [(18, 19), (19, 20)] {
+        for sign in [1.0f32, -1.0] {
+            for act in [None, Relu] {
+                let (x, wt) = (vec![sign * 1023.0; 4], vec![vec![127.0f32 * 2f32.powi(-d); 16]]);
+                let w = NetworkWitness::simulate_full(1, &[4, 4], &[act], &x, &wt, Dtype::F32, BITS_WIDE, &[], &[Some(-1)]).unwrap();
+                assert_eq!((skip_shift(&w.specs, 0), w.specs[0].ko), (Some(d as i64), -shift));
+                assert_eq!(w.acc[0][0] as i64, sign as i64 * ((1023i64 << d) + 4 * 1023 * 127));
+                assert!(tt_zkml::air::kind::RqCols::new(&w.specs[0]).right.unwrap().big.is_some());
+                proven(&w, &format!("10 bits, shift {shift}, sign {sign}, {act:?}"));
+            }
         }
     }
 }

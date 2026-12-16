@@ -7,6 +7,7 @@
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
+#include "device/kernels/compute/hw_startup.hpp"
 #include "m31_sfpu.hpp"
 
 // clang-format off
@@ -40,7 +41,7 @@ void kernel_main() {
     CircularBuffer cb_in(cb_in_id);
     CircularBuffer cb_out(cb_out_id);
 
-    compute_kernel_hw_startup(cb_in_id, cb_out_id);
+    zkml::hw_startup(cb_in_id, cb_out_id);
     copy_init(cb_in_id);
     MATH(zkml::sfpu::to_m31_init());
 

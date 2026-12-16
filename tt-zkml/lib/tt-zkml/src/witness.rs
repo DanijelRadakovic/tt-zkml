@@ -263,7 +263,7 @@ impl NetworkWitness {
         let (mut q_w, mut acc, mut pre, mut out): (Vec<Vec<i32>>, Vec<Vec<i32>>, Vec<Vec<i32>>, Vec<Vec<i32>>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut b_float, mut b_q) = (Vec::new(), Vec::new());
         let mut cur = q_x0.clone();
-        let mut e_in = spec::chain_exponent(kx);
+        let mut e_in = spec::input_exponent(kx, bits);
         for l in 0..dims.len() - 1 {
             let (k, n) = (dims[l], dims[l + 1]);
             let kw = pot_exponent(absmax(&w_float[l]));
@@ -285,7 +285,7 @@ impl NetworkWitness {
             b_float.push(bf);
             b_q.push(bq);
             let r: Vec<i32> = a.iter().map(|&v| activate(v, &spec)).collect();
-            let e = e_in + spec::chain_exponent(spec.kw) + spec::chain_exponent(spec.ko);
+            let e = spec::layer_exponent(e_in, spec.kw, spec.ko, spec.bits);
             cur = apply_activation(&spec, e, &r);
             e_in = spec.act.output_exponent_bits(e, spec.bits);
             specs.push(spec);

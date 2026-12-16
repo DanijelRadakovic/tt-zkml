@@ -61,6 +61,46 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo2 --dims 64,128,64,3
 cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64 --bias --skip 1:-1,2:0 --activation-bits 10
 ```
 
+### Notes
+
+- **Bias and skip connections.** A layer can have a bias and can add the output of an earlier layer (or the quantized input of the
+  network) to its accumulator before its own activation: `acc = b_q + a_s * 2^d + x @ w`. Every tensor has its own power-of-two
+  scale, so the added activations `a_s` are first brought to the scale of the accumulator: `d` is the exponent of the accumulator
+  minus the exponent of `a_s`.
+  - A source finer than the accumulator (`d < 0`) is rounded to it, round half to even. Any negative `d` is supported.
+  - A source coarser than the accumulator (`d > 0`) is shifted left by `d` bits:
+
+    | Activations | `d` that always works | `d` that can be refused | Refused always |
+    |---|---|---|---|
+    | 7 bits | up to 20 | - | above 20 |
+    | 10 bits | up to 19 | 20, when the added values are so near +-1023 that an accumulator passes `1023 * 2^20` | above 20 |
+
+    "Always" is for every input and every layer the operation runs (up to 8192 inputs per layer with 7 bits, 2048 with 10, with a
+    bias). The accumulator of such a layer is brought back to the width of an activation by a right shift, which the proof supports
+    up to 22 bits with 7-bit activations and up to 20 with 10 bits: that is what the largest accumulator needs. The one case that
+    is left, 10 bits at `d = 20`, would need 21: the bound of an accumulator would then be above the modulus of the proof's field
+    (31 bits), so it cannot be supported by a parameter. Such a run is refused with a message that names the layer; nothing wrong is
+    proven.
+  - How likely the largest shifts are: `d` near 19 means that the source of the skip connection is about a million times coarser
+    than the layer it is added to (2^19 to 2^20). That is unusual for a residual network, whose skip connection joins tensors of
+    similar size: there `d` is a few bits.
+  - A bias is quantized at the scale of the accumulator, `b_q = RNE(b * 2^e)`, and is supported while `|b_q| < 2^23`: a larger one
+    is refused by the device's host and has no proof. Every bias in that range runs and is proven, also on a layer whose inputs
+    and weights are all at their largest.
+  - A layer whose output is added by a layer other than the next one may have ReLU or no activation only, and at most two such
+    saved outputs are alive at a time.
+
+- **A batch that is all zero.** Every tensor gets its scale from its largest value, and a tensor of zeros has none. So that the
+  layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range
+  [-1, 1): it counts as the scale 2^7 with 7-bit activations and 2^10 with 10 bits. The same holds for a layer whose results are all
+  zero. All-zero weights add nothing to the scale.
+  - What that means for a model whose ordinary inputs are in [-1, 1): a blank batch gives the first layer's bias the same precision
+    as any other batch.
+  - What it means for a model fed much larger inputs (for example pixels 0..255): a blank batch gets a finer scale than its ordinary
+    batches have, so a first-layer bias that fits for them can be too large for a blank one (`|b_q| < 2^23` at that scale). Such
+    a run is refused with a message. Normalizing the inputs avoids it.
+  - Only a batch that is zero as a whole is concerned: a blank image among others in a batch changes nothing.
+
 ### Rust library
 
 The same flow as a program, `tt-zkml/lib/tt-zkml/examples/quickstart.rs` (`cargo run --release --example quickstart`):

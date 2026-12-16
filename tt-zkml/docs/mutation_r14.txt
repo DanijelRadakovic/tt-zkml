@@ -1,0 +1,22 @@
+large shift: not constrained: the sign flag is a bit	large_shift_requantization_rows
+large shift: not constrained: a top limb is 0, 1 or 2	large_shift_requantization_rows
+large shift: not constrained: M = (1 - 2 sg) acc	large_shift_requantization_rows
+large shift: not constrained: D = bound - M	large_shift_requantization_rows
+large shift: a top limb is 0, 1 or 3	c1_a_shift_in_range_has_its_requantization, large_shift_requantization_rows, r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven, the_largest_requantization_shifts_are_proven
+large shift: M = acc, whatever the sign flag	large_shift_requantization_rows, the_largest_requantization_shifts_are_proven
+large shift: D = bound + M	a_saturated_layer_with_a_large_bias_is_proven, c1_a_shift_in_range_has_its_requantization, large_shift_requantization_rows, r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven, the_largest_requantization_shifts_are_proven
+large shift: the bound is twice as large	a_saturated_layer_with_a_large_bias_is_proven, c1_a_shift_in_range_has_its_requantization, large_shift_requantization_rows, r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven, the_largest_requantization_shifts_are_proven
+large shift: the limbs of M are not looked up	large_shift_requantization_rows
+large shift: the limbs of D are not looked up	large_shift_requantization_rows
+large shift, ReLU: p = 1 - sg is not constrained	large_shift_requantization_rows
+large shift, ReLU: p = sg	large_shift_requantization_rows, the_largest_requantization_shifts_are_proven
+the two-sided check in four limbs also where it does not fit (the large form from 2^30 on)	a_saturated_layer_with_a_large_bias_is_proven, large_shift_requantization_rows, r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven, the_largest_requantization_shifts_are_proven
+the weight of the top limb is 2^27	BUILD ERROR
+7 bits: a shift of 23 is accepted	the_largest_requantization_shifts_are_proven
+10 bits: a shift of 21 is accepted	BUILD ERROR
+7 bits: the largest shift is 21 again	BUILD ERROR
+10 bits: the largest shift is 19	BUILD ERROR
+bias: qa <= 2^23 - 1 is not constrained	bias_rows_exhaustive
+bias: qa <= 2^23	a_bias_that_rounds_to_2_pow_23_is_refused, bias_rows_exhaustive
+bias: the limbs of 2^23 - 1 - qa are not looked up	bias_rows_exhaustive
+bias: the quantization returns 2^23 again	a_bias_that_rounds_to_2_pow_23_is_refused

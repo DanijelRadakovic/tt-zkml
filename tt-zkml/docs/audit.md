@@ -789,10 +789,10 @@ one fixed later (the all-zero input, section 17.6), four left as they are (every
 | Id | Severity | What | State |
 |---|---|---|---|
 | R9W-1 (= C3 of the skip review) | medium, completeness | An honest layer with 10-bit activations and the largest right shift, 18, had no proof: the bound check `1023 * 2^18 -+ acc` needs limbs up to about `2^29`, which the constraints allow (digits up to 254) and `spec.rs` counts on, but the witness generator wrote base-128 digits only (below `2^28`). Reached by K > 1032 at full scale, or by a skip connection with a shift of 17 or 18 at any K. Found by two reviewers independently. | Fixed: `limbs` in `air/trace.rs` writes digits up to 254. `r9w1_*` in `r9_wide.rs`, `c3_*` in `r9_skip.rs` (they failed before the fix). |
-| C1, R9W-2 | low, completeness | A skip shift inside the documented `0..=20` can need a requantization shift above the maximum: with 10-bit activations a source at full scale and `d >= 19` (the largest right shift is 18), with 7 bits `d = 20` with `|a| = 127` and a dot product of the same sign. | Open. Refused. The usable shift is 18 (wide) and 19 to 20 (narrow). |
-| R9-B2 | info, completeness | The margin "no honest layer needs a larger shift" does not count the bias: K at its maximum, everything saturated and a bias of `2^22` units needs shift 21 (7 bits) or 19 (10 bits). | Open. Refused. |
+| C1, R9W-2 | low, completeness | A skip shift inside the documented `0..=20` can need a requantization shift above the maximum: with 10-bit activations a source at full scale and `d >= 19` (the largest right shift is 18), with 7 bits `d = 20` with `|a| = 127` and a dot product of the same sign. | Fixed on 2026-12-15 (section 24): the largest requantization shift is 22 (narrow) and 20 (wide). Every narrow run with `d <= 20` and every wide run with `d <= 19` has a proof; wide with `d = 20` and added values near 1023 is refused for good (the field). |
+| R9-B2 | info, completeness | The margin "no honest layer needs a larger shift" does not count the bias: K at its maximum, everything saturated and a bias of `2^22` units needs shift 21 (7 bits) or 19 (10 bits). | Fixed on 2026-12-15 (section 24). |
 | C2, R9-B3 | info, completeness | An all-zero input (`kx = 127`) had no proof when a layer had a bias or a skip connection behind it (and the device's host refused the run): the exponent of an all-zero tensor is the mark 127, and the chain of exponents was 127 off after it. The same for a layer whose weights or accumulators are all zero. | Fixed (section 17.6). |
-| R9-B1 | low | A bias that rounds to exactly `±2^23` (a tie) is proven; the documented limit and the device's host check are `< 2^23`. The rounding is correct. | Open: the proof system accepts one value more than the device runs. |
+| R9-B1 | low | A bias that rounds to exactly `±2^23` (a tie) is proven; the documented limit and the device's host check are `< 2^23`. The rounding is correct. | Fixed on 2026-12-15 (section 24): the bias row has the range check `qa <= 2^23 - 1`, and there is no witness. |
 
 ### 17.2 What the reviewers established
 
@@ -949,7 +949,7 @@ scaler); the pool, the worker and the C ABI only copy the exponent of the output
 | Id | Severity | What | State |
 |---|---|---|---|
 | Z1 | low, completeness | A skip connection whose source is all zero is still held to a shift in `0..=20`, although a zero shifted by anything is zero: a network proven for an ordinary input can be refused for a blank one (`d = 21`). Host and prover refuse alike. | Fixed (section 19). |
-| Z2 | info | After an all-zero input the bias of the first layer is quantized at the exponent of the weights alone: with weights of magnitude 100 a bias of 0.4 is proven as 0. A property of the rule. | Open. |
+| Z2 | info | After an all-zero input the bias of the first layer is quantized at the exponent of the weights alone: with weights of magnitude 100 a bias of 0.4 is proven as 0. A property of the rule. | Fixed on 2026-12-15 (section 25): an all-zero input has the nominal exponent of an input of the range [-1, 1). |
 | Z3 | info | One kind of statement that the old chain accepted is refused now: accumulators that cancel (`ko = 127` alone), weights of about `2^54` and `2^66`, a skip from the input. Not a network anyone runs. | Open. |
 | Z4 | info, not new | A tensor of tiny non-zero values (largest below `127 * 2^-127`) has the capped scaler `2^127` and is not zero. It could not be proven before and cannot now; the device runs it, and the exponent of its output is now 127 off. | Open. |
 | Z5 | info, by reading | The host reads the exponent with `ilogb`, the device from the exponent field: they agree on `2^127` and on infinity, not on NaN, zero or subnormal scalers, which no run produces and the prover refuses. | Open. |
@@ -1008,7 +1008,7 @@ full proof, 77 refused, no mismatch, no hang. (Run again after the round: 670 ru
 |---|---|---|---|
 | R11-D1 | low, usability | The host checks the bias and the shift of a skip connection after a run, but not the exponent of the requantization: a run that needs a right shift above 20 (18 with 10 bits) returns a trace without a message, and `prove` then refuses it (21 runs; the device's values in all of them are the simulation's). The device side of C1 / R9W-2. | Fixed (section 19). |
 | R11-D2 | info, by reading | With 7 bits the host does not check K <= 8192 (the device's own limit is 66,560); in practice the memory of a core refuses such a layer first. | Open. |
-| (R9-B1) | low | Seen on the device: a bias that rounds to exactly `2^23` is refused by the host and provable by the circuit. | Open, as before. |
+| (R9-B1) | low | Seen on the device: a bias that rounds to exactly `2^23` is refused by the host and provable by the circuit. | Fixed on 2026-12-15 (section 24). |
 
 Also seen: more than two saved sources of skip connections is refused with a raw `TT_FATAL` and a backtrace instead of a message; and
 a comment of the kernel says the wide requantizer needs `k >= -20`, where the device is still right at `k = -21`.
@@ -1256,22 +1256,152 @@ network, so it was not taken.
 and commitment identifiers made before the change are not accepted after it, and the other way round. `max_proof_bytes` follows the
 constant. The numbers in `benchmarks/` were measured again with 118 queries (LuminAIR "matched" at 118 too).
 
-## 23. A card state in which the 10-bit kernels compute wrong values (open)
+## 23. A card state in which the 10-bit kernels computed wrong values: `DEST_ACCESS_CFG`
 
-2026-12-15, on a machine taken over as it was (a Blackhole p150b). Not explained.
+2026-12-15. Found on a machine taken over as it was (a Blackhole p150b), explained and fixed the same day on another (p300c). No
+independent review.
 
 * **What was seen.** With 10-bit activations, every run on a grid of cores came back with wrong values on all cores but the first, and
   the 10-bit softmax on one core was wrong too: `tests/proof.rs` stopped at its first 10-bit softmax, `tests/r11_device.rs` had 98
-  mismatches (all of them 10 bits on a grid), and 8 networks of the Modulus benchmark failed in the prover. 7-bit runs, also on grids,
-  and 10-bit runs on one core without a softmax were right. It was the same at every run. The wrong values were in whole tile rows 0
-  to 3 and 16 to 23 (single iterations of an SFPU sweep), in the requantized output and, with random weights, in the accumulators.
+  mismatches (all of them 10 bits on a grid), and 8 networks of the Modulus benchmark failed in the prover. 7-bit runs were right. It
+  was the same at every run. The wrong values were in whole tile rows 0 to 3 and 16 to 23, in the requantized output and in the
+  accumulators. A reset of the card (`tt-smi -r`) removed it.
 * **Nothing wrong was accepted.** The prover refuses a trace that is not the integer computation ("output[i] = .., but the
   requantization gives ..").
-* **A reset of the card (`tt-smi -r 0`) removed it.** After it: `proof.rs` passes, `r11_device.rs` 694 runs, 645 proved, 49 refused,
-  no finding, the whole Rust suite passes, and the state did not come back after that suite and 35 minutes of benchmark runs. The
-  kernel binaries were the same before and after (the JIT cache had only hits).
-* **What that means.** The 10-bit kernels depend on some state of the Tensix coprocessor that a reset sets and that a program launch
-  does not, and that something run on the card before had changed on the cores other than the first. Which state is not known: the
-  reset removed the evidence. One candidate, not confirmed: the kernels use `ADDR_MOD_7` in 23 places and never set it (they rely on
-  tt-metal's SFPU initialization). To do: find the state (set the candidates to other values on purpose, before a run) and make the
-  kernels set what they need.
+* **The cause: two bits of the Tensix configuration register `DEST_ACCESS_CFG`, `remap_addrs` and `swizzle_32b`.** tt-metal's untilize
+  (`pack_untilize_init`, which calls `llk_math_reconfig_remap(true)`) sets both, to read DST in strides of 16 rows, and nothing in
+  tt-metal clears them afterwards. A program launch does not reset the coprocessor, so they stay set on every core that has run an
+  untilize, for every later program, until the card is reset. They change where the 16-bit rows of DST lie relative to the 32-bit
+  ones: code that uses one view only does not notice, the 10-bit activations use both (16-bit tiles next to 32-bit accumulators).
+* **How it was established.**
+  * Reproduced from a reset card with ordinary ttnn work, then bisected: one `ttnn.to_layout(x, ROW_MAJOR_LAYOUT)` is enough.
+    Convolution, pooling, upsample, permute, slice and tilize do it too (they untilize); element-wise operations, matmul, softmax and
+    reductions, integer operations, transpose, pad, concat and reshape do not.
+  * After it, a network of ONE tile on ONE core is wrong with 10 bits (256 accumulators and 316 outputs of 1024, rows 0 to 3 and 16 to
+    23) and right with 7.
+  * On a reset card, a kernel that sets the two bits itself gives exactly those numbers and rows. One bit alone gives another, smaller
+    pattern (`remap_addrs`: rows 16 to 23; `swizzle_32b`: 57 outputs in rows 8 to 11, no accumulator).
+  * On a card with the bits set, a kernel that clears them is right.
+* **The fix.** `tt-zkml-core/src/device/kernels/compute/hw_startup.hpp`: `zkml::hw_startup` is tt-metal's
+  `compute_kernel_hw_startup` followed by `llk_math_reconfig_remap(false)`; all five compute kernels (`execute_network`, its
+  multi-core kernel, `execute_layer`, `quantize`, `to_m31`) call it. Only the 10-bit paths were seen to fail; the others get it because
+  they have no reason to depend on what ran before.
+* **After the fix, every device suite on a card on which ttnn had set the bits first** (convolution, pooling and the data-movement
+  operations, on the whole grid): `tests/proof.rs`, `tests/abi.rs`, `tests/r11_device.rs` (694 runs, 645 proved, 49 refused, no
+  finding), and the C++ suites `test_execute_network` (52), `test_execute_layer` (12), `test_pot_quantize_per_tensor` (9),
+  `test_pot_quant_m31` (4), `test_model_api` (5), `test_sequential` (4), `test_l1_check` (10).
+* **What is left.** No test of this repository sets the bits before a run (the reproduction needs ttnn; the scripts are not in the
+  repository), so a later change that drops the call would not be caught. Other registers that tt-metal leaves behind and these
+  kernels do not set were not searched for: this one was found because it showed. And it is a tt-metal behaviour worth reporting
+  upstream: an untilize changes the results of an unrelated later program on the same card.
+
+## 24. The range of a bias, and larger requantization shifts
+
+2026-12-15. Closes R9-B1, R9-B2 and C1 / R9W-2 of section 17. No independent review.
+
+### 24.1 A bias is below `2^23`: the circuit says so now
+
+The documented limit and the host's check were `|b_q| < 2^23`; the circuit accepted one value more, the tie of the largest
+significand at the shift 1, which rounds to exactly `2^23`. The bias row has four more columns, the limbs of `2^23 - 1 - qa`
+(`BCols::top`, constraint B3'; both sides are sums of four limbs, below `2^29`: no wrap), `quantize_float_bits` returns `None` for
+that float, and the simulation has no witness for it. Nothing changes for a run the device accepts.
+
+### 24.2 The largest right shift of a requantization: 22 and 20
+
+The limits 20 (7-bit activations) and 18 (10 bits) were what a layer `acc = x @ w` needs. With a bias and a skip connection
+`acc = b_q + a * 2^d + x @ w`, and runs inside the documented ranges were refused:
+
+| | largest accumulator | shift it needs | before | now |
+|---|---|---|---|---|
+| 7 bits, `d <= 20`, `K <= 8192`, a bias | `127 * 2^20 + 127 * 127 * 8192 + 2^23 = 273,686,528` | 22 | 20 | **22** |
+| 10 bits, `d <= 19`, `K <= 2048`, a bias | `1023 * 2^19 + 1023 * 127 * 2048 + 2^23 = 810,813,440` | 20 | 18 | **20** |
+| 10 bits, `d = 20`, added values near 1023 | above `1023 * 2^20` | 21 | - | refused |
+
+The last row stays: a signed accumulator is one field element only while its bound is below half the modulus, `2^30`, and
+`1023 * 2^21` is above the modulus itself. So with 10 bits a skip shift of 20 is supported while no accumulator passes
+`1023 * 2^20`, and refused (by the host, with a message, and by the prover) otherwise. (Section 17 and the README of that day said
+that 10 bits "always works up to 18": that was too much for the old limits, where a source at full scale with `d = 18` and a dot
+product of the same sign already needed 19.)
+
+**The circuit.** The bound `|acc| <= qmax * 2^s` was two range checks, `qmax * 2^s -+ acc` in four limbs each (at most `2^29 - 2`).
+That holds `2 * qmax * 2^s` up to the shift 21 with 7 bits and 18 with 10. For the LARGE shifts (22; 19 and 20: `bound_is_big`) the
+row has the accumulator as a sign and a magnitude instead (`RqBig`):
+
+```text
+sg (sg - 1) = 0      M = (1 - 2 sg) acc      D = B - M      t (t - 1)(t - 2) = 0 for the top limb of M and of D
+```
+
+`M` and `D` are four limbs of the range table and a top limb of weight `2^28`. Both are integers in `[0, 2^30 - 2]`, below half the
+modulus, so `D + M = B` holds in the integers and `0 <= M <= B < 2^30`. Under a ReLU such a row has `p = 1 - sg` in place of the
+two range checks of `ap` and of `-acc` (which would not fit four limbs at the 10-bit shift 20). A row of a smaller shift is what it
+was: no proof of an execution that was provable before changes its columns.
+
+**The device** computes these runs as it did (the integer requantizer shifts by `24 - s` or `21 - s` bits, still at least 1; the
+exponent comes from integer code); only the host's limit moved (`max_requant_shift`: 22 and 20).
+
+### 24.3 Tests
+
+* `tests/row_exhaustive.rs`, `large_shift_requantization_rows`: the rows of the shifts 21 and 22 (7 bits), 19 and 20 (10 bits), with
+  and without a ReLU: accumulators around the rounding boundaries, around the bound on both sides, around the weights of the top
+  limbs, around half the modulus and where only a top limb above 2 could hold them; every sign flag 0, 1, 2, every top limb 0 to 7,
+  and magnitudes that are not the accumulator's. 85,532,832 candidate rows; 3,669 accepted, each with an accumulator inside the
+  bound and its correct output. `bias_rows_exhaustive` offers the bias of `2^23` and asserts that it has no row.
+* `tests/r9_skip.rs`, `the_largest_requantization_shifts_are_proven`: whole proofs at the 7-bit shift 22 (a network built so that
+  every term is at its largest: `acc = 270,557,183`) and at the 10-bit shifts 19 and 20, accumulators of both signs, with and
+  without a ReLU, each with a forged output refused. `c1_a_shift_in_range_has_its_requantization` (the former finding C1) and the
+  rewritten tests of `r9_bias.rs` and `r9_wide.rs`: what was refused is proven; 10 bits at `d = 20` and full scale is refused.
+* `docs/mutation_r14.py` (results in `mutation_r14.txt`): 22 mutations of the new constraints, lookups and limits. 18 are caught by
+  a test; 4 do not compile (the constants are held together by compile-time assertions). None is uncaught. The first run of it had
+  two uncaught mutations (the constraint on the top limbs, and `M = +-acc`): the row test offered only honest values for those
+  columns. It offers the forged ones now (the numbers above are with them).
+* The device, with the host's new limits (a Blackhole p300c): `tests/proof.rs` (the 7-bit run with a skip shift of 20 after a
+  sigmoid, which needs the shift 21, was refused and is proven now; the same with 10 bits needs 21 and is refused, as before),
+  `tests/abi.rs`, and `tests/r11_device.rs`: 694 runs, 663 proved and verified, 31 refused, no mismatch (before: 645 and 49; the 18
+  runs that moved were refused for their requantization shift). The C++ suites `test_execute_network` (52), `test_model_api` (5),
+  `test_execute_layer` (12). And the whole Rust suite.
+
+Not done: the benchmarks were not measured again (a layer at a large shift has three more columns per row; no other proof
+changed), and the 7-bit shift 22 was not reached on the device (it needs a layer of 8192 inputs, which does not fit one core:
+proven from the simulation only).
+
+
+## 25. An all-zero tensor of activations has a nominal exponent
+
+2026-12-15. Closes Z2 of section 17.6. The rule of the zero tensors again (four places that must agree). No independent review.
+
+**Before.** In the chain of exponents every all-zero tensor counted as the exponent 0 (`chain_exponent`). After an all-zero input
+the bias of the first layer was therefore quantized at the exponent of the weights alone: with weights of magnitude 100 a bias of
+0.4 was proven as 0 (Z2).
+
+**Now.** An all-zero tensor of ACTIVATIONS counts as the bits of the activations, 7 or 10: the exponent of an input whose largest
+magnitude is in `[1/2, 1)`. That is the input of the network (`kx = 127`: `input_exponent`) and the requantized values of a layer
+whose accumulators are all zero (`ko = 127`: `layer_exponent`). All-zero WEIGHTS (`kw = 127`) still count as 0. A blank batch is
+then treated like an ordinary input of the range `[-1, 1)`. The second half was not asked for and was needed: with the input alone,
+an all-zero first layer handed "the nominal exponent plus the exponent of its weights" to the next layer, whose bias then did not
+fit (a 10-bit network with a bias on its second layer, proven before, was refused).
+
+**Why it is sound** is what section 17.6 says: the chain is computed by the verifier from the exponents of the statement, a prover
+chooses nothing, the mark is proven where it stands, and for a tensor of zeros every exponent is a true one.
+
+**What it costs: a blank batch can be refused where an ordinary one runs.** The nominal exponent is right for inputs of the range
+`[-1, 1)`. A model whose ordinary inputs are larger has a coarser scale for them than for a blank batch, and a first-layer bias
+that fits (`|b_q| < 2^23`) at the coarser one can be too large at the nominal one. Seen on the device at once: a 10-bit network
+with inputs up to 2 (exponent 9) and biases up to 250.5 runs for its ordinary input and is refused for a blank one (exponent 10).
+The host, the simulation and the prover agree on it, and the message names the bias. The user chose this rule knowing the price
+(the alternative, to lower the nominal exponent until the biases fit, is a more complex rule in four places).
+
+**Where.** `spec.rs` (`input_exponent`, `layer_exponent`, used by `acc_exponent`, `skip_shift`, `exponents`), `witness.rs` (the
+simulation); `network_layout.hpp` (the same two functions, for the host's checks in `model.cpp` and the reference of the C++
+tests); `act_lut.hpp` (the pack RISC-V: `note_input`, and `select` for a layer; `State::last_zero`).
+
+**Tests.** `r10_zero.rs` has the chain written again from the definition, with the new rule (`check_against_definition`), and
+`the_bias_after_an_all_zero_input_has_the_precision_of_an_ordinary_input` (the case of Z2: 51 and 410 instead of 0, the same as for
+an ordinary input; proven, a forged output refused). Nine tests that had the old rule in them are rewritten. On the device (a
+Blackhole p300c): `test_execute_network` (52, with `ZeroTensorsBeforeABiasOrASkipConnection` against the C++ reference),
+`test_model_api` (5), `test_execute_layer` (12); `tests/proof.rs`; `tests/r11_device.rs`: 694 runs, 659 proved and verified, 35
+refused, no mismatch (4 runs more are refused than in section 24: the blank batch described above, on two grids and in two float
+formats; the test now requires that refusal). `docs/mutation_r15.py` (results in `mutation_r15.txt`): 14 mutations, each of which puts one of the four places back to the old rule
+or gives it the 7-bit exponent with 10-bit activations. All 14 are caught: the six of the proofs' side by the Rust tests without a
+device (and four of them also end to end on the card), the eight of the C++ sides end to end on the card, six of them also by the
+kernel test against the C++ reference. (The two mutations of the host's check alone are seen only end to end: the kernel test
+compares the device with the reference, not with the host's check.)

@@ -405,7 +405,8 @@ void Model::finish_into(Run run, TraceDest& dest) const {
     dest.scaler_x = scalers.at(0);
     // (the chain of exponents: the scaler 2^127 of an all-zero tensor counts as 0, as on the device)
     const auto chain = [](float scaler) { return static_cast<int64_t>(zkml::network::chain_exponent(std::ilogb(scaler))); };
-    int64_t e = chain(dest.scaler_x);
+    // (an all-zero input counts as the nominal exponent of an input in [-1, 1): `input_exponent`)
+    int64_t e = zkml::network::input_exponent(std::ilogb(dest.scaler_x), activation_bits_);
     std::vector<int64_t> out_e = {e};  // the exponents of the outputs (index 0: the input of the network), for the skip connections
     // Which of them the run marks as all zero (the scaler 2^127): such a source is added with any shift (`source_is_zero` of spec.rs)
     const auto marked = [](float scaler) { return std::ilogb(scaler) >= zkml::network::zero_tensor_exponent; };
@@ -448,7 +449,7 @@ void Model::finish_into(Run run, TraceDest& dest) const {
         zero_out.push_back(marked(dest.scaler_out[l]) && layers_[l].activation != Activation::Sigmoid && layers_[l].activation != Activation::Softmax);
         const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
         e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_exponent_of(activation_bits_)
-                                                              : e + chain(dest.scaler_w[l]) + chain(dest.scaler_out[l]);
+                                                              : zkml::network::layer_exponent(e + chain(dest.scaler_w[l]), std::ilogb(dest.scaler_out[l]), activation_bits_);
         out_e.push_back(e);
     }
     dest.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));

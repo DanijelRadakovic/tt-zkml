@@ -428,6 +428,7 @@ ZKML_SOFTMAX_FN inline void softmax_results_of_counts(const SoftmaxRow& r, const
 
 struct State {
     int32_t last = 0;                // the exponent of the scaler packed last
+    bool last_zero = false;          // that scaler was the mark 2^127 of an all-zero tensor
     int32_t e = 0;                   // the exponent of the activations the next layer reads
     int32_t kw = 0;                  // the exponent of the weights of the current layer
     const uint8_t* bank = nullptr;   // the tables in L1
@@ -448,7 +449,15 @@ inline void note_scaler(uint32_t cb) {
     invalidate_l1_cache();
     const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(reserved_bytes(cb));
     // (the scaler 2^127 of an all-zero tensor counts as the exponent 0 in the chain: `chain_exponent`)
-    state.last = zkml::network::chain_exponent(static_cast<int32_t>((bits >> 23) & 0xff) - 127);
+    const int32_t k = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
+    state.last = zkml::network::chain_exponent(k);
+    state.last_zero = k >= zkml::network::zero_tensor_exponent;
+}
+
+// The scaler noted last is the one of the INPUT of the network: its exponent is the exponent of the activations layer 0 reads. An
+// all-zero input counts as the nominal exponent of `zkml::network::input_exponent` (7, or 10), not as 0.
+inline void note_input() {
+    state.e = state.last_zero ? static_cast<int32_t>(wide_act ? zkml::network::act_bits_wide : zkml::network::act_bits_narrow) : state.last;
 }
 
 // Waits for the reader to have filled the table buffer (`tiles` tiles; the pack thread has no other way to know) and resets the state.
@@ -469,7 +478,8 @@ inline void begin(uint32_t cb_lut, uint32_t tiles) {
 // exponent from `e_min`, or 1), `fixed`: its output has the exponent 7, `softmax`: the tables are the softmax's tables of exp, two faces each. Also
 // moves the running exponent to the output of the layer.
 inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes) {
-    const int32_t e = state.e + state.kw + state.last;
+    // (a layer whose accumulators are all zero has the nominal exponent of an all-zero tensor of activations: `layer_exponent`)
+    const int32_t e = state.last_zero ? static_cast<int32_t>(wide_act ? zkml::network::act_bits_wide : zkml::network::act_bits_narrow) : state.e + state.kw + state.last;
     state.e = e;
     state.table = nullptr;
     state.softmax = softmax;
@@ -619,7 +629,9 @@ inline void note_global_scaler(uint32_t cb) {
     invalidate_l1_cache();
     const uint32_t bits = *reinterpret_cast<volatile uint32_t*>(reserved_bytes(cb));
     // (the scaler 2^127 of an all-zero tensor counts as the exponent 0 in the chain: `chain_exponent`)
-    state.last = zkml::network::chain_exponent(static_cast<int32_t>((bits >> 23) & 0xff) - 127);
+    const int32_t k = static_cast<int32_t>((bits >> 23) & 0xff) - 127;
+    state.last = zkml::network::chain_exponent(k);
+    state.last_zero = k >= zkml::network::zero_tensor_exponent;
 }
 
 // The pack RISC-V's part of the softmax of a layer on a grid (see `SoftmaxSplit`). It leads: the other two RISC-Vs of the core

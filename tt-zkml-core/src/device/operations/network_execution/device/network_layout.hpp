@@ -116,6 +116,8 @@ constexpr uint32_t layers_arg_layers(uint32_t w) { return w & 0xffff; }
 constexpr uint32_t layers_arg_save_x(uint32_t w) { return w >> 30; }
 /// A skip connection adds `a * 2^d`, `d` the exponent of the accumulator minus the exponent of the added activations: d <= this (the
 /// device shifts by a clamped d; a run above it is not a supported execution and the host reports it). A negative d: `max_skip_round`.
+/// (With 7-bit activations every d up to 20 runs and has a proof; with 10 bits every d up to 19, and d = 20 while the accumulators
+/// stay within `1023 * 2^20`, `max_requant_shift`: README.md, "Notes".)
 constexpr int32_t max_skip_shift = 20;
 /// A source that is FINER than the accumulator (d < 0) is rounded to it: the added value is `RNE(a / 2^s)`, round half to even, with
 /// `s = min(-d, max_skip_round)`. Beyond 11 bits every activation (at most 1023) rounds to 0, so any negative d is supported. The same
@@ -139,11 +141,27 @@ constexpr int32_t skip_round(int32_t a, uint32_t s) {
 /// The same rule on the device (`act_lut.hpp`), on the host (`Model::finish_into`) and in the proofs (`spec.rs`, `chain_exponent`).
 constexpr int32_t zero_tensor_exponent = 127;
 constexpr int32_t chain_exponent(int32_t k) { return k >= zero_tensor_exponent ? 0 : k; }
+/// The INPUT of a network that is all zero counts as a nominal exponent instead: the bits of the activations (7, or 10), the exponent
+/// of an input whose largest magnitude is in [1/2, 1). A batch of zeros is then treated like an ordinary input of the range [-1, 1):
+/// the bias of the first layer is quantized as finely as for one (counted as 0, until 2026-12-15, a small bias under large weights
+/// came out as 0). `input_exponent` of spec.rs; the same four places.
+constexpr int32_t input_exponent(int32_t kx, uint32_t activation_bits) {
+    return kx >= zero_tensor_exponent ? static_cast<int32_t>(activation_bits) : kx;
+}
+/// The exponent of the requantized values of a layer whose accumulator has the exponent `e_acc` (`e_in + kw`): `e_acc + ko`, or, when
+/// its accumulators are all zero (`ko` is the mark), the same nominal exponent: they are an all-zero tensor of activations too.
+/// `layer_exponent` of spec.rs.
+constexpr int64_t layer_exponent(int64_t e_acc, int32_t ko, uint32_t activation_bits) {
+    return ko >= zero_tensor_exponent ? static_cast<int64_t>(activation_bits) : e_acc + ko;
+}
 /// The largest right shift of a requantization that the proofs support (`MAX_SHIFT`, `MAX_SHIFT_WIDE` of spec.rs): the scaler of a
-/// layer's output is at least `2^-20` (`2^-18` with 10-bit activations). A plain layer never needs more (its accumulators are sums of
-/// at most 8192, or 2048, products); a large bias or a skip connection with a large shift can. The device computes such a run, the host
-/// reports it (`Model::finish_into`): it has no proof.
-constexpr int32_t max_requant_shift(uint32_t activation_bits) { return activation_bits == 10 ? 18 : 20; }
+/// layer's output is at least `2^-22` (`2^-20` with 10-bit activations). That is what the largest accumulator of a layer with a bias
+/// and a skip connection needs: with 7 bits `127 * 2^20 + 127 * 127 * 8192 + 2^23 <= 127 * 2^22`, every supported layer; with 10 bits
+/// `1023 * 2^19 + 1023 * 127 * 2048 + 2^23 <= 1023 * 2^20`, every layer whose skip connection has a shift of at most 19. (A plain
+/// layer needs 20, or 18: the limits until 2026-12-15.) What is left is 10 bits with a skip shift of 20 and added values near 1023:
+/// it would need 21, and `1023 * 2^21` is above the modulus of the proofs' field. The device computes such a run, the host reports it
+/// (`Model::finish_into`): it has no proof.
+constexpr int32_t max_requant_shift(uint32_t activation_bits) { return activation_bits == 10 ? 20 : 22; }
 /// The bias at the scale of the accumulator, `RNE(b * 2^(e_in + kw))`, must be below 2^23 in magnitude (its float is then shifted right).
 constexpr uint32_t bias_magnitude_bits = 23;
 /// Sign-magnitude / plain int32 of a float at the exponent k: `RNE(f * 2^k)` from the bits of the float (fp32). The same integer code on the

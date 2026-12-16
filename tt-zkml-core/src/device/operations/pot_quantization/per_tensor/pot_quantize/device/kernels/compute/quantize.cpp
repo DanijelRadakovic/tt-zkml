@@ -13,6 +13,7 @@
 #include "device/kernels/compute/kernel_debug.hpp"
 #include "common/pot.hpp"
 #include "device/kernels/compute/pot_scale_sfpu.hpp"
+#include "device/kernels/compute/hw_startup.hpp"
 #include "device/kernels/compute/quant_sfpu.hpp"
 
 // clang-format off
@@ -116,7 +117,7 @@ void kernel_main() {
     CircularBuffer cb_out(cb_out_id);
     CircularBuffer cb_scale_out(cb_scale_out_id);
 
-    compute_kernel_hw_startup(cb_in_id, cb_out_id);
+    zkml::hw_startup(cb_in_id, cb_out_id);
 
     // ---- Pass 1: absmax over the whole tensor, kept in an SFPU register ----
     // The whole pass and the scaler below share one DST section: nothing is packed until the
