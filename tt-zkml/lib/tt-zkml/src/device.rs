@@ -271,6 +271,8 @@ pub struct Model<'d> {
     /// takes the model; its parameters are kept for the batch sizes it does not take, which run layer by layer (`cnn`).
     conv: *mut sys::ttzk_conv_model,
     kept: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
+    /// How often the parameters were quantized and copied to the device ([`Model::parameter_uploads`]).
+    uploads: u32,
     device: &'d Device,
     dtype: Dtype,
     cnn: std::cell::RefCell<Option<cnn::Cnn<'d>>>,
@@ -290,7 +292,7 @@ impl<'d> Model<'d> {
     /// a softmax are then in units of 1/1024 (output exponent 10). At most 2048 input features per layer.
     pub fn with_activation_bits(device: &'d Device, layers: &[Layer], dtype: Dtype, activation_bits: u32) -> Result<Model<'d>> {
         if layers.iter().any(|l| l.geo != Geo::Dense) {
-            let mut model = Model { raw: ptr::null_mut(), conv: ptr::null_mut(), kept: None, device, dtype, cnn: std::cell::RefCell::new(None), layers: layers.to_vec(), _device: PhantomData };
+            let mut model = Model { raw: ptr::null_mut(), conv: ptr::null_mut(), kept: None, uploads: 0, device, dtype, cnn: std::cell::RefCell::new(None), layers: layers.to_vec(), _device: PhantomData };
             // one program if the device takes the model that way (ZKML_CNN_ONE_PROGRAM=0: never), layer by layer otherwise
             if activation_bits == 7 && std::env::var("ZKML_CNN_ONE_PROGRAM").map_or(true, |v| v != "0") {
                 if let Some(raw_layers) = conv_layers(layers) {
@@ -320,7 +322,7 @@ impl<'d> Model<'d> {
         check(unsafe {
             sys::ttzk_model_create_with(device.raw, raw_layers.as_ptr(), options.as_ptr(), raw_layers.len(), dtype.raw(), activation_bits, &mut raw)
         })?;
-        Ok(Model { raw, conv: ptr::null_mut(), kept: None, device, dtype, cnn: std::cell::RefCell::new(None), layers: layers.to_vec(), _device: PhantomData })
+        Ok(Model { raw, conv: ptr::null_mut(), kept: None, uploads: 0, device, dtype, cnn: std::cell::RefCell::new(None), layers: layers.to_vec(), _device: PhantomData })
     }
 
     pub fn layers(&self) -> &[Layer] {
@@ -336,10 +338,16 @@ impl<'d> Model<'d> {
     /// empty otherwise (`biases` may be empty if no layer has one).
     pub fn load_parameters_with(&mut self, weights: &[Vec<f32>], biases: &[Vec<f32>]) -> Result<()> {
         if !self.conv.is_null() {
+            // The same parameters as those on the device, bit for bit: the quantized weights in the memory of the device are the
+            // ones of this model, and they are used as they are (nothing is quantized or copied again).
+            if self.kept.as_ref().is_some_and(|(w, b)| same_bits(w, weights) && same_bits(b, biases)) {
+                return Ok(());
+            }
             let flat: Vec<f32> = weights.iter().enumerate().flat_map(|(l, w)| w.iter().chain(biases.get(l).into_iter().flatten())).copied().collect();
             // SAFETY: `flat` is valid for `flat.len()` floats; the library copies it.
             check(unsafe { sys::ttzk_conv_model_load_parameters(self.conv, flat.as_ptr(), flat.len()) })?;
             self.kept = Some((weights.to_vec(), biases.to_vec()));
+            self.uploads += 1;
             *self.cnn.borrow_mut() = None;
             return Ok(());
         }
@@ -386,7 +394,21 @@ impl<'d> Model<'d> {
     }
 }
 
+/// The same floats, bit for bit (0.0 and -0.0 are not the same; a NaN is the same as itself).
+fn same_bits(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+}
+
 impl Model<'_> {
+    /// How often the parameters of a model that runs as one program (a model with convolutions, see [`Model`]) were quantized
+    /// and copied to the memory of the device. [`Model::load_parameters_with`] does that for the first parameters and for
+    /// parameters that differ from the ones on the device in any bit; for the same ones it does nothing, and the forward passes
+    /// keep reading the quantized weights that are there. `None`: the model does not run that way (its float parameters are
+    /// copied by every call).
+    pub fn parameter_uploads(&self) -> Option<u32> {
+        (!self.conv.is_null() && self.cnn.borrow().is_none()).then_some(self.uploads)
+    }
+
     /// [`Model::forward`] without the output of the last layer (`Trace::output` is empty): one read of the device less, for the
     /// layers of a model with convolutions, whose accumulators the host requantizes.
     pub(crate) fn forward_accumulators(&self, x: &[f32], batch: u32) -> Result<Trace> {

@@ -167,6 +167,40 @@ fn main() {
     }
     std::env::remove_var("ZKML_NETWORK_GRID");
 
+    // The quantized weights of a model that runs as one program stay in the memory of the device: loading the same parameters
+    // again quantizes and copies nothing, other parameters replace them.
+    {
+        let m = model(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::max_pool2(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 40, Dtype::F32);
+        let x = lcg(41, m.layers[0].input_per_image(), 0.0, 1.0);
+        let mut on = Model::new(&dev, &m.layers, m.dtype).unwrap();
+        assert_eq!(on.parameter_uploads(), Some(0));
+        on.load_parameters_with(&m.weights, &m.biases).unwrap();
+        let first = on.forward(&x, 1).unwrap();
+        on.load_parameters_with(&m.weights.clone(), &m.biases.clone()).unwrap();
+        assert_eq!(on.parameter_uploads(), Some(1), "the same parameters are not copied again");
+        assert!(on.forward(&x, 1).unwrap() == first, "the same parameters: the same trace");
+        // one weight differs in its last bit: the model has changed
+        let mut other = m.clone();
+        other.weights[0][5] = f32::from_bits(other.weights[0][5].to_bits() ^ 1);
+        on.load_parameters_with(&other.weights, &other.biases).unwrap();
+        assert_eq!(on.parameter_uploads(), Some(2), "other parameters are copied");
+        // ... and a different model gives its own trace, the CPU's
+        let mut changed = m.clone();
+        changed.weights[2] = lcg(42, changed.weights[2].len(), -0.3, 0.3);
+        on.load_parameters_with(&changed.weights, &changed.biases).unwrap();
+        assert_eq!(on.parameter_uploads(), Some(3));
+        let wit = NetworkWitness::simulate_model(&changed, 1, &x).unwrap();
+        let t = on.forward(&x, 1).unwrap();
+        assert!(t != first && t.output_values() == wit.output() && t.layers[2].acc_values() == wit.acc[2], "the new parameters are the ones that run");
+        // back to the first ones
+        on.load_parameters_with(&m.weights, &m.biases).unwrap();
+        assert!(on.forward(&x, 1).unwrap() == first);
+        // a model that runs layer by layer has no such count
+        let avg = model(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::pool2(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 43, Dtype::F32);
+        assert_eq!(Model::new(&dev, &avg.layers, avg.dtype).unwrap().parameter_uploads(), Option::None);
+        println!("ok: the same parameters are loaded once; changed parameters replace them");
+    }
+
     // what such a model cannot have on the device
     let refused = |layers: Vec<Layer>, bits: u32| Model::with_activation_bits(&dev, &layers, Dtype::F32, bits).is_err();
     assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Sigmoid)], 7), "a table activation");
