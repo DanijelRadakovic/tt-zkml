@@ -35,6 +35,9 @@ struct ttzk_model {
 struct ttzk_trace {
     zkml::Trace trace;
 };
+struct ttzk_conv_model {
+    zkml::ConvModel model;
+};
 
 namespace {
 
@@ -51,6 +54,8 @@ ttzk_status guarded(F&& f, ttzk_status on_runtime_error = TTZK_ERR_INTERNAL) {
     try {
         g_last_error.clear();
         return f();
+    } catch (const zkml::ConvUnsupported& e) {
+        return fail(TTZK_ERR_UNSUPPORTED, e.what());
     } catch (const std::invalid_argument& e) {
         return fail(TTZK_ERR_INVALID_ARGUMENT, e.what());
     } catch (const std::logic_error& e) {
@@ -227,6 +232,93 @@ ttzk_status ttzk_model_forward(ttzk_model* model, const float* x, size_t count, 
     return guarded([&] {
         auto t = std::make_unique<ttzk_trace>();
         t->trace = model->model.forward(std::vector<float>(x, x + count), batch);
+        *out_trace = t.release();
+        return TTZK_OK;
+    });
+}
+
+ttzk_status ttzk_model_forward_accumulators(ttzk_model* model, const float* x, size_t count, uint32_t batch, ttzk_trace** out_trace) {
+    if (out_trace == nullptr) {
+        return null_arg("out_trace");
+    }
+    *out_trace = nullptr;
+    if (model == nullptr) {
+        return null_arg("model");
+    }
+    if (x == nullptr) {
+        return null_arg("x");
+    }
+    return guarded([&] {
+        auto t = std::make_unique<ttzk_trace>();
+        t->trace = model->model.forward_accumulators(std::vector<float>(x, x + count), batch);
+        *out_trace = t.release();
+        return TTZK_OK;
+    });
+}
+
+ttzk_status ttzk_conv_model_create(ttzk_device* device, const ttzk_conv_layer* layers, size_t n_layers, ttzk_dtype dtype, ttzk_conv_model** out_model) {
+    if (out_model == nullptr) {
+        return null_arg("out_model");
+    }
+    *out_model = nullptr;
+    if (device == nullptr || layers == nullptr) {
+        return null_arg("device / layers");
+    }
+    return guarded([&] {
+        std::vector<zkml::ConvLayerSpec> specs;
+        for (size_t l = 0; l < n_layers; l++) {
+            const auto& y = layers[l];
+            if (y.kind > TTZK_LAYER_MAX_POOL) {
+                throw std::invalid_argument("layer " + std::to_string(l) + ": kind " + std::to_string(y.kind));
+            }
+            specs.push_back({static_cast<zkml::ConvLayerSpec::Kind>(y.kind), y.in_features, y.out_features, y.relu != 0, y.bias != 0, y.h, y.w, y.c, y.kh, y.kw, y.stride, y.pad});
+        }
+        *out_model = new ttzk_conv_model{zkml::ConvModel(*device->device, std::move(specs), dtype == TTZK_FLOAT32 ? zkml::DataType::Float32 : zkml::DataType::BFloat16)};
+        return TTZK_OK;
+    });
+}
+
+void ttzk_conv_model_destroy(ttzk_conv_model* model) { delete model; }
+
+ttzk_status ttzk_conv_model_load_parameters(ttzk_conv_model* model, const float* weights, size_t count) {
+    if (model == nullptr || weights == nullptr) {
+        return null_arg("model / weights");
+    }
+    return guarded([&] {
+        const auto size_of = [](const zkml::ConvLayerSpec& l) {
+            return l.kind == zkml::ConvLayerSpec::Kind::MaxPool ? size_t{0} : static_cast<size_t>(l.in_features) * l.out_features;
+        };
+        size_t expected = 0;
+        for (const auto& l : model->model.layers()) {
+            expected += size_of(l) + (l.bias ? l.out_features : 0u);
+        }
+        if (count != expected) {
+            throw std::invalid_argument("load_parameters: expected " + std::to_string(expected) + " floats, got " + std::to_string(count));
+        }
+        std::vector<std::vector<float>> per_layer, biases;
+        size_t off = 0;
+        for (const auto& l : model->model.layers()) {
+            per_layer.emplace_back(weights + off, weights + off + size_of(l));
+            off += size_of(l);
+            biases.emplace_back(weights + off, weights + off + (l.bias ? l.out_features : 0u));
+            off += l.bias ? l.out_features : 0u;
+        }
+        model->model.load_parameters(per_layer, biases);
+        return TTZK_OK;
+    });
+}
+
+ttzk_status ttzk_conv_model_forward(ttzk_conv_model* model, const float* x, size_t count, uint32_t images, ttzk_trace** out_trace) {
+    if (out_trace == nullptr) {
+        return null_arg("out_trace");
+    }
+    *out_trace = nullptr;
+    if (model == nullptr || x == nullptr) {
+        return null_arg("model / x");
+    }
+    return guarded([&] {
+        auto t = std::make_unique<ttzk_trace>();
+        t->trace = model->model.forward(std::vector<float>(x, x + count), images);
         *out_trace = t.release();
         return TTZK_OK;
     });

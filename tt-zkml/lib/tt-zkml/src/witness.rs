@@ -392,8 +392,9 @@ impl NetworkWitness {
             return Err(WitnessError::Trace(format!("the trace has {}-bit activations, the model {}", trace.activation_bits, model.activation_bits)));
         }
         let bits = model.activation_bits;
+        // (for a model with convolutions `batch` counts the images, and a layer has a row for every output position of every image)
         let m = trace.batch as usize;
-        let k0 = layers[0].in_features as usize;
+        let k0 = layers[0].input_per_image();
         if input.len() != m * k0 {
             return Err(WitnessError::Size { what: "input".into(), expected: m * k0, found: input.len() });
         }
@@ -413,8 +414,32 @@ impl NetworkWitness {
         for (l, (layer, lt)) in layers.iter().zip(&trace.layers).enumerate() {
             let ko = exponent_of(lt.scaler_out).ok_or_else(|| WitnessError::Trace(format!("layer {l}: scaler_out {} is not a power of two", lt.scaler_out)))?;
             let kw = exponent_of(lt.scaler_w).ok_or_else(|| WitnessError::Trace(format!("layer {l}: scaler_w {} is not a power of two", lt.scaler_w)))?;
+            let rows = {
+                let shape = LayerSpec { m, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: None, zin: bits as i32, geo: layer.geo };
+                let (oh, ow) = shape.out_positions();
+                m * oh * ow
+            };
+            if lt.acc.len() != rows * layer.out_features as usize {
+                return Err(WitnessError::Size { what: format!("the accumulators of layer {l} in the trace"), expected: rows * layer.out_features as usize, found: lt.acc.len() });
+            }
+            if matches!(layer.geo, spec::Geo::MaxPool { .. }) {
+                // a max pooling: no weights and no scalers; what the trace has as its accumulators is its output (as `simulate_model` has it)
+                if ko != 0 || kw != 0 {
+                    return Err(WitnessError::Trace(format!("layer {l}: a max pooling has the scalers 1, the trace has 2^{kw} and 2^{ko}")));
+                }
+                if !model.weights[l].is_empty() || !model.bias(l).is_empty() {
+                    return Err(WitnessError::Size { what: format!("weights[{l}] of a max pooling"), expected: 0, found: model.weights[l].len() + model.bias(l).len() });
+                }
+                specs.push(LayerSpec { m: rows, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: layer.skip_from, zin: bits as i32, geo: layer.geo });
+                let a = lt.acc_values();
+                q_w.push(Vec::new());
+                w_float.push(Vec::new());
+                pre.push(a.clone());
+                acc.push(a);
+                continue;
+            }
             let spec = LayerSpec {
-                m,
+                m: rows,
                 k: layer.in_features as usize,
                 n: layer.out_features as usize,
                 act: layer.activation,

@@ -42,7 +42,8 @@ typedef enum ttzk_status {
     TTZK_OK = 0,
     TTZK_ERR_INVALID_ARGUMENT = 1, /**< a pointer is null or a value is out of range */
     TTZK_ERR_DEVICE = 2,           /**< the Tenstorrent runtime failed or no device is available */
-    TTZK_ERR_INTERNAL = 3          /**< any other exception inside the library */
+    TTZK_ERR_INTERNAL = 3,         /**< any other exception inside the library */
+    TTZK_ERR_UNSUPPORTED = 4       /**< `ttzk_conv_model_*`: a model or a batch the one-program path does not take (run it layer by layer) */
 } ttzk_status;
 
 /** The ABI version the library was built with: compare with `TTZK_ABI_VERSION` of the header you compiled against. */
@@ -118,6 +119,48 @@ TTZK_API ttzk_status ttzk_model_load_parameters(ttzk_model* model, const float* 
  * the execution trace. The device runs the whole network as one program.
  */
 TTZK_API ttzk_status ttzk_model_forward(ttzk_model* model, const float* x, size_t count, uint32_t batch, ttzk_trace** out_trace);
+
+/**
+ * `ttzk_model_forward` without the output of the last layer: the trace has the scalers and the accumulators, and
+ * `ttzk_trace_get_output` gives no bytes (a model with 10-bit activations has its 16-bit output all the same). One read of the device
+ * less, for a caller that requantizes the accumulators itself.
+ */
+TTZK_API ttzk_status ttzk_model_forward_accumulators(ttzk_model* model, const float* x, size_t count, uint32_t batch, ttzk_trace** out_trace);
+
+/* ---- a model with convolutions as ONE program of the device ---- */
+
+/** `ttzk_conv_layer::kind` */
+#define TTZK_LAYER_DENSE 0u    /**< fully connected on the `in_features` values of every image */
+#define TTZK_LAYER_CONV 1u     /**< `kh x kw` windows, `stride`, `pad` zeros around the map; weight row `(ci * kh + ky) * kw + kx` */
+#define TTZK_LAYER_FLAT 2u     /**< fully connected on a feature map: feature `ci * h * w + position` */
+#define TTZK_LAYER_MAX_POOL 3u /**< 2 x 2, stride 2; no weights */
+
+/** One layer of a `ttzk_conv_model`. The feature map a layer reads is `[images, h, w, c]`. */
+typedef struct ttzk_conv_layer {
+    uint32_t kind;
+    uint32_t in_features;  /**< `c * kh * kw`, `h * w * c`, or the features of a fully connected layer */
+    uint32_t out_features; /**< output channels (a pooling: `c`) */
+    uint32_t relu;         /**< 1: ReLU; 0: no activation */
+    uint32_t bias;         /**< 1: the layer has a bias of `out_features` values */
+    uint32_t h, w, c, kh, kw, stride, pad;
+} ttzk_conv_layer;
+
+typedef struct ttzk_conv_model ttzk_conv_model;
+
+/**
+ * A network of convolutions, 2 x 2 max poolings and fully connected layers that the device runs as one program: the cores build the
+ * windows of the convolutions and pool between the layers themselves. `TTZK_ERR_UNSUPPORTED` (here, or from `ttzk_conv_model_forward`
+ * for a number of images) if the program does not take it: such a model is run layer by layer with `ttzk_model_*`.
+ */
+TTZK_API ttzk_status ttzk_conv_model_create(ttzk_device* device, const ttzk_conv_layer* layers, size_t n_layers, ttzk_dtype dtype, ttzk_conv_model** out_model);
+TTZK_API void ttzk_conv_model_destroy(ttzk_conv_model* model);
+/** Per layer: its `in_features * out_features` weights (none for a pooling), then its bias if it has one. */
+TTZK_API ttzk_status ttzk_conv_model_load_parameters(ttzk_conv_model* model, const float* weights, size_t count);
+/**
+ * `x`: `[images, h, w, c]` row-major. The trace has an entry per layer of the model: its accumulators `[images * output positions,
+ * out_features]`; a pooling has the scalers 1 and its output where a layer has its accumulators.
+ */
+TTZK_API ttzk_status ttzk_conv_model_forward(ttzk_conv_model* model, const float* x, size_t count, uint32_t images, ttzk_trace** out_trace);
 
 /** What a trace is about. */
 typedef struct ttzk_trace_info {

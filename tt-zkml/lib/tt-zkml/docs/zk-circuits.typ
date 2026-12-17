@@ -382,7 +382,7 @@ A pixel is read by the windows that cover it in the padded map; $P$ is smaller t
 with a value in the padding is refused, also with the accumulator that fits it.
 
 *Not supported:* dilation, groups other than 1 and depthwise; a skip connection into or from such a layer; a softmax in front of one.
-The device does not run these layers: such a model is executed on the CPU.
+On the device a convolution is run as a fully connected layer whose rows are the windows (built by the cores themselves, or by the host for what the one-program path does not take); the trace has the integers of the execution on the CPU.
 
 == Component `MaxPool`: the 2 x 2 max pooling <maxpool>
 

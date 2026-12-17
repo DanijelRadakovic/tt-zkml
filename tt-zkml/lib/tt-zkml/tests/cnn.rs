@@ -1,6 +1,6 @@
 //! Convolutional networks: the convolution (stride 1, no padding), the 2 x 2 average pooling (a depthwise convolution with
-//! stride 2 and the weights 1/4) and a fully connected layer on a feature map. No device: such a model is executed on the CPU
-//! (`NetworkWitness::simulate_model`), proven and verified.
+//! stride 2 and the weights 1/4) and a fully connected layer on a feature map. No device here: the models are executed on the CPU
+//! (`NetworkWitness::simulate_model`), proven and verified. (`tests/cnn_device.rs` runs such models on the device.)
 //!
 //! * the execution against a reference written here from the definition of a convolution (loops over image, position, channel,
 //!   window; its own requantization), and against the network in floats;
@@ -521,6 +521,51 @@ fn forged_convolutions_are_refused() {
     // (a forged accumulator or output breaks a constraint of its own row: the prover cannot even make such a proof. The forgery
     // above is the one that satisfies every row and reaches the verifier.)
     println!("{tried} forged witnesses refused ({reached} of them became proofs, which the verifier refused)");
+}
+
+/// A device trace of a model with convolutions and a max pooling (the scalers and the accumulators of every layer, a pooling
+/// with the scalers 1 and its output as its accumulators: what `examples/vgg_device.rs` assembles from the calls of the
+/// device) gives the witness of the CPU execution, and `proof::prove` proves it.
+#[test]
+fn a_trace_of_a_convolutional_model_is_proven() {
+    use Activation::*;
+    let layers = vec![
+        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2(8, 8, 8),
+        Layer::conv(4, 4, 8, 3, 16, Relu).with_padding(1),
+        Layer::max_pool2(4, 4, 16),
+        Layer::flat(2, 2, 16, 32, Relu),
+        Layer::new(32, 10, None),
+    ];
+    let m = model(layers, 31, true);
+    let batch = 2;
+    let x = lcg(32, batch * m.layers[0].input_per_image(), 0.0, 1.0);
+    let wit = NetworkWitness::simulate_model(&m, batch, &x).unwrap();
+    let sm = |v: i32| if v < 0 { 0x8000_0000 | v.unsigned_abs() } else { v as u32 };
+    let mut trace = tt_zkml::Trace {
+        batch: batch as u32,
+        in_features: m.layers[0].in_features,
+        scaler_x: 2f32.powi(wit.specs[0].kx),
+        layers: wit.specs.iter().zip(&wit.acc).map(|(s, a)| tt_zkml::LayerTrace { out_features: s.n as u32, scaler_w: 2f32.powi(s.kw), scaler_out: 2f32.powi(s.ko), acc: a.iter().map(|&v| sm(v)).collect() }).collect(),
+        output: wit.output().iter().map(|&v| if v < 0 { 0x80 | v.unsigned_abs() as u8 } else { v as u8 }).collect(),
+        activation_bits: 7,
+        output16: Vec::new(),
+        output_exponent: exponents(&wit.specs).last().unwrap().1 as i32,
+    };
+    let from = NetworkWitness::from_trace(&m, &x, &trace).unwrap();
+    from.check().unwrap();
+    assert_eq!((&from.acc, &from.out, &from.q_w, &from.b_q, &from.q_x0), (&wit.acc, &wit.out, &wit.q_w, &wit.b_q, &wit.q_x0));
+    let p = proof::prove(&m, &x, &trace).unwrap();
+    proof::verify(&p, &PublicInputs::new(&m, &x).unwrap()).unwrap();
+    // a trace with another accumulator of a convolution, or another output of a pooling, is not one of this model on this input
+    for l in [0, 1] {
+        trace.layers[l].acc[5] ^= 1;
+        assert!(proof::prove(&m, &x, &trace).is_err(), "layer {l}");
+        trace.layers[l].acc[5] ^= 1;
+    }
+    // nor is one with the accumulators of another number of rows
+    trace.layers[2].acc.pop();
+    assert!(NetworkWitness::from_trace(&m, &x, &trace).is_err());
 }
 
 /// VGG11 and VGG16 on CIFAR-10 at full size, as zkCNN runs them (3 x 3 convolutions with the padding 1, 2 x 2 max pooling,

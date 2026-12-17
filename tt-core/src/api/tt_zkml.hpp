@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "api/conv_model.hpp"
 #include "api/model.hpp"
 #include "api/trace.hpp"
 #include "device/operations/layer_execution/execute_layer.hpp"

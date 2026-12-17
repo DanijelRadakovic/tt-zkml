@@ -36,7 +36,8 @@
  *   the writer, also when there is no column split); there the pack RISC-V computes the softmax of the slice in place, with the largest
  *   value and the sum of every row agreed among the cores of the grid row in two rounds (`softmax_split` in act_lut.hpp;
  *   multi_core_layout.hpp, "The softmax"); then the writer sends the finished slice to the other cores of the row, or to DRAM.
- * - **Requantizer.** Only the float requantizer (K <= 1024); the program is not selected for a wider layer.
+ * - **Requantizer.** The float requantizer (K <= 1024) in a network of 7-bit activations without a bias or a skip connection; the program
+ *   is not selected for a wider layer of such a network. Otherwise the integer requantizer, for every layer and any K of the plan.
  *
  * **Compile-time args**: `[0]` mt, `[1]` fp32 input, `[2]` CAP_W, `[3]` CAP_ACC, `[4]` CAP_ACT (tiles), `[5]` R, `[6]` C, `[7]` tiles of the
  * lookup tables, `[8]` the exponent of the first table of an activation, `[9]` the exponent of the softmax's first table of exp, `[10]` 1 if a layer is a softmax, 2 if also `c_smx` has room for the counts of the rows, `[11]` the bits of magnitude of the activations (7, or 10: wide), `[12]`, `[13]` the tiles of the two buffers of saved activations, `[14]` of the bias buffer, `[15]` 1 if the weight buffer holds two layers, `[16]` 1 if a layer has a bias or a skip connection.

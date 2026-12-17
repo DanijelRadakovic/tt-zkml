@@ -100,9 +100,17 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   - A zero is `+0.0`. The integers are still available (`proof.quantized_output()`), derived from the floats.
 
 - **Convolutions.** A layer can be a convolution (stride 1, no padding), a 2 x 2 average pooling, or a fully connected layer on
-  a feature map: enough for the LeNet family (`Layer::conv`, `Layer::pool2`, `Layer::flat`). Such a model is executed on the CPU
-  (`NetworkWitness::simulate_model`), not on the device, and proven and verified like any other. A 2 x 2 max pooling is a layer
+  a feature map: enough for the LeNet family (`Layer::conv`, `Layer::pool2`, `Layer::flat`). A 2 x 2 max pooling is a layer
   too (`Layer::max_pool2`), and a convolution can have zero padding (`.with_padding(1)`): the layers of LeNet and of VGG.
+  Such a model runs on the device like any other (`Model::new`, `Model::forward`), and its trace, that of the whole model, is
+  proven and verified like any other. An f32 model of convolutions, max poolings and fully connected layers is ONE program of the
+  device: a row of up to 16 cores, each with a slice of the output channels, which build the windows of every convolution
+  themselves (the matrix unit multiplies the output of the layer in front by 0/1 selection tiles the host has prepared), pool, and
+  send each other their slices between the layers (`tt-core/src/device/operations/conv_network_execution`). VGG16 on a CIFAR-10
+  image takes 3.7 ms that way, VGG11 2.2 ms (`tt-zkml/lib/tt-zkml/examples/vgg_device.rs`). What that program does not take (bf16,
+  an average pooling, a batch that does not fit the memory of a core) runs layer by layer: a device call per layer, the host
+  building the windows and pooling between the calls. On the device such a model has ReLU or no activation, 7-bit activations and
+  no skip connections; `NetworkWitness::simulate_model` executes any of them on the CPU, with the same integers.
 
 - **A batch that is all zero.** Every tensor gets its scale from its largest value, and a tensor of zeros has none. So that the
   layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range

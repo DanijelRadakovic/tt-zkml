@@ -336,6 +336,8 @@ struct RunState {
 
 Trace Model::forward(const std::vector<float>& x, uint32_t batch) const { return finish(start(x, batch)); }
 
+Trace Model::forward_accumulators(const std::vector<float>& x, uint32_t batch) const { return finish(start(x, batch), /*with_output=*/false); }
+
 Model::Run Model::start(const std::vector<float>& x, uint32_t batch) const {
     if (weights_.empty()) {
         throw std::logic_error("forward: call load_parameters first");
@@ -371,7 +373,7 @@ Model::Run Model::start(const std::vector<float>& x, uint32_t batch) const {
     return run;
 }
 
-Trace Model::finish(Run run) const {
+Trace Model::finish(Run run, bool with_output) const {
     if (!run.state_) {
         throw std::logic_error("finish: the run was not started (or was finished before)");
     }
@@ -386,7 +388,7 @@ Trace Model::finish(Run run) const {
     if (activation_bits_ == 10) {
         t.output16.resize(static_cast<size_t>(t.batch) * t.widths.back());
         dest.output16 = t.output16.data();
-    } else {
+    } else if (with_output) {
         t.output.resize(static_cast<size_t>(t.batch) * t.widths.back());
         dest.output = t.output.data();
     }
@@ -410,7 +412,8 @@ void Model::finish_into(Run run, TraceDest& dest) const {
     }
     const auto state = std::static_pointer_cast<RunState>(run.state_);
     const auto& r = state->result;
-    {
+    // (no room for the output of a model with 7-bit activations: it is not read from the device, `forward_accumulators`)
+    if (activation_bits_ == 10 || dest.output != nullptr) {
         const ttnn::Tensor host = r.out.cpu(/*blocking=*/true).to_layout(ttnn::Layout::ROW_MAJOR);
         if (activation_bits_ == 10) {
             // the device's 16-bit tiles hold the FPU's integer type (bit 15 the sign, bits 0..9 the magnitude, an exponent field between):

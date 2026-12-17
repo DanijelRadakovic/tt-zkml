@@ -33,12 +33,14 @@ add_library(
     src/device/operations/network_execution/device/execute_network_device_operation.cpp
     src/device/operations/network_execution/device/execute_network_single_core_program.cpp
     src/device/operations/network_execution/device/execute_network_multi_core_program.cpp
+    src/device/operations/conv_network_execution/execute_conv_network.cpp
+    src/device/operations/conv_network_execution/device/execute_conv_network_device_operation.cpp
 )
 target_include_directories(zkml_ops PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_ops PUBLIC TTNN::TTNN)
 
 # The public C++ API (src/api): zkml::Device, zkml::Model, zkml::Trace on top of the operations. The C ABI of the repository's tt-abi/ project wraps it.
-add_library(zkml_api STATIC src/api/model.cpp src/api/card_pool.cpp)
+add_library(zkml_api STATIC src/api/model.cpp src/api/card_pool.cpp src/api/conv_model.cpp)
 add_library(tt_zkml::core ALIAS zkml_api)
 target_link_libraries(zkml_api PUBLIC zkml_ops)
 target_compile_definitions(zkml_api PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")

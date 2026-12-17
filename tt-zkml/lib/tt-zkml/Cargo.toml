@@ -88,6 +88,12 @@ path = "tests/cnn.rs"
 required-features = ["forgery"]
 
 [[test]]
+name = "cnn_device"
+path = "tests/cnn_device.rs"
+harness = false
+required-features = ["forgery"]
+
+[[test]]
 name = "r9_bias"
 path = "tests/r9_bias.rs"
 required-features = ["forgery"]

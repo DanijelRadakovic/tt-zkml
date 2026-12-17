@@ -14,6 +14,7 @@ pub const TTZK_OK: ttzk_status = 0;
 pub const TTZK_ERR_INVALID_ARGUMENT: ttzk_status = 1;
 pub const TTZK_ERR_DEVICE: ttzk_status = 2;
 pub const TTZK_ERR_INTERNAL: ttzk_status = 3;
+pub const TTZK_ERR_UNSUPPORTED: ttzk_status = 4;
 
 pub type ttzk_dtype = i32;
 pub const TTZK_FLOAT32: ttzk_dtype = 0;
@@ -31,6 +32,33 @@ pub struct ttzk_model {
 #[repr(C)]
 pub struct ttzk_trace {
     _private: [u8; 0],
+}
+#[repr(C)]
+pub struct ttzk_conv_model {
+    _private: [u8; 0],
+}
+
+pub const TTZK_LAYER_DENSE: u32 = 0;
+pub const TTZK_LAYER_CONV: u32 = 1;
+pub const TTZK_LAYER_FLAT: u32 = 2;
+pub const TTZK_LAYER_MAX_POOL: u32 = 3;
+
+/// One layer of a `ttzk_conv_model` (the header has the fields).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ttzk_conv_layer {
+    pub kind: u32,
+    pub in_features: u32,
+    pub out_features: u32,
+    pub relu: u32,
+    pub bias: u32,
+    pub h: u32,
+    pub w: u32,
+    pub c: u32,
+    pub kh: u32,
+    pub kw: u32,
+    pub stride: u32,
+    pub pad: u32,
 }
 
 /// `ttzk_layer_options::skip_from` of a layer without a skip connection.
@@ -138,6 +166,17 @@ extern "C" {
     pub fn ttzk_model_destroy(model: *mut ttzk_model);
     pub fn ttzk_model_load_parameters(model: *mut ttzk_model, weights: *const f32, count: usize) -> ttzk_status;
     pub fn ttzk_model_forward(
+        model: *mut ttzk_model,
+        x: *const f32,
+        count: usize,
+        batch: u32,
+        out_trace: *mut *mut ttzk_trace,
+    ) -> ttzk_status;
+    pub fn ttzk_conv_model_create(device: *mut ttzk_device, layers: *const ttzk_conv_layer, n_layers: usize, dtype: ttzk_dtype, out_model: *mut *mut ttzk_conv_model) -> ttzk_status;
+    pub fn ttzk_conv_model_destroy(model: *mut ttzk_conv_model);
+    pub fn ttzk_conv_model_load_parameters(model: *mut ttzk_conv_model, weights: *const f32, count: usize) -> ttzk_status;
+    pub fn ttzk_conv_model_forward(model: *mut ttzk_conv_model, x: *const f32, count: usize, images: u32, out_trace: *mut *mut ttzk_trace) -> ttzk_status;
+    pub fn ttzk_model_forward_accumulators(
         model: *mut ttzk_model,
         x: *const f32,
         count: usize,

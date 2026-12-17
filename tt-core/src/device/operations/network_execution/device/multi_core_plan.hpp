@@ -81,9 +81,10 @@ struct MultiCorePlan {
             if (p.Nt[l] % C != 0) {
                 return no(fmt::format("the {} tile columns of layer {} do not divide over {} grid columns", p.Nt[l], l, C));
             }
-            // (7 bits: only the float requantizer, exact up to K = 1024; 10 bits: the wide integer requantizer, whose limit is the plan's)
-            if (!p.wide() && p.Kt[l] > zkml::network::max_float_requant_kt) {
-                return no(fmt::format("layer {} has K = {}; several cores support at most 1024", l, p.Kt[l] * 32));
+            // (7 bits without a bias or a skip connection: only the float requantizer, exact up to K = 1024. With one, and with 10
+            // bits, the kernels have the integer requantizer for every layer, whose limit is the plan's)
+            if (!p.wide() && !p.has_extras() && p.Kt[l] > zkml::network::max_float_requant_kt) {
+                return no(fmt::format("layer {} has K = {}; several cores support at most 1024 in a network without a bias or a skip connection", l, p.Kt[l] * 32));
             }
         }
         MultiCorePlan g;
@@ -234,7 +235,7 @@ inline std::pair<uint32_t, uint32_t> choose_grid(const NetworkPlan& p, tt::tt_me
     bool narrow = true;
     for (uint32_t l = 0; l < p.layers; l++) {
         common = std::gcd(common, p.Nt[l]);
-        narrow = narrow && (p.wide() || p.Kt[l] <= zkml::network::max_float_requant_kt);
+        narrow = narrow && (p.wide() || p.has_extras() || p.Kt[l] <= zkml::network::max_float_requant_kt);
     }
     if (narrow) {
         for (uint32_t R = 1; R <= std::min(p.Mt, mc::max_group); R++) {

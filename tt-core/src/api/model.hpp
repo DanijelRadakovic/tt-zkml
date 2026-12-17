@@ -129,6 +129,11 @@ public:
     /// (`Trace::output_exponent`) follows from the scalers and the activations.
     Trace forward(const std::vector<float>& x, uint32_t batch) const;
 
+    /// `forward` without the output of the last layer (`Trace::output` is empty; a model with 10-bit activations has it all the same):
+    /// one read of the device less, for a caller that requantizes the accumulators itself (a model with convolutions is run layer by
+    /// layer this way).
+    Trace forward_accumulators(const std::vector<float>& x, uint32_t batch) const;
+
     /// A forward pass in two steps, for several devices at once: `start` copies `x` to the device and starts the program without waiting
     /// for it; `finish` waits and reads the trace. `forward` is `finish(start(x, batch))`. Between the two the caller can start runs on
     /// other devices (`ModelGroup` does).
@@ -141,7 +146,7 @@ public:
         std::shared_ptr<void> state_;
     };
     Run start(const std::vector<float>& x, uint32_t batch) const;
-    Trace finish(Run run) const;
+    Trace finish(Run run, bool with_output = true) const;
 
     /// `finish` into memory of the caller (a `CardPool` worker writes the trace straight into the memory it shares): `output` has room
     /// for `[batch, N_last]` bytes, `acc[l]` for `[batch, N_l]` words, `scaler_w` and `scaler_out` for one float per layer.
