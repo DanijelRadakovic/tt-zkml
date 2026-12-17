@@ -23,31 +23,34 @@ struct ExecuteConvNetworkOperation {
     enum Size : uint32_t {
         cores,
         layers,
-        mt0,       // tile rows of x
-        kt0,       // tile columns of x
-        g_tiles,   // selection tiles
-        cap_qw,    // the core's columns of the widest weights
-        cap_acc,   // ... of the largest accumulator
-        cap_act,   // the largest input of a layer
-        cap_prev,  // the largest output a layer reads
-        cap_bf,    // the core's columns of a bias
-        cap_own,   // the core's columns of the largest output that is sent
-        cap_pool,  // ... of the largest pooled output
-        acc_tiles, // tiles of the tensor of the accumulators
+        g_tiles,    // selection tiles
+        cap_prev,   // the largest piece of a source a band reads
+        cap_tab,    // the largest gather table of a band
+        cap_qw,     // the weights of the largest chunk
+        cap_act,    // the largest matrix of windows of a band
+        cap_bf,     // the columns of the largest chunk
+        cap_skip,   // the tiles a skip connection adds to the largest band and chunk (0: no skip connection)
+        cap_pool,   // the most tiles a pooled tile is made from (0: no pooling)
+        acc_tiles,  // tiles of the tensor of the accumulators
         sizes,
     };
 
     struct operation_attributes_t {
         std::vector<uint32_t> size;          // `Size`
-        std::vector<uint32_t> compute_args;  // the run-time arguments of the compute kernel (the same on every core)
+        std::vector<uint32_t> compute_args;  // of the compute kernel, without the core ([1]) and the exponent of the input ([2])
+        /// The exponent of the scaler of the input of this run: an argument of the compute kernel, NOT part of what a cached
+        /// program is found by (`compute_program_hash`): it changes from input to input, the program does not.
+        int32_t input_exponent = 0;
         std::vector<uint32_t> writer_args;   // per layer, `writer_layer_args` words
-        std::vector<uint32_t> reader_words;  // per layer, `reader_word`
+        std::vector<uint32_t> reader_args;   // per layer, `reader_layer_args` words; the addresses are filled in by the program
         tt::tt_metal::MemoryConfig output_memory_config;
     };
 
     struct tensor_args_t {
-        const ttnn::Tensor& x;                    // FLOAT32 [32 mt0, 32 kt0]
-        const ttnn::Tensor& g;                    // UINT8 [32 g_tiles, 32]: the selection tiles (a dummy of one tile if there are none)
+        const ttnn::Tensor& x;                    // UINT8: the quantized matrix of windows of the first layer, in tiles
+        const ttnn::Tensor& store;                // UINT8: the outputs of the layers, written by the program
+        const ttnn::Tensor& g;                    // UINT8: the selection tiles
+        const ttnn::Tensor& tables;               // UINT32: the band headers and the gather tables
         const std::vector<ttnn::Tensor>& weights; // UINT8, per layer [32 Kt, 32 C nt]: quantized, sign-magnitude
         const std::vector<ttnn::Tensor>& biases;  // FLOAT32, per layer [32, 32 C nt]
     };
@@ -59,8 +62,10 @@ struct ExecuteConvNetworkOperation {
         struct shared_variables_t {
             tt::tt_metal::KernelHandle reader_id;
             tt::tt_metal::KernelHandle writer_id;
+            tt::tt_metal::KernelHandle compute_id;
             uint32_t layers;
             std::vector<tt::tt_metal::CoreCoord> cores;
+            std::vector<bool> reads_x;  // per layer: its source is x (not the store)
         };
         using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
 
@@ -72,6 +77,7 @@ struct ExecuteConvNetworkOperation {
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) { return Program{}; }
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 

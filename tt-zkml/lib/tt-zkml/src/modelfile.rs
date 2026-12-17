@@ -41,6 +41,9 @@ pub struct LayerEntry {
     /// The layer whose output is added before the activation of this layer (-1: the input of the network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_from: Option<i32>,
+    /// The earlier layer whose output this layer reads, if it is not the layer in front of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_from: Option<i32>,
     /// A convolution or a layer on a feature map (`crate::air::spec::Geo`); a fully connected layer has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<crate::air::spec::Geo>,
@@ -155,7 +158,7 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
             }
             None => Vec::new(),
         };
-        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, activation, bias: l.bias.is_some(), skip_from: l.skip_from, geo: l.geometry.unwrap_or_default() });
+        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, activation, bias: l.bias.is_some(), skip_from: l.skip_from, geo: l.geometry.unwrap_or_default(), input_from: l.input_from });
         weights.push(w);
         biases.push(bias);
     }
@@ -182,7 +185,7 @@ pub fn save_model(dir: &Path, model: &ModelFile) -> Result<(), String> {
         } else {
             None
         };
-        entries.push(LayerEntry { in_features: l.in_features, out_features: l.out_features, relu: false, activation: l.activation, weights: name, bias, skip_from: l.skip_from, geometry: (l.geo != crate::air::spec::Geo::Dense).then_some(l.geo) });
+        entries.push(LayerEntry { in_features: l.in_features, out_features: l.out_features, relu: false, activation: l.activation, weights: name, bias, skip_from: l.skip_from, input_from: l.input_from, geometry: (l.geo != crate::air::spec::Geo::Dense).then_some(l.geo) });
     }
     let manifest = Manifest { dtype: dtype_name(model.dtype).to_string(), layers: entries, activation_bits: model.activation_bits };
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;

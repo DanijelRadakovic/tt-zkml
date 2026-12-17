@@ -210,6 +210,16 @@ pub struct LayerSpec {
     /// How the layer reads its input ([`Geo`]): `Dense` for a fully connected layer.
     #[serde(default)]
     pub geo: Geo,
+    /// The layer whose OUTPUT this layer reads, if it is not the layer in front of it: an earlier one (`None`: layer `l - 1`,
+    /// the input of the network for layer 0). It makes a branch: the projection of a residual block reads the tensor the
+    /// block's first convolution reads, `relu(conv(conv(x)) + proj(x))`. ([`source`].)
+    #[serde(default)]
+    pub input_from: Option<i32>,
+}
+
+/// The layer whose output layer `l` reads: -1 is the input of the network.
+pub fn source(specs: &[LayerSpec], l: usize) -> i32 {
+    specs[l].input_from.unwrap_or(l as i32 - 1)
 }
 
 /// The largest shift of the activations a skip connection adds: `1023 * 2^20` stays below `2^30`, so the sum in the matmul constraint
@@ -265,7 +275,8 @@ pub fn quantize_float_bits(bits: u32, k: i64) -> Option<i32> {
 
 /// The exponent of the accumulator of layer `l`: of its input plus of its weights (a bias and a skip connection are added at this scale).
 pub fn acc_exponent(specs: &[LayerSpec], l: usize) -> i64 {
-    let e_in = if l == 0 { input_exponent(&specs[0]) } else { exponents(specs)[l - 1].1 };
+    let src = source(specs, l);
+    let e_in = if src < 0 { input_exponent(&specs[0]) } else { exponents(specs)[src as usize].1 };
     e_in + chain_exponent(specs[l].kw)
 }
 
@@ -619,9 +630,7 @@ impl LayerSpec {
                 if depthwise && (self.n != c as usize || self.k != (kh * kw) as usize) || !depthwise && self.k != (c * kh * kw) as usize {
                     return bad("the features of a convolution do not follow from its geometry");
                 }
-                if self.skip_from.is_some() {
-                    return bad("a convolution has no skip connection");
-                }
+                // (a skip connection adds the output of an earlier layer with the same rows and channels: `validate`)
                 Ok(())
             }
             Geo::MaxPool { h, w, c } => {
@@ -710,15 +719,25 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
         if s.bits != specs[0].bits {
             return Err(SpecError::Shape(format!("layer {l}: the width of the activations differs from layer 0")));
         }
-        // the tensor the layer reads is the output of the layer in front: `[m, n]` of that layer
-        if l > 0 && (specs[l - 1].m, specs[l - 1].n) != s.input_dims() {
+        // the tensor the layer reads is the output of the layer in front, or of the earlier layer it names: `[m, n]` of that layer
+        if let Some(from) = s.input_from {
+            if from < 0 || from as usize + 1 >= l {
+                return Err(SpecError::Shape(format!("layer {l}: it reads the output of an earlier layer that is not the one in front of it, not of {from}")));
+            }
+        }
+        let src = source(specs, l);
+        if src >= 0 && (specs[src as usize].m, specs[src as usize].n) != s.input_dims() {
             return Err(SpecError::Chain { layer: l });
         }
+        // (a requantization counts the reads of at most two layers with a geometry)
+        if specs.iter().enumerate().filter(|(r, t)| *r > l && source(specs, *r) == l as i32 && t.geo != Geo::Dense).count() > 2 {
+            return Err(SpecError::Shape(format!("layer {l}: more than two convolutions, poolings or layers on a feature map read its output")));
+        }
         if l > 0 && s.geo != Geo::Dense {
-            // (what such a layer reads is yielded with a multiplicity per element by a requantization: not by a softmax, and not a
-            // tensor that a skip connection reads too)
-            if specs[l - 1].act == Activation::Softmax || specs.iter().any(|t| t.skip_from == Some(l as i32 - 1)) {
-                return Err(SpecError::Shape(format!("layer {l}: a convolution or a layer on a feature map cannot follow a softmax or read a tensor a skip connection adds")));
+            // (what such a layer reads is yielded with a multiplicity per element by a requantization or a max pooling, which
+            // also counts the layers that add the tensor through a skip connection; a softmax yields every element as often)
+            if src >= 0 && specs[src as usize].act == Activation::Softmax {
+                return Err(SpecError::Shape(format!("layer {l}: a convolution or a layer on a feature map cannot follow a softmax")));
             }
         }
         if s.geo != Geo::Dense && specs.iter().any(|t| t.skip_from == Some(-1)) && l == 0 {
@@ -729,9 +748,14 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
             if src < -1 || src >= l as i32 {
                 return Err(SpecError::Shape(format!("layer {l}: its skip connection must come from an earlier layer (or -1, the input), not {src}")));
             }
-            let width = if src < 0 { specs[0].k } else { specs[src as usize].n };
+            // (element (i, j) of the source is added to accumulator (i, j): the same rows, the output positions of every image for
+            // a convolution, and the same columns)
+            let (rows, width) = if src < 0 { specs[0].input_dims() } else { (specs[src as usize].m, specs[src as usize].n) };
             if width != s.n {
                 return Err(SpecError::Shape(format!("layer {l}: its skip connection adds {width} features to {} outputs", s.n)));
+            }
+            if rows != s.m {
+                return Err(SpecError::Shape(format!("layer {l}: its skip connection adds a tensor of {rows} rows to {} rows of accumulators", s.m)));
             }
         }
     }
@@ -742,19 +766,20 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
 /// table activation) and the exponent of its output, which is the `e_in` of the next layer (`kx` for layer 0). `e_out` is `e`, or 7 after a sigmoid
 /// a tanh or a softmax (10 with 10-bit activations). The sums cannot overflow (at most [`MAX_LAYERS`] layers of exponents that [`validate`] bounds; `i64` holds any `i32` chain).
 pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
-    let mut e_in = specs.first().map_or(0, input_exponent);
-    specs
-        .iter()
-        .enumerate()
-        .map(|(l, s)| {
-            let e = layer_exponent(e_in, s.kw, s.ko, s.bits);
-            // an all-zero tensor of activations (zero accumulators, an activation that keeps a zero) has the exponent the next layer
-            // gives it (the bits of the activations behind the last layer: it is the output of the network then)
-            let zero = s.ko >= 127 && !matches!(s.act, Activation::Sigmoid | Activation::Softmax);
-            e_in = if zero { specs.get(l + 1).map_or(s.bits as i64, |n| n.zin as i64) } else { s.act.output_exponent_bits(e, s.bits) };
-            (e, e_in)
-        })
-        .collect()
+    let mut all: Vec<(i64, i64)> = Vec::with_capacity(specs.len());
+    for (l, s) in specs.iter().enumerate() {
+        // the exponent of what the layer reads: of the input of the network, or of the output of its source (the layer in front,
+        // or the earlier one it names; an index that is not an earlier layer is refused by `validate`: the input stands in)
+        let src = source(specs, l);
+        let e_in = if src < 0 || src as usize >= l { specs.first().map_or(0, input_exponent) } else { all[src as usize].1 };
+        let e = layer_exponent(e_in, s.kw, s.ko, s.bits);
+        // an all-zero tensor of activations (zero accumulators, an activation that keeps a zero) has the exponent the next layer
+        // gives it (the bits of the activations behind the last layer: it is the output of the network then)
+        let zero = s.ko >= 127 && !matches!(s.act, Activation::Sigmoid | Activation::Softmax);
+        let e_out = if zero { specs.get(l + 1).map_or(s.bits as i64, |n| n.zin as i64) } else { s.act.output_exponent_bits(e, s.bits) };
+        all.push((e, e_out));
+    }
+    all
 }
 
 /// The exponent of a power-of-two float (`scaler_out` of the device).
@@ -872,7 +897,7 @@ mod tests {
             let fits = |k: i32| if k >= 0 { (amax as i64) << k <= 127 } else { amax as i64 <= 127i64 << -k };
             assert!(fits(ko), "amax {amax}: ko {ko} does not fit");
             assert!(!fits(ko + 1), "amax {amax}: ko {ko} is not the largest");
-            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
             assert!(amax as u32 >= spec.hit_threshold(), "amax {amax} ko {ko} threshold {}", spec.hit_threshold());
         }
         assert_eq!(choose_ko(&[0, 0]), 127);
@@ -885,7 +910,7 @@ mod activation_tests {
 
     #[test]
     fn exponents_follow_the_layers() {
-        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
         let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
         // (the last layer has zero accumulators: an all-zero tensor of activations, which has the nominal exponent, the 7 bits)
         assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (7, 7)]);
@@ -916,7 +941,7 @@ mod activation_tests {
             assert!(Activation::LeakyRelu(bad).validate().is_err(), "{bad}");
         }
         assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
-        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
         assert!(spec.validate(0).is_err());
         assert_eq!(serde_json::to_string(&Activation::LeakyRelu(0.25)).unwrap(), r#"{"leaky_relu":0.25}"#);
         assert_eq!(serde_json::from_str::<Activation>(r#""gelu""#).unwrap(), Activation::Gelu);

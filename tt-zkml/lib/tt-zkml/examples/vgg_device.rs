@@ -1,6 +1,6 @@
-// VGG11 and VGG16 (CIFAR-10, one image) on the device, against the CPU.
+// VGG11, VGG13, VGG16 and VGG19 (CIFAR-10, one image) on the device, against the CPU.
 //
-//     cargo run --release --example vgg_device            (VGG=11 or VGG=16 for one of them; REPS=n; PROVE=1: also prove the
+//     cargo run --release --example vgg_device            (VGG=11, 13, 16 or 19 for one of them; REPS=n; PROVE=1: also prove the
 //     device's execution and verify the proof, which takes minutes and 60 to 100 GiB of memory)
 //
 // The model is given to the device as it is (`Model::new` with its convolutions and max poolings) and runs as ONE program: a
@@ -131,9 +131,11 @@ fn cpu_matmul(x: &[i32], w_t: &[i32], b: &[i32], m: usize, k: usize, n: usize) -
 fn main() {
     device::check_abi().unwrap();
     let dev = Device::open(0).unwrap();
-    let configs: [(&str, &[u32]); 2] = [
+    let configs: [(&str, &[u32]); 4] = [
         ("VGG11", &[64, 0, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0]),
+        ("VGG13", &[64, 64, 0, 128, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0]),
         ("VGG16", &[64, 64, 0, 128, 128, 0, 256, 256, 256, 0, 512, 512, 512, 0, 512, 512, 512, 0]),
+        ("VGG19", &[64, 64, 0, 128, 128, 0, 256, 256, 256, 256, 0, 512, 512, 512, 512, 0, 512, 512, 512, 512, 0]),
     ];
     let only = std::env::var("VGG").ok();
     let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);

@@ -351,9 +351,9 @@ pub enum Kind {
     Bias { layer: usize, spec: LayerSpec, kexp: i32 },
     /// `consumers`: how often the next matmul reads each output (its `n`; 1 for the last layer, whose output is public). `act`: the table of the
     /// layer's table activation, if it has one.
-    /// `next`: the layer that reads the output, if it does not read it as a fully connected layer does: every element then has its
-    /// own number of reads ([`LayerSpec::reads`]) in the place of `consumers`.
-    Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse>, next: Option<LayerSpec> },
+    /// `next`: the layers that read the output with a geometry (a convolution, a pooling, a layer on a feature map; at most
+    /// two): every element then has its own number of reads by each ([`LayerSpec::reads`]), on top of `consumers`.
+    Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse>, next: [Option<LayerSpec>; 2] },
     Table,
     /// The powers of two used by the quantization.
     Pow2Table,
@@ -369,7 +369,7 @@ pub enum Kind {
     Output { spec: LayerSpec, eout: i32, tag: u32 },
     /// A 2 x 2 max pooling layer ([`MpCols`]): one row per output element. It reads its four inputs where the geometry of the
     /// layer says and yields their maximum as the output of the layer. `consumers`, `next`: as for a requantization.
-    MaxPool { layer: usize, spec: LayerSpec, consumers: u32, next: Option<LayerSpec> },
+    MaxPool { layer: usize, spec: LayerSpec, consumers: u32, next: [Option<LayerSpec>; 2] },
 }
 
 /// The columns of a max pooling row: the four inputs `x`, the output `o`, a selector per input and, for every input, the two
@@ -452,11 +452,21 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     let exps = exponents(specs);
     // how many layers add the output of layer `s` (-1: the input) through a skip connection: more uses of that tensor
     let skips_of = |s: i32| specs.iter().filter(|t| t.skip_from == Some(s)).count() as u32;
+    // Who reads the output of layer `l`: `consumers`, how often every element is read whatever its place (the output features of
+    // the fully connected layers that read it, one for every layer that adds it; 1 for the last layer, whose output is public),
+    // and up to two layers that read it with a geometry, whose reads differ from element to element.
+    let readers_of = |l: usize| {
+        let readers: Vec<&LayerSpec> = (l + 1..specs.len()).filter(|&r| super::spec::source(specs, r) == l as i32).map(|r| &specs[r]).collect();
+        let dense: u32 = readers.iter().filter(|r| r.geo == Geo::Dense).map(|r| r.n as u32).sum();
+        let mut geo = readers.iter().filter(|r| r.geo != Geo::Dense).map(|r| **r);
+        let consumers = if l + 1 == specs.len() { 1 } else { dense + skips_of(l as i32) };
+        (consumers, [geo.next(), geo.next()])
+    };
     for (l, &spec) in specs.iter().enumerate() {
         if spec.is_max_pool() {
             // no weights, no accumulator, no requantization: one component reads the inputs and yields the output of the layer
-            let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32);
-            kinds.push(Kind::MaxPool { layer: l, spec, consumers, next: specs.get(l + 1).copied().filter(|n| n.geo != Geo::Dense) });
+            let (consumers, next) = readers_of(l);
+            kinds.push(Kind::MaxPool { layer: l, spec, consumers, next });
             if l == 0 {
                 // (the first layer of the network: the quantization of the public input, which this layer reads)
                 kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: 0 });
@@ -475,15 +485,14 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         if l == 0 {
             kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: skips_of(-1) });
         }
-        let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32) + skips_of(l as i32);
+        let (consumers, next) = readers_of(l);
         let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
         if spec.act == Activation::Softmax {
             // the requantization hands its values to the softmax component (once each), which yields the output of the layer
-            kinds.push(Kind::Requant { layer: l, spec, consumers: 1, act: None, next: None });
+            kinds.push(Kind::Requant { layer: l, spec, consumers: 1, act: None, next: [None, None] });
             kinds.push(Kind::Softmax { layer: l, spec, consumers, eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
             continue;
         }
-        let next = specs.get(l + 1).copied().filter(|n| n.geo != Geo::Dense);
         kinds.push(Kind::Requant { layer: l, spec, consumers, act, next });
     }
     // the public output: the floats the integers of the last layer stand for
@@ -961,7 +970,7 @@ impl Kind {
                     build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }),
                     build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }),
                     build(&|r| (r < real) as u32),
-                    build(&|r| if r < real { next.map_or(*consumers, |n| n.reads(r / spec.n, r % spec.n)) } else { 0 }),
+                    build(&|r| if r < real { *consumers + next.iter().flatten().map(|n| n.reads(r / spec.n, r % spec.n)).sum::<u32>() } else { 0 }),
                 ]
             }
             Kind::Table => vec![build(&|r| r.min(TABLE_MAX as usize) as u32)],
@@ -992,7 +1001,7 @@ impl Kind {
                     build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }),
                     build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }),
                     build(&|r| (r < real) as u32),
-                    build(&|r| if r < real { next.map_or(*consumers, |n| n.reads(r / spec.n, r % spec.n)) } else { 0 }),
+                    build(&|r| if r < real { *consumers + next.iter().flatten().map(|n| n.reads(r / spec.n, r % spec.n)).sum::<u32>() } else { 0 }),
                     build(&|r| if r < real { spec.base(r / spec.n) as u32 } else { 0 }),
                 ]
             }
@@ -1027,7 +1036,7 @@ impl Kind {
                     let j = column.map_or(Src::Pre(1), |c| Src::Const(c as u32));
                     // (with padding: read only where the position of the window is inside the image; the value is 0 elsewhere)
                     let num = if spec.padded() { Num::Pre(4 + kk % spec.taps()) } else { Num::Pre(2) };
-                    uses.push(Use::Tensor { tag: tag_x(*layer), i, j, value: Src::Col(kk), num });
+                    uses.push(Use::Tensor { tag: tag_x(spec.input_from.map_or(*layer, |s| s as usize + 1)), i, j, value: Src::Col(kk), num });
                     uses.push(Use::Tensor { tag: tag_w(*layer), i: Src::Const(kk as u32), j: Src::Pre(1), value: Src::Col(k + kk), num: Num::Pre(2) });
                 }
                 uses.push(Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(2 * k), num: Num::NegPre(2) });
@@ -1166,7 +1175,7 @@ impl Kind {
                 let mut uses = Vec::with_capacity(13);
                 // the four inputs: the window of the row, in the row's own channel
                 for kk in 0..4 {
-                    uses.push(Use::Tensor { tag: tag_x(*layer), i: Src::PreAdd(4, spec.read(kk).0 as u32), j: Src::Pre(1), value: Src::Col(MpCols::X + kk), num: Num::Pre(2) });
+                    uses.push(Use::Tensor { tag: tag_x(spec.input_from.map_or(*layer, |s| s as usize + 1)), i: Src::PreAdd(4, spec.read(kk).0 as u32), j: Src::Pre(1), value: Src::Col(MpCols::X + kk), num: Num::Pre(2) });
                 }
                 // the output of the layer, to whoever reads it
                 uses.push(Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(MpCols::O), num: Num::NegPre(3) });

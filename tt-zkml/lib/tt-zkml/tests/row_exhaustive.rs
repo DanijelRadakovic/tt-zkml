@@ -353,7 +353,7 @@ struct Count {
 }
 
 fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], deviations: bool, count: &mut Count) {
-    let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: None, next: None };
+    let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: None, next: [Option::None, Option::None] };
     let c = RqCols::new(&spec);
     let (i, j) = (1u32, 2u32);
     let qmax = spec.qmax() as i64;
@@ -475,7 +475,7 @@ fn check_requant(oracle: &Oracle, spec: LayerSpec, accs: &[i64], outs: &[i64], d
 }
 
 fn spec(relu: bool, ko: i32) -> LayerSpec {
-    LayerSpec { m: 2, k: 2, n: 4, act: relu.into(), ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() }
+    LayerSpec { m: 2, k: 2, n: 4, act: relu.into(), ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() }
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn check_tensor(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviat
 fn check_tensor_bits(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, deviations: bool, bits: u32, count: &mut Count) {
     let kexp = 3;
     let tid = if which == Which::W { 1 } else { 0 };
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits, bias: false, skip_from: Option::None, zin: bits as i32, geo: Default::default() };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits, bias: false, skip_from: Option::None, input_from: Option::None, zin: bits as i32, geo: Default::default() };
     let wide = bits == BITS_WIDE;
     assert!(!wide || which == Which::X);
     let qmax: i64 = if wide { 1023 } else { 127 };
@@ -954,7 +954,7 @@ fn tensor_rows_exhaustive() {
 
     let kexp = 3;
     let tid = 1;
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
     let (i, j) = (1u32, 3u32);
     // the all-zero mode: only a zero float with q = 0
     let kind = Kind::Tensor { layer: 0, which: Which::W, spec: LayerSpec { kw: 127, ..layer_spec }, kexp: 127, tid, skips: 0 };
@@ -1007,7 +1007,7 @@ fn rows_with_one_deviating_column() {
 fn malformed_committed_floats_have_no_accepted_row() {
     let oracle = Oracle::new();
     let kexp = 3;
-    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+    let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
     let kind = Kind::Tensor { layer: 0, which: Which::W, spec: layer_spec, kexp, tid: 1, skips: 0 };
     let c = QCols::new(kexp);
     let n = c.nz.as_ref().unwrap();
@@ -1059,7 +1059,7 @@ fn skip_round_rows_exhaustive() {
     for bits in [BITS_NARROW, BITS_WIDE] {
         let q: i64 = if bits == BITS_WIDE { 1023 } else { 127 };
         for s in 1..=11u32 {
-            let spec = LayerSpec { m: 2, k: 1, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits, bias: false, skip_from: Some(-1), zin: bits as i32, geo: Default::default() };
+            let spec = LayerSpec { m: 2, k: 1, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits, bias: false, skip_from: Some(-1), input_from: Option::None, zin: bits as i32, geo: Default::default() };
             let kind = Kind::Matmul { layer: 1, spec, skip: Some((-1, -(s as i32))) };
             let c = SrCols::of(&spec);
             let h = 1i64 << (s - 1);
@@ -1176,7 +1176,7 @@ fn bias_rows_exhaustive() {
         Option::None => put(cols, idx, v),
     };
     let kexp = 9i32;
-    let spec = LayerSpec { m: 3, k: 2, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 7, bias: true, skip_from: Option::None, zin: 7, geo: Default::default() };
+    let spec = LayerSpec { m: 3, k: 2, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 7, bias: true, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
     let kind = Kind::Bias { layer: 1, spec, kexp };
     let j = 2u32;
     let raws: Vec<i64> = if full() { vec![-3, 0, 1, 2, 3, 7, 12, 20, 23, 24, 25, 26, 40, 200, 279, 280] } else { vec![0, 1, 2, 7, 23, 24, 25, 26, 279, 280] };
@@ -1366,7 +1366,7 @@ fn matmul_rows_with_bias_and_skip() {
     for (has_bias, skip) in
         [(true, Some((-1i32, 0i32))), (true, Some((-1, 7))), (true, Some((-1, 20))), (true, Option::None), (false, Some((-1, 5))), (false, Option::None)]
     {
-        let spec = LayerSpec { m: 2, k, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 10, bias: has_bias, skip_from: skip.map(|s| s.0), zin: 10, geo: Default::default() };
+        let spec = LayerSpec { m: 2, k, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 10, bias: has_bias, skip_from: skip.map(|s| s.0), input_from: Option::None, zin: 10, geo: Default::default() };
         let kind = Kind::Matmul { layer: 1, spec, skip };
         let d = skip.map_or(0, |s| s.1.max(0));
         let xs = [[0i64, 0], [1, -1], [1023, 1023], [-1023, 77]];
@@ -1455,9 +1455,9 @@ fn table_activation_rows(bits: u32) {
         let all_tables: Vec<Vec<i32>> = (0..n_tables).map(|e| act.table_bits(e, bits).unwrap()).collect();
         for &eidx in &eidxs {
             for ko in if full() { vec![-4i32, -1, 0, 2, 127] } else { vec![-4i32, 0, 127] } {
-                let spec = LayerSpec { m: 2, k: 2, n: 4, act, ko, kw: 0, kx: 0, bits, bias: false, skip_from: Option::None, zin: bits as i32, geo: Default::default() };
+                let spec = LayerSpec { m: 2, k: 2, n: 4, act, ko, kw: 0, kx: 0, bits, bias: false, skip_from: Option::None, input_from: Option::None, zin: bits as i32, geo: Default::default() };
                 let aid = act_table_id(&act, 0);
-                let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: Some(ActUse { aid, eidx: eidx as u32 }), next: None };
+                let kind = Kind::Requant { layer: 0, spec, consumers: 3, act: Some(ActUse { aid, eidx: eidx as u32 }), next: [Option::None, Option::None] };
                 let c = RqCols::new(&spec);
                 let act_col = c.act.expect("a table activation has its column");
                 let table = &all_tables[eidx];
@@ -1583,7 +1583,7 @@ fn softmax_rows() {
     }
     for n in [2usize, 3] {
         for eidx in if full() { vec![0usize, 4, 6, 9, 25] } else if n == 2 { vec![4, 7] } else { vec![5] } {
-            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
             let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
             let c = SmCols::new(n);
             let t = &SOFTMAX_TABLES[eidx];
@@ -1798,7 +1798,7 @@ fn wide_softmax_rows() {
     // ---- small rows ----
     for n in [2usize, 3] {
         for eidx in if full() { vec![0usize, 4, 9, 14, 28] } else if n == 2 { vec![4, 14] } else { vec![9] } {
-            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, zin: 10, geo: Default::default() };
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, input_from: Option::None, zin: 10, geo: Default::default() };
             let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
             let c = SmCols::of(&spec);
             assert!(c.is_wide());
@@ -1856,7 +1856,7 @@ fn wide_softmax_rows() {
     // ---- large rows: the sum is large enough for 2 S q to pass the modulus ----
     for n in if full() { vec![256usize, 512, 992, 1024] } else { vec![256, 512, 1024] } {
         for eidx in [28usize, 10] {
-            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, zin: 10, geo: Default::default() };
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, input_from: Option::None, zin: 10, geo: Default::default() };
             let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
             let c = SmCols::of(&spec);
             let t = &SOFTMAX_TABLES[eidx];
@@ -1959,7 +1959,7 @@ fn audit_softmax_nonbit_selectors_and_signed_outputs() {
     };
     for n in [2usize, 3] {
         for eidx in [3usize, 5, 9] {
-            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+            let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
             let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
             let c = SmCols::new(n);
             let t = &SOFTMAX_TABLES[eidx];
@@ -1999,7 +1999,7 @@ fn audit_softmax_nonbit_selectors_and_signed_outputs() {
     // 1024 features: the largest sum, a dominant element, a tie of two
     let n = 1024;
     for eidx in [25usize, 12, 0] {
-        let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+        let spec = LayerSpec { m: 3, k: 2, n, act: Activation::Softmax, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
         let kind = Kind::Softmax { layer: 0, spec, consumers: 3, eidx: eidx as u32 };
         let c = SmCols::new(n);
         let t = &SOFTMAX_TABLES[eidx];
@@ -2190,9 +2190,9 @@ fn max_pool_rows_exhaustive() {
     let mut count = Count::default();
     for bits in [BITS_NARROW, BITS_WIDE] {
         let q = (1i64 << bits) - 1;
-        let spec = LayerSpec { m: 4, k: 4, n: 2, act: Activation::None, ko: 0, kw: 0, kx: 0, bits, bias: false, skip_from: None, zin: bits as i32, geo: Geo::MaxPool { h: 4, w: 4, c: 2 } };
+        let spec = LayerSpec { m: 4, k: 4, n: 2, act: Activation::None, ko: 0, kw: 0, kx: 0, bits, bias: false, skip_from: None, input_from: Option::None, zin: bits as i32, geo: Geo::MaxPool { h: 4, w: 4, c: 2 } };
         tt_zkml::air::spec::validate(&[LayerSpec { m: 16, k: 3, n: 2, geo: Geo::Dense, ko: -1, ..spec }, spec]).unwrap();
-        let kind = Kind::MaxPool { layer: 1, spec, consumers: 3, next: None };
+        let kind = Kind::MaxPool { layer: 1, spec, consumers: 3, next: [Option::None, Option::None] };
         let (mi, ni) = (3u32, 1u32);
         let base = spec.base(mi as usize) as u32;
         let values: Vec<i64> = if full() { vec![-q, -q + 1, -5, -1, 0, 1, 2, 5, q - 1, q] } else { vec![-q, -1, 0, 1, 5, q] };
@@ -2260,7 +2260,7 @@ fn padded_convolution_rows() {
     use tt_zkml::air::kind::{tag_acc, tag_w};
     use tt_zkml::air::spec::Geo;
     let oracle = Oracle::new();
-    let spec = LayerSpec { m: 9, k: 9, n: 2, act: Activation::None, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, zin: 7, geo: Geo::Conv { h: 3, w: 3, c: 1, kh: 3, kw: 3, stride: 1, depthwise: false, pad: 1 } };
+    let spec = LayerSpec { m: 9, k: 9, n: 2, act: Activation::None, ko: -3, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: Geo::Conv { h: 3, w: 3, c: 1, kh: 3, kw: 3, stride: 1, depthwise: false, pad: 1 } };
     tt_zkml::air::spec::validate(&[spec]).unwrap();
     let kind = Kind::Matmul { layer: 0, spec, skip: None };
     let pixels: Vec<i64> = vec![5, -7, 11, 13, -17, 19, 23, 29, -31];

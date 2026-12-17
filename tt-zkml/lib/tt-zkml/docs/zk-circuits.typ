@@ -381,7 +381,11 @@ A pixel is read by the windows that cover it in the padded map; $P$ is smaller t
 `padded_convolution_rows` has every row of a $3 times 3$ convolution with $P = 1$ on a $3 times 3$ image: the honest rows read exactly the positions inside, and a row
 with a value in the padding is refused, also with the accumulator that fits it.
 
-*Not supported:* dilation, groups other than 1 and depthwise; a skip connection into or from such a layer; a softmax in front of one.
+*Skip connections.* A convolution can add the output of an earlier layer (a residual block, $"relu"("conv"("conv"(x)) + x)$): the tensor with the same rows (the output positions of every image) and the same channels, element $(i, j)$ to accumulator $(i, j)$, as a fully connected layer does it. The tensor that is added is usually also what a convolution reads, so whoever yields it (a requantization or a max pooling) has as the multiplicity of an element its reads by the windows *plus one for every layer that adds it*.
+
+*Branches.* A layer can read the output of an earlier layer than the one in front of it (the field `input_from` of its description). The projection shortcut of a residual block is one: $"relu"("conv"("conv"(x)) + "proj"(x))$, where the projection, a $1 times 1$ convolution, and the block's first convolution both read $x$. Nothing is added to a component: the lookups of a row name the tensor the layer reads (the output of layer $s$ is yielded under the tag of the input of layer $s + 1$), the exponent of its accumulator is that of the tensor it reads plus that of its weights, and whoever yields a tensor counts every layer that reads it (at most two with a geometry, any number of fully connected ones and of skip connections). An output that is all zero in a run cannot be read this way: its exponent is the one the layer behind it gives it.
+
+*Not supported:* dilation, groups other than 1 and depthwise; a skip connection of a layer on a feature map, of a pooling, or from the input of a network that starts with a convolution; a softmax in front of a convolution.
 On the device a convolution is run as a fully connected layer whose rows are the windows (built by the cores themselves, or by the host for what the one-program path does not take); the trace has the integers of the execution on the CPU.
 
 == Component `MaxPool`: the 2 x 2 max pooling <maxpool>

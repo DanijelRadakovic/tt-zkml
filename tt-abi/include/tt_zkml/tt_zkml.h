@@ -143,6 +143,9 @@ typedef struct ttzk_conv_layer {
     uint32_t relu;         /**< 1: ReLU; 0: no activation */
     uint32_t bias;         /**< 1: the layer has a bias of `out_features` values */
     uint32_t h, w, c, kh, kw, stride, pad;
+    int32_t skip_from;     /**< the earlier layer whose output is added before the activation, or `TTZK_NO_SKIP` */
+    int32_t input_from;    /**< the earlier layer whose output the layer reads, if not the layer in front of it; else `TTZK_NO_SKIP` */
+    uint32_t depthwise;    /**< 1: a convolution whose output channel j reads input channel j only (`in_features` is `kh * kw`) */
 } ttzk_conv_layer;
 
 typedef struct ttzk_conv_model ttzk_conv_model;

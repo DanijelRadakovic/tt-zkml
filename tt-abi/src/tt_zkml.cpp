@@ -271,7 +271,7 @@ ttzk_status ttzk_conv_model_create(ttzk_device* device, const ttzk_conv_layer* l
             if (y.kind > TTZK_LAYER_MAX_POOL) {
                 throw std::invalid_argument("layer " + std::to_string(l) + ": kind " + std::to_string(y.kind));
             }
-            specs.push_back({static_cast<zkml::ConvLayerSpec::Kind>(y.kind), y.in_features, y.out_features, y.relu != 0, y.bias != 0, y.h, y.w, y.c, y.kh, y.kw, y.stride, y.pad});
+            specs.push_back({static_cast<zkml::ConvLayerSpec::Kind>(y.kind), y.in_features, y.out_features, y.relu != 0, y.bias != 0, y.h, y.w, y.c, y.kh, y.kw, y.stride, y.pad, y.skip_from, y.input_from, y.depthwise != 0});
         }
         *out_model = new ttzk_conv_model{zkml::ConvModel(*device->device, std::move(specs), dtype == TTZK_FLOAT32 ? zkml::DataType::Float32 : zkml::DataType::BFloat16)};
         return TTZK_OK;

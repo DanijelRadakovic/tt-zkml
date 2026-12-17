@@ -4,10 +4,13 @@
 
 // A network of convolutions, 2 x 2 max poolings and fully connected layers on the device, as ONE program
 // (`zkml::prim::execute_conv_network`): the cores build the windows of every convolution and pool between the layers themselves.
+// The output of every layer is kept in DRAM and a layer is run in pieces that fit a core, so the sizes of the tensors and the
+// number of images do not matter, and a layer can read or add the output of any earlier layer (branches, skip connections).
 // The trace is the one of the model: per layer its scalers and its accumulators, a row per output position of every image.
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -33,6 +36,15 @@ struct ConvLayerSpec {
     bool relu = false;
     bool bias = false;
     uint32_t h = 0, w = 0, c = 0, kh = 0, kw = 0, stride = 1, pad = 0;
+    /// A skip connection: the output of this earlier layer (after its activation) is added to the accumulator, before the
+    /// activation: `relu(conv(conv(x)) + x)`. It has the rows (output positions) and the channels of this layer. `no_skip`: none.
+    int32_t skip_from = no_skip;
+    /// The earlier layer whose output this layer READS, if it is not the layer in front of it (a branch: the projection of a
+    /// residual block reads what the block's first convolution reads). `no_skip`: the layer in front.
+    int32_t input_from = no_skip;
+    /// A convolution whose output channel j reads input channel j only (`out_features` is `c`, `in_features` is `kh * kw`,
+    /// weight row `ky * kw + kx`): an average pooling is one, with the weights 1 / (kh * kw).
+    bool depthwise = false;
 };
 
 /// A model, a batch or a run that this program does not take (the caller runs it layer by layer instead): the float type, a layer
@@ -66,6 +78,8 @@ private:
     std::vector<ConvLayerSpec> layers_;
     std::vector<Stage> stages_;  // the layers the device runs (every layer but the poolings)
     uint32_t cores_ = 1;
+    std::vector<std::array<uint32_t, 3>> dims_;        // per layer: the map behind it (h, w, c)
+    std::vector<uint32_t> scale_;                      // per layer: whose scale its output has (1 + stage; a pooling: of its source)
     std::map<uint32_t, std::unique_ptr<Plan>> plans_;  // by the number of images
 };
 

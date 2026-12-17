@@ -201,7 +201,7 @@ The same picture as with random weights: the forward pass 1,100 to 3,500 times f
 
 = The dense MNIST networks of ZKML-Benchmark <zkb>
 
-ZKML-Benchmark (`github.com/Guy1m0/ZKML-Benchmark`, revision `a525e24`) compares EZKL, zkml, circomlib-ml and opML on six small MNIST networks. Its three fully connected ones run here with the weights its author trained; its three convolutional ones need convolution, which tt-zkml does not have.
+ZKML-Benchmark (`github.com/Guy1m0/ZKML-Benchmark`, revision `a525e24`) compares EZKL, zkml, circomlib-ml and opML on six small MNIST networks. Its three fully connected ones run here with the weights its author trained; its three convolutional ones are not run here (tt-zkml has had convolutions since 2026-12-17, see @vgg).
 
 #tbl((auto, 1fr),
   [*The networks*], [196-25-10, 784-56-10 and 196-24-14-10: dense layers *with bias*, ReLU on the hidden layers; 5,185, 44,530 and 5,228 parameters. 196 inputs are the image reduced to 14 #sym.times 14 as upstream does it. `benchmarks/zkml_benchmark/convert.py` fetches the repository and writes the networks and the test set; the weights (GPL-3.0) are not in tt-zkml's repository.],
@@ -270,6 +270,28 @@ Modulus Labs' paper (eprint 2026/1063, first published in January 2023) does not
 - *The forward pass* on the card takes 0.14 to 19 ms for 32 inputs, for every network the device accepts, including the one of 500 layers.
 - *Precision:* the error of the outputs is 2 to 12 % with 7-bit activations, 1 to 5 % with 10-bit activations, and 0.15 to 2.9 % with LuminAIR. Generated weights are the hard case (@limits). 10-bit activations cost up to 5 % more proving time.
 
+== The four largest networks <modulus-large>
+
+The tables above are of 2026-12-16, when the device refused the networks of 7.8 million parameters and more with 7-bit activations, and the two largest with any: their layers do not fit the memory of the cores of the program of fully connected networks. Since 2026-12-17 a model whose tensors do not fit goes to another program of the device by itself, the one that runs convolutional networks (@vgg): it keeps the output of every layer in DRAM and takes a layer in pieces that fit a core, so the size of a tensor does not matter. The four networks the device refused were run that way, with 7-bit activations.
+
+#table(columns: (4.2cm, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  [Parameters], [*7.8 M*], [*11.2 M*], [*14.8 M*], [*18.3 M*],
+  [Layers], [30], [30], [30], [30],
+  [Widest layer], [1124 #sym.times 1124], [1369 #sym.times 1369], [1586 #sym.times 1586], [1773 #sym.times 1773],
+  [Multiply-adds, 32 inputs], [262 M], [373 M], [490 M], [604 M],
+  [Forward pass on the device], [2.8 ms], [2.3 ms], [2.5 ms], [2.7 ms],
+  [Differences device / CPU], [0], [0], [0], [0],
+  [Proving], [120 s], [163 s], [204 s], [246 s],
+  [Peak memory], [65 GiB], [95 GiB], [122 GiB], [146 GiB],
+  [Proof size], [42.5 MiB], [49.7 MiB], [56.3 MiB], [62.0 MiB],
+  [Verification], [1.6 s], [1.9 s], [2.5 s], [2.7 s],
+)
+
+#v(2pt)
+A batch of 32 inputs per proof, the widths padded with zeros to multiples of 32 (no wider padding: this program needs none), a bias on every layer, generated weights. Checked like the networks of @vgg: every scaler, every accumulator and the output of the device against the execution on the CPU, and the proof is made from the device's trace. On the machine of @vgg (two EPYC 7352, 503 GiB, shared), not the one of the tables above; one run each, so the forward passes scatter by a few tenths of a millisecond. `tt-zkml/lib/tt-zkml/examples/modulus_large.rs`.
+
+So with 7-bit activations the device no longer refuses any of the 26 networks, and the four it refused are proven, to the end of the paper's parameter suite: 18.3 million parameters for 32 inputs in 4 minutes and 146 GiB. Per input that is 7.7 s, against the 67 s of a LuminAIR proof of one input measured above (on the other machine). The network of 11.2 million parameters, which the table above has with 10-bit activations only (140 s, 149 GiB, padded to 256), takes 163 s and 95 GiB with 7 bits and a padding to 32.
+
 == Next to the six proof systems of the paper
 
 The paper gives its results as charts of proving time and memory. The proving times below are *read off those charts* (figures 2 and 3 of version 1.2), so they are approximate: a few percent, more where the points of a chart lie on each other. A dash is a network for which the chart has no point for that system.
@@ -291,8 +313,57 @@ The paper gives its results as charts of proving time and memory. The proving ti
 
 #warn[*Limits of the operation that this suite found.*
   - *Padding.* The paper's widths are not multiples of 32: 100 becomes 128 and 200 becomes 224, which is 43 % more multiply-adds in the depth suite. The networks with wide layers need a grid and are padded to 64, 128 or 256: the one of 4.1 million parameters is run with 224 million multiply-adds instead of the 139 million of a padding to 32: 39 s and 46 GiB.
-  - *Networks the device refuses.* With 7-bit activations, those from 7.8 million parameters on: a grid takes at most 1024 inputs per layer at 7 bits, and their layers are wider. With both, the two largest (15 and 18 million parameters), whose layers do not fit the cores with any padding up to 512.
+  - *Networks the device refused (until 2026-12-17: @modulus-large).* With 7-bit activations, those from 7.8 million parameters on: a grid takes at most 1024 inputs per layer at 7 bits, and their layers are wider. With both, the two largest (15 and 18 million parameters), whose layers do not fit the cores with any padding up to 512.
   - *The batch of 32.* It is what makes tt-zkml's proof of a large network 32 times the work the paper's question asks for.]
+
+= Convolutional networks: VGG and ResNet-18 on CIFAR-10 <vgg>
+
+The networks above are fully connected. tt-zkml also runs and proves convolutional networks; the four VGG networks, at the size zkCNN runs them, and ResNet-18 are the ones measured. LuminAIR is not part of this section: these networks were run with tt-zkml only.
+
+#tbl((auto, 1fr),
+  [*VGG*], [VGG11, VGG13, VGG16 and VGG19 for CIFAR-10: 3 #sym.times 3 convolutions with the padding 1 (8, 10, 13 and 16 of them, 64 to 512 channels), a 2 #sym.times 2 max pooling behind each of the five groups, then fully connected layers 512 - 512 - 10.],
+  [*ResNet-18*], [The network of He et al. as it is used for 32 #sym.times 32 images: a 3 #sym.times 3 convolution of 64 channels, four groups of two residual blocks of 64, 128, 256 and 512 channels, a 4 #sym.times 4 average pooling and a fully connected layer of 10 outputs. A block is $"relu"("conv"("relu"("conv"(x))) + "shortcut"(x))$; the shortcut is $x$, and where a group halves the map and doubles the channels a *projection*, a 1 #sym.times 1 convolution with the stride 2. The batch normalization is folded into the weights and the bias of its convolution, as it is for inference.],
+  [*Both*], [A bias on every layer, ReLU on all but the last. *The weights are generated here*, like those of @setup; the image is 32 #sym.times 32 #sym.times 3 values uniform in \[0, 1).],
+  [*One image per proof*], [Not a batch of 32: a row of the execution is an output position of the image, and a 32 #sym.times 32 map has 1024 of them. (The device takes several images at once; the proofs here are of one.)],
+  [*On the device*], [The whole network is one program on a row of 16 cores, each with a slice of the output channels of every layer. The output of every layer is kept in DRAM, and a layer is run in pieces that fit a core. The cores build the windows of a convolution from the output of the layer it reads (the layer in front, or an earlier one: the projection of a residual block and the block's first convolution read the same tensor), add the output of an earlier layer where a block has a shortcut, and pool. The host quantizes the weights when the model is loaded and the image when it is run, by the rule the device uses, builds the windows of the first layer and reads the accumulators back. 7-bit activations, f32.],
+  [*On the CPU*], [VGG only: the same integers with a threaded integer matmul (96 threads) written for this comparison: the windows of every layer, the products, and nothing else. It is not a tuned implementation (the AVX-512 VNNI one of @cpu needs instructions this processor does not have), so the factor against the device is an upper bound.],
+  [*What is checked*], [Every scaler, every accumulator of every layer and the output of the device against the execution of the library on the CPU (`NetworkWitness::simulate_model`): no difference in any of the five. The proof is made from the device's trace and verified; the proven output is the device's.],
+  [*The machine*], [Another one than in the other sections: two AMD EPYC 7352 (96 threads), 503 GiB of memory, shared with other users; one Blackhole p150b. 2026-12-17. One run of the proof per network, the best of 10 to 20 forward passes. `tt-zkml/lib/tt-zkml/examples/vgg_device.rs`, `resnet_device.rs`.],
+)
+
+#table(columns: (4.4cm, 1fr, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  [], [*VGG11*], [*VGG13*], [*VGG16*], [*VGG19*], [*ResNet-18*],
+  [Layers (with the poolings)], [16], [18], [21], [24], [22],
+  [Parameters], [9.75 M], [9.94 M], [15.25 M], [20.55 M], [11.18 M],
+  [Multiply-adds, one image], [153 M], [229 M], [314 M], [399 M], [555 M],
+  [Forward pass on the device], [1.8 ms], [2.2 ms], [2.7 ms], [3.2 ms], [3.8 ms],
+  [The same on the CPU], [30 ms], [43 ms], [54 ms], [60 ms], [-],
+  [Differences device / CPU], [0], [0], [0], [0], [0],
+  [Proving], [117 s], [149 s], [193 s], [287 s], [269 s],
+  [Peak memory], [59 GiB], [63 GiB], [96 GiB], [119 GiB], [105 GiB],
+  [Proof size], [65.3 MiB], [70.7 MiB], [104.3 MiB], [138.0 MiB], [95.2 MiB],
+  [Verification], [2.4 s], [2.5 s], [3.6 s], [4.7 s], [3.1 s],
+)
+
+#v(2pt)
+The peak memory of VGG11 and VGG16 was measured when the same execution was proven from the CPU's witness; that of the others is of the whole run from the device's trace. The proving times are single runs on a shared machine (ResNet-18 took 330 s in a run next to another job).
+
+- *The forward pass* is one launch of the device, 1.8 to 3.8 ms, of which about 1.5 ms is the cores computing (VGG16) and the rest the host reading the accumulators and assembling the trace.
+- *Proving is the cost:* 2 to 5 minutes and 59 to 119 GiB for one image. The circuit commits to both operands of every product, about 6 cells per multiply-add; the proofs, 65 to 138 MiB, are not succinct. ResNet-18 has more multiply-adds than VGG19 and a smaller proof: more of them are in layers of few rows.
+- *Limits.* A layer has at most 8192 inputs in a proof, and the memory above is for 32 #sym.times 32 images: VGG and ResNet at ImageNet's size are out of reach (VGG: 25,088 inputs into its first fully connected layer, about 15 billion multiply-adds). On the device, a network of convolutions has ReLU or no activation and 7-bit activations; a bf16 model runs layer by layer, a device call per layer (VGG16: 12 ms).
+
+== The models of this document
+
+#tbl((auto, 1fr, auto),
+  [*Models*], [*What they are*], [*Section*],
+  [The sweep], [Fully connected, ReLU, generated weights, growing size], [@forward to @precision],
+  [The sweep with a softmax], [The same with a softmax as the last layer], [@softmax],
+  [MNIST, trained], [Fully connected networks trained on MNIST, up to 1000 layers], [@mnist],
+  [ZKML-Benchmark], [Its three dense MNIST networks, with the weights of its author], [@zkb],
+  [Modulus Labs], [The 26 MLPs of "The Cost of Intelligence": 49 thousand to 18 million parameters, 3 to 500 layers], [@modulus],
+  [VGG], [VGG11, VGG13, VGG16 and VGG19 on CIFAR-10: convolutions and max pooling], [this section],
+  [ResNet-18], [On CIFAR-10: residual blocks with identity and projection shortcuts, an average pooling], [this section],
+)
 
 = Against ordinary float execution with tt-metal <float>
 
@@ -408,7 +479,7 @@ LuminAIR is the more general and the more precise framework. tt-zkml is the fast
 = Limits of this comparison <limits>
 
 - *One machine, one card.* The card was reset before the first suite; the load average was 2 at the start of the sweep. The three runs agree within a few percent for the proving times; the sub-millisecond verification times of LuminAIR as shipped scatter.
-- *Only fully connected layers with ReLU, and a softmax at the end.* No convolution and no other activation; a bias only in @zkb and @modulus.
+- *Only fully connected layers with ReLU, and a softmax at the end, in the comparison with LuminAIR.* No other activation; a bias only in @zkb and @modulus. The convolutional networks of @vgg were run with tt-zkml alone, on another machine.
 - *Random weights in sections 2 to 7 and in @modulus.* They make the outputs of a row similar in size, which is the hard case for "the same argmax" and the worst case for an 8-bit softmax (@softmax). Trained networks are in @mnist and @zkb: one dataset (MNIST), one training run per network.
 - *LuminAIR's range ended at the memory of this container*, see @memory.
 - *One-time costs are not in the tables:* LuminAIR's circuit settings and tt-zkml's model commitment (both in the raw file as `setup_ms`), and the kernel compilation of tt-zkml's first forward pass.

@@ -203,6 +203,13 @@ impl ModelCommitment {
                 words.iter().for_each(|v| hasher.update(&v.to_le_bytes()));
             }
         }
+        // (a model without branches has the id it always had)
+        if self.layers.iter().any(|l| l.input_from.is_some()) {
+            hasher.update(b"inputs");
+            for l in &self.layers {
+                hasher.update(&l.input_from.map_or(i32::MIN, |s| s).to_le_bytes());
+            }
+        }
         // (a model with the default width has the id it always had)
         if self.activation_bits != spec::BITS_NARROW {
             hasher.update(b"activation bits");
@@ -324,7 +331,7 @@ fn shape_specs(layers: &[Layer], batch: usize, bits: u32) -> Vec<LayerSpec> {
         .map(|l| {
             // (the placeholder of the exponent of the requantization; a max pooling has none: its `ko` is 0)
             let ko = if matches!(l.geo, spec::Geo::MaxPool { .. }) { 0 } else { -1 };
-            let s = LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, zin: bits as i32, geo: l.geo };
+            let s = LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, input_from: l.input_from, zin: bits as i32, geo: l.geo };
             // (a convolution has a row for every output position of every image of the batch)
             let (oh, ow) = s.out_positions();
             LayerSpec { m: batch * oh * ow, ..s }
@@ -998,7 +1005,7 @@ mod tests {
             }
         }
         // a softmax over more features than the constraints allow is refused when the model is committed and when a statement names it
-        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax, bias: false, skip_from: Option::None, geo: Default::default() }];
+        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax, bias: false, skip_from: Option::None, geo: Default::default(), input_from: Option::None }];
         assert!(ModelCommitment::from_floats(Dtype::F32, wide, &[vec![0.5; 2 * 1025]]).is_err());
     }
 

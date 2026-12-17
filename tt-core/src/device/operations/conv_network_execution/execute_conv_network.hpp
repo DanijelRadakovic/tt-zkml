@@ -24,7 +24,9 @@ struct ConvNetworkResult {
 ConvNetworkResult execute_conv_network(
     const zkml::operations::conv_network_execution::ExecuteConvNetworkOperation::operation_attributes_t& attributes,
     const ttnn::Tensor& x,
+    const ttnn::Tensor& store,
     const ttnn::Tensor& g,
+    const ttnn::Tensor& tables,
     const std::vector<ttnn::Tensor>& weights,
     const std::vector<ttnn::Tensor>& biases);
 

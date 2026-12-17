@@ -26,7 +26,7 @@
 //!   features with zero weights and a zero bias.
 
 use super::{Activation, Device, Dtype, Error, Geo, Layer, LayerTrace, Model, Result, Trace};
-use crate::air::spec::{activate, choose_ko_for, LayerSpec};
+use crate::air::spec::{activate, choose_ko_for, skip_round, LayerSpec, MAX_SKIP_ROUND, MAX_SKIP_SHIFT};
 use tt_zkml_sys as sys;
 
 /// The rows of one call, at most.
@@ -202,8 +202,12 @@ impl<'d> Cnn<'d> {
         }
         let mut stages = Vec::new();
         for (l, layer) in layers.iter().enumerate() {
-            if layer.skip_from.is_some() {
-                return Err(invalid(format!("layer {l}: a skip connection in a model with convolutions is not supported on the device")));
+            if layer.input_from.is_some_and(|s| s < 0 || s as usize + 1 >= l) {
+                return Err(invalid(format!("layer {l}: it reads the output of an earlier layer that is not the one in front of it")));
+            }
+            // (a skip connection: the host adds the output of the earlier layer to the accumulators it has summed, `forward`)
+            if layer.skip_from.is_some_and(|s| s < 0 || s as usize >= l) || (layer.skip_from.is_some() && !matches!(layer.geo, Geo::Dense | Geo::Conv { depthwise: false, .. })) {
+                return Err(invalid(format!("layer {l}: a skip connection of a convolution or a fully connected layer comes from an earlier layer")));
             }
             if !matches!(layer.activation, Activation::None | Activation::Relu) {
                 return Err(invalid(format!("layer {l}: a model with convolutions has ReLU or no activation on the device")));
@@ -278,8 +282,18 @@ impl<'d> Cnn<'d> {
         let mut cur: Vec<i32> = Vec::new();
         let mut exponent: Option<i32> = None;
         let mut scaler_x = 0f32;
+        // the outputs that a later layer adds through a skip connection, with their exponents
+        // (and those that a layer other than the next one reads: a branch)
+        let is_source = |l: usize| layers.iter().any(|y| y.skip_from == Some(l as i32) || y.input_from == Some(l as i32));
+        let mut sources: Vec<Option<(Vec<i32>, i32)>> = vec![None; layers.len()];
         for (l, (layer, stage)) in layers.iter().zip(&self.stages).enumerate() {
             let n = layer.out_features as usize;
+            if let Some(from) = layer.input_from {
+                // a branch: the layer reads the output of an earlier layer, at the scale of that output
+                let (tensor, e) = sources[from as usize].as_ref().expect("an earlier layer, kept");
+                cur = tensor.clone();
+                exponent = Some(*e);
+            }
             if let Geo::MaxPool { h, w, c } = layer.geo {
                 let (h, w, c) = (h as usize, w as usize, c as usize);
                 if cur.len() != images * h * w * c {
@@ -298,6 +312,9 @@ impl<'d> Cnn<'d> {
                 }
                 // in the trace: the scalers 1, and the output of the pooling where a layer has its accumulators
                 trace_layers.push(LayerTrace { out_features: n as u32, scaler_w: 1.0, scaler_out: 1.0, acc: out.iter().map(|&v| sign_magnitude(v)).collect() });
+                if is_source(l) {
+                    sources[l] = Some((out.clone(), exponent.expect("a pooling behind a layer")));
+                }
                 cur = out;
                 continue;
             }
@@ -343,19 +360,38 @@ impl<'d> Cnn<'d> {
                     }
                 }
             }
+            let (kx, kw) = (kx.expect("a call"), kw.expect("a call"));
+            // The skip connection: the output of the earlier layer at the scale of the accumulators, `a * 2^d`, or rounded to it
+            // (half to even) where it is finer. The device has computed `x @ w + b`; the sum is what the layer requantizes.
+            if let Some(from) = layer.skip_from {
+                let (src, e_src) = sources[from as usize].as_ref().expect("an earlier layer, kept");
+                if src.len() != acc.len() {
+                    return Err(invalid(format!("layer {l}: its skip connection adds a tensor of {} values to {} accumulators", src.len(), acc.len())));
+                }
+                let d = (kx + kw) as i64 - *e_src as i64;
+                if d > MAX_SKIP_SHIFT {
+                    return Err(invalid(format!("layer {l}: its skip connection is not supported for this input: the added values have the exponent {e_src}, the accumulator {} (the difference must be at most {MAX_SKIP_SHIFT})", kx + kw)));
+                }
+                let d = d.max(-MAX_SKIP_ROUND);
+                for (a, &v) in acc.iter_mut().zip(src) {
+                    *a += if d < 0 { skip_round(v, (-d) as u32) } else { v << d };
+                }
+            }
             // the requantization of the whole layer, as the device does it: the scaler of the largest accumulator, the ReLU, the rounding
             let ko = choose_ko_for(&acc, 7);
             if ko >= 41 {
                 return Err(invalid(format!("layer {l}: all its accumulators are zero: not supported in a model with convolutions on the device")));
             }
-            let spec = LayerSpec { m: rows, k, n, act: layer.activation, ko, kw: 0, kx: 0, bits: 7, bias: layer.bias, skip_from: None, zin: 7, geo: layer.geo };
+            let spec = LayerSpec { m: rows, k, n, act: layer.activation, ko, kw: 0, kx: 0, bits: 7, bias: layer.bias, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo };
             let out: Vec<i32> = acc.iter().map(|&a| activate(a, &spec)).collect();
-            let (kx, kw) = (kx.expect("a call"), kw.expect("a call"));
             if exponent.is_none() {
                 scaler_x = 2f32.powi(kx);
             }
             trace_layers.push(LayerTrace { out_features: n as u32, scaler_w: 2f32.powi(kw), scaler_out: 2f32.powi(ko), acc: acc.iter().map(|&v| sign_magnitude(v)).collect() });
             exponent = Some(kx + kw + ko);
+            if is_source(l) {
+                sources[l] = Some((out.clone(), kx + kw + ko));
+            }
             cur = out;
         }
         Ok(Trace {

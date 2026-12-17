@@ -221,7 +221,7 @@ fn float_net(m: &ModelFile, batch: usize, x: &[f32]) -> Vec<f64> {
         let w = &m.weights[l];
         let n = layer.out_features as usize;
         let b = |j: usize| if layer.bias { m.biases[l][j] as f64 } else { 0.0 };
-        let spec = LayerSpec { m: batch, k: layer.in_features as usize, n, act: layer.activation, ko: 0, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, zin: 7, geo: layer.geo };
+        let spec = LayerSpec { m: batch, k: layer.in_features as usize, n, act: layer.activation, ko: 0, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo };
         let (oh, ow) = spec.out_positions();
         let spec = LayerSpec { m: batch * oh * ow, ..spec };
         let mut y = Vec::with_capacity(spec.m * n);
@@ -338,7 +338,7 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
     ] {
         // (a max pooling has no scale of its own: ko = 0)
         let ko = if matches!(layer.geo, Geo::MaxPool { .. }) { 0 } else { -1 };
-        let s = LayerSpec { m: batch, k: layer.in_features as usize, n: layer.out_features as usize, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, zin: 7, geo: layer.geo };
+        let s = LayerSpec { m: batch, k: layer.in_features as usize, n: layer.out_features as usize, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo };
         let (oh, ow) = s.out_positions();
         let s = LayerSpec { m: batch * oh * ow, ..s };
         validate(&[s]).unwrap();
@@ -371,7 +371,7 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
         }
     }
     // an odd side: the last row and column of a 2 x 2 pooling are read by nothing
-    let s = LayerSpec { m: 2 * 3, k: 4, n: 2, act: Activation::None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, zin: 7, geo: Geo::Conv { h: 5, w: 7, c: 2, kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0 } };
+    let s = LayerSpec { m: 2 * 3, k: 4, n: 2, act: Activation::None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: Geo::Conv { h: 5, w: 7, c: 2, kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0 } };
     assert_eq!((s.reads(4 * 7, 0), s.reads(6, 1), s.reads(0, 0)), (0, 0, 1));
 }
 
@@ -523,6 +523,147 @@ fn forged_convolutions_are_refused() {
     println!("{tried} forged witnesses refused ({reached} of them became proofs, which the verifier refused)");
 }
 
+/// A residual network: convolutions that add the output of an earlier layer (`relu(conv(conv(x)) + x)`), one of them the output of
+/// a max pooling. The tensor a skip connection adds is also what a convolution reads: whoever yields it counts both.
+fn residual_cnn() -> Vec<Layer> {
+    use Activation::*;
+    vec![
+        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0: x
+        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
+        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 2: relu(conv(conv(x)) + x)
+        Layer::conv(8, 8, 8, 3, 8, None).with_padding(1).with_skip(2), // 3: the layer in front is added to this one (no activation)
+        Layer::max_pool2(8, 8, 8),                                     // 4
+        Layer::conv(4, 4, 8, 3, 8, Relu).with_padding(1),              // 5
+        Layer::conv(4, 4, 8, 3, 8, Relu).with_padding(1).with_skip(4), // 6: adds the output of the pooling
+        Layer::flat(4, 4, 8, 10, None),
+    ]
+}
+
+#[test]
+fn convolutions_with_skip_connections_are_proven() {
+    use Activation::*;
+    let m = model(residual_cnn(), 61, true);
+    let batch = 2;
+    let x = lcg(62, batch * m.layers[0].input_per_image(), 0.0, 1.0);
+    let wit = NetworkWitness::simulate_model(&m, batch, &x).unwrap();
+    wit.check().unwrap();
+    // the skip connection is in the accumulators: from the definition, `x @ w + b + a * 2^d` (or `a` rounded to the accumulator)
+    for (l, src) in [(2usize, 0usize), (3, 2), (6, 4)] {
+        let s = &wit.specs[l];
+        let d = tt_zkml::air::spec::skip_shift(&wit.specs, l).unwrap();
+        let plain = {
+            let mut specs = wit.specs.clone();
+            specs[l].skip_from = Option::None;
+            tt_zkml::witness::accumulate(&specs, l, if l == 0 { &wit.q_x0 } else { &wit.out[l - 1] }, &wit.q_w[l], &wit.b_q[l], &[])
+        };
+        for i in 0..s.m * s.n {
+            let a = wit.out[src][i];
+            let add = if d < 0 { tt_zkml::air::spec::skip_round(a, (-d) as u32) } else { a << d };
+            assert_eq!(wit.acc[l][i], plain[i] + add, "layer {l}, element {i}");
+        }
+        assert!(wit.out[src].iter().any(|&v| v != 0), "layer {l}: the added tensor is not all zero");
+    }
+    let p = prove_witness(&wit).unwrap();
+    proof::verify(&p, &PublicInputs::new(&m, &x).unwrap()).unwrap();
+    // not a proof of the same network without one of its skip connections
+    let mut other = m.clone();
+    other.layers[2].skip_from = Option::None;
+    assert!(proof::verify(&p, &PublicInputs::new(&other, &x).unwrap()).is_err());
+    // an accumulator that leaves the added value out is not provable
+    let mut forged = wit.clone();
+    let d = tt_zkml::air::spec::skip_shift(&wit.specs, 2).unwrap();
+    let at = (0..forged.acc[2].len()).find(|&i| wit.out[0][i] != 0).unwrap();
+    forged.acc[2][at] -= if d < 0 { tt_zkml::air::spec::skip_round(wit.out[0][at], (-d) as u32).max(1) } else { wit.out[0][at] << d };
+    assert!(forged.check().is_err());
+    assert!(prove_unchecked(&forged).map_or(true, |p| proof::verify(&p, &PublicInputs::new(&m, &x).unwrap()).is_err()));
+    // what a skip connection cannot be: another number of channels, another number of rows, a pooling or a layer on a feature map with one
+    let refused = |layers: Vec<Layer>| NetworkWitness::simulate_model(&model(layers, 63, true), 1, &lcg(64, 8 * 8 * 3, 0.0, 1.0)).is_err();
+    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::conv(8, 8, 8, 3, 16, Relu).with_padding(1).with_skip(0)]), "other channels");
+    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::conv(8, 8, 8, 3, 8, Relu).with_skip(0)]), "other rows (6 x 6 from 8 x 8)");
+    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 3, Relu).with_padding(1).with_skip(-1)]), "the input of a network that starts with a convolution");
+}
+
+/// A residual block with a projection shortcut, as a ResNet has it where the size of the map changes:
+/// `relu(conv(conv(x)) + proj(x))`, the projection a 1 x 1 convolution with the stride 2. It is a branch: the projection and the
+/// block's first convolution both read `x`.
+fn projection_block() -> Vec<Layer> {
+    use Activation::*;
+    let conv = |h: u32, c: u32, k: u32, stride: u32, pad: u32, n: u32, act| Layer { geo: Geo::Conv { h, w: h, c, kh: k, kw: k, stride, depthwise: false, pad }, ..Layer::new(c * k * k, n, act) };
+    vec![
+        conv(8, 3, 3, 1, 1, 8, Relu),                   // 0: x, 8 x 8 x 8
+        conv(8, 8, 1, 2, 0, 16, None),                  // 1: proj(x), 4 x 4 x 16
+        conv(8, 8, 3, 2, 1, 16, Relu).with_input(0),    // 2: the first convolution of the block reads x, not the projection
+        conv(4, 16, 3, 1, 1, 16, Relu).with_skip(1),    // 3: relu(conv(.) + proj(x))
+        conv(4, 16, 3, 1, 1, 16, Relu),                 // 4
+        conv(4, 16, 3, 1, 1, 16, Relu).with_skip(3),    // 5: an identity block behind it
+        Layer::flat(4, 4, 16, 10, None),
+    ]
+}
+
+#[test]
+fn a_projection_shortcut_is_proven() {
+    use Activation::*;
+    let m = model(projection_block(), 71, true);
+    let batch = 2;
+    let x = lcg(72, batch * m.layers[0].input_per_image(), 0.0, 1.0);
+    let wit = NetworkWitness::simulate_model(&m, batch, &x).unwrap();
+    wit.check().unwrap();
+    // layer 2 reads the output of layer 0: its accumulators are those of that tensor, from the definition (and not of layer 1)
+    assert_eq!(wit.x(2), wit.out[0].as_slice());
+    let s = &wit.specs[2];
+    for mi in [0usize, 5, s.m - 1] {
+        for ni in [0usize, s.n - 1] {
+            let want: i32 = wit.b_q[2][ni] + (0..s.k).map(|kk| wit.out[0].get(s.read_index(mi, ni, kk)).copied().unwrap_or(0) * wit.q_w[2][kk * s.n + ni]).sum::<i32>();
+            assert_eq!(wit.acc[2][mi * s.n + ni], want, "row {mi}, column {ni}");
+        }
+    }
+    // and its scale is that of what it reads
+    let e = exponents(&wit.specs);
+    assert_eq!(tt_zkml::air::spec::acc_exponent(&wit.specs, 2), e[0].1 + wit.specs[2].kw as i64);
+    let p = prove_witness(&wit).unwrap();
+    proof::verify(&p, &PublicInputs::new(&m, &x).unwrap()).unwrap();
+    // the witness of a device trace of this model is the same one
+    let sm = |v: i32| if v < 0 { 0x8000_0000 | v.unsigned_abs() } else { v as u32 };
+    let trace = tt_zkml::Trace {
+        batch: batch as u32,
+        in_features: m.layers[0].in_features,
+        scaler_x: 2f32.powi(wit.specs[0].kx),
+        layers: wit.specs.iter().zip(&wit.acc).map(|(s, a)| tt_zkml::LayerTrace { out_features: s.n as u32, scaler_w: 2f32.powi(s.kw), scaler_out: 2f32.powi(s.ko), acc: a.iter().map(|&v| sm(v)).collect() }).collect(),
+        output: wit.output().iter().map(|&v| if v < 0 { 0x80 | v.unsigned_abs() as u8 } else { v as u8 }).collect(),
+        activation_bits: 7,
+        output16: Vec::new(),
+        output_exponent: e.last().unwrap().1 as i32,
+    };
+    let from = NetworkWitness::from_trace(&m, &x, &trace).unwrap();
+    assert_eq!((&from.acc, &from.out), (&wit.acc, &wit.out));
+    // not a proof of the model whose block reads another tensor (the same shapes: layer 2 reading layer 0 against an identity
+    // block in its place is another model, with another commitment)
+    let mut other = m.clone();
+    other.layers[5].skip_from = Option::None;
+    assert!(proof::verify(&p, &PublicInputs::new(&other, &x).unwrap()).is_err());
+    assert_ne!(tt_zkml::proof::ModelCommitment::new(&m).unwrap().id(), {
+        let mut same_shapes = m.clone();
+        same_shapes.layers[4].input_from = Some(2); // (layer 4 reading layer 2: the same shape as layer 3)
+        same_shapes.layers[5].skip_from = Some(2);
+        tt_zkml::proof::ModelCommitment::new(&same_shapes).map(|c| c.id()).unwrap_or([0; 32])
+    });
+    // an accumulator computed from the tensor in front (the projection) instead is not provable
+    let mut forged = wit.clone();
+    forged.acc[2][3] += 1;
+    assert!(forged.check().is_err());
+    assert!(prove_unchecked(&forged).map_or(true, |p| proof::verify(&p, &PublicInputs::new(&m, &x).unwrap()).is_err()));
+    // what a layer cannot read: the layer in front named as such, a later layer, the input of the network, a tensor of another shape
+    let refused = |f: &dyn Fn(&mut Vec<Layer>)| {
+        let mut layers = projection_block();
+        f(&mut layers);
+        NetworkWitness::simulate_model(&model(layers, 73, true), 1, &lcg(74, 8 * 8 * 3, 0.0, 1.0)).is_err()
+    };
+    assert!(refused(&|l| l[3].input_from = Some(2)), "the layer in front");
+    assert!(refused(&|l| l[2].input_from = Some(4)), "a later layer");
+    assert!(refused(&|l| l[2].input_from = Some(-1)), "the input of the network");
+    assert!(refused(&|l| l[4].input_from = Some(0)), "another shape");
+}
+
 /// A device trace of a model with convolutions and a max pooling (the scalers and the accumulators of every layer, a pooling
 /// with the scalers 1 and its output as its accumulators: what `examples/vgg_device.rs` assembles from the calls of the
 /// device) gives the witness of the CPU execution, and `proof::prove` proves it.
@@ -602,7 +743,7 @@ fn vgg11_and_vgg16_at_full_size() {
         let m = model(layers, 77, true);
         let params: usize = m.weights.iter().chain(&m.biases).map(|w| w.len()).sum();
         let macs: u64 = m.layers.iter().filter(|l| l.weights() > 0).map(|l| {
-            let s = LayerSpec { m: 1, k: l.in_features as usize, n: l.out_features as usize, act: None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: l.geo };
+            let s = LayerSpec { m: 1, k: l.in_features as usize, n: l.out_features as usize, act: None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: l.geo };
             let (oh, ow) = s.out_positions();
             (oh * ow * s.k * s.n) as u64
         }).sum();

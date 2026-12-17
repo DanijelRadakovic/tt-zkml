@@ -219,7 +219,7 @@ fn every_other_exponent_is_refused(proof: &Proof, public: &PublicInputs, what: &
 /// `== 127` there).
 #[test]
 fn the_mark_has_one_spelling() {
-    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1), zin: 7, geo: Default::default() };
+    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1), input_from: Option::None, zin: 7, geo: Default::default() };
     assert!(validate(&[spec(127, 127, 127)]).is_ok());
     assert!(validate_exponents(&[spec(127, 127, 127)]).is_ok());
     assert_eq!((acc_exponent(&[spec(127, 127, 127)], 0), skip_shift(&[spec(127, 127, 127)], 0), exponents(&[spec(127, 127, 127)])), (7, Some(0), vec![(7, 7)]));
@@ -504,7 +504,7 @@ fn finding_tiny_non_zero_tensors_carry_the_mark_and_are_refused() {
     assert!(prove_witness(&honest).is_err());
     assert!(prove_unchecked(&honest).is_err());
     // the verifier's side cannot even commit to such a model
-    let layer = Layer { in_features: 2, out_features: 2, activation: Activation::None, bias: true, skip_from: NO, geo: Default::default() };
+    let layer = Layer { in_features: 2, out_features: 2, activation: Activation::None, bias: true, skip_from: NO, geo: Default::default(), input_from: Option::None };
     assert!(ModelCommitment::from_floats_full(Dtype::F32, vec![layer], &[w0.clone()], &[vec![0.5, 0.25]], BITS_NARROW).is_err());
     // bf16 rounds nothing of this size to zero either (2^-125 is a bf16 value)
     let bf = NetworkWitness::simulate_full(2, &[2, 2], &[Activation::None], &x, &[w0], Dtype::Bf16, BITS_NARROW, &[vec![0.5, 0.25]], &[NO]).unwrap();

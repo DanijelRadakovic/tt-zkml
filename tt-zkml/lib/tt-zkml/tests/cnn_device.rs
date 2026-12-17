@@ -60,6 +60,29 @@ fn run(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64) {
     std::env::remove_var("ZKML_CNN_ONE_PROGRAM");
 }
 
+/// The device's trace of a model against the CPU execution, without the proof (for sizes whose proof takes minutes).
+/// `one_program`: the model must have run as the one program.
+fn compare(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64, one_program: bool) {
+    let x = lcg(seed, images * m.layers[0].input_per_image(), 0.0, 1.0);
+    let wit = NetworkWitness::simulate_model(m, images, &x).unwrap();
+    let mut on_device = Model::new(dev, &m.layers, m.dtype).unwrap_or_else(|e| panic!("{name}: {}", e.message.lines().next().unwrap_or("")));
+    on_device.load_parameters_with(&m.weights, &m.biases).unwrap();
+    let t = std::time::Instant::now();
+    let trace = on_device.forward(&x, images as u32).unwrap_or_else(|e| panic!("{name}: {}", e.message.lines().next().unwrap_or("")));
+    let first_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = std::time::Instant::now();
+    assert!(on_device.forward(&x, images as u32).unwrap() == trace, "{name}: a second run");
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(trace.scaler_x, 2f32.powi(wit.specs[0].kx), "{name}: the scaler of the input");
+    for (l, (lt, spec)) in trace.layers.iter().zip(&wit.specs).enumerate() {
+        assert_eq!((lt.scaler_w, lt.scaler_out), (2f32.powi(spec.kw), 2f32.powi(spec.ko)), "{name}: the scalers of layer {l}");
+        assert!(lt.acc_values() == wit.acc[l], "{name}: the accumulators of layer {l}");
+    }
+    assert!(trace.output_values() == wit.output(), "{name}: the output");
+    assert_eq!(on_device.parameter_uploads().is_some(), one_program, "{name}: which way it ran");
+    println!("ok: {name} ({} layers, {images} images; one program, {ms:.1} ms, the first run {first_ms:.0} ms): the device's trace is the CPU's", m.layers.len());
+}
+
 fn run_as(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64) {
     let x = lcg(seed, images * m.layers[0].input_per_image(), 0.0, 1.0);
     let wit = NetworkWitness::simulate_model(m, images, &x).unwrap();
@@ -82,7 +105,9 @@ fn run_as(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64) {
     assert_eq!(p.output, trace.dequantized_output(), "{name}: the proven output is the device's");
     // a second run gives the same trace
     assert!(on_device.forward(&x, images as u32).unwrap() == trace, "{name}: a second run");
-    println!("ok: {name} ({} layers, {images} images): the device's trace is the CPU's, proven and verified", m.layers.len());
+    // (which way it ran: `parameter_uploads` counts for a model that runs as one program only)
+    let how = if on_device.parameter_uploads().is_some() { "ran as one program" } else { "ran layer by layer" };
+    println!("ok: {name} ({} layers, {images} images; {how}): the device's trace is the CPU's, proven and verified", m.layers.len());
 }
 
 fn main() {
@@ -126,6 +151,71 @@ fn main() {
         Layer::new(16, 10, None),
     ];
     run(&dev, "a stride of 2 and an odd map", &model(odd, 20, Dtype::F32), 3, 30);
+
+    // Skip connections: residual blocks `relu(conv(conv(x)) + x)`, a layer that adds the layer in front of it, two saved outputs
+    // at a time, and blocks behind a pooling. (The output of a pooling as the source runs layer by layer only.)
+    let residual = vec![
+        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0
+        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
+        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 2
+        Layer::conv(8, 8, 8, 3, 8, None).with_padding(1).with_skip(2), // 3: adds the layer in front
+        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 4: layer 0 again, while layer 3 ... is not kept: one slot
+        Layer::max_pool2(8, 8, 8),
+        Layer::conv(4, 4, 8, 3, 40, Relu).with_padding(1),             // 6
+        Layer::conv(4, 4, 40, 3, 40, Relu).with_padding(1),            // 7
+        Layer::conv(4, 4, 40, 3, 40, Relu).with_padding(1).with_skip(6),
+        Layer::flat(4, 4, 40, 32, Relu),
+        Layer::new(32, 32, Relu).with_skip(9),
+        Layer::new(32, 10, None),
+    ];
+    run(&dev, "residual blocks", &model(residual, 50, Dtype::F32), 2, 51);
+    let two_kept = vec![
+        Layer::conv(8, 8, 3, 3, 64, Relu).with_padding(1),              // 0: kept until layer 3
+        Layer::conv(8, 8, 64, 3, 64, Relu).with_padding(1),             // 1: kept until layer 2
+        Layer::conv(8, 8, 64, 3, 64, Relu).with_padding(1).with_skip(1),
+        Layer::conv(8, 8, 64, 3, 64, Relu).with_padding(1).with_skip(0),
+        Layer::flat(8, 8, 64, 10, None),
+    ];
+    run(&dev, "two outputs kept for skip connections, two cores", &model(two_kept, 52, Dtype::F32), 1, 53);
+    let behind_pool = vec![
+        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2(8, 8, 8),                                      // 1
+        Layer::conv(4, 4, 8, 3, 8, Relu).with_padding(1).with_skip(1), // adds the output of the pooling
+        Layer::flat(4, 4, 8, 10, None),
+    ];
+    run(&dev, "the output of a pooling added", &model(behind_pool, 54, Dtype::F32), 2, 55);
+    // ResNet-20's shape at a small size: three groups of residual blocks of 16, 32 and 64 channels on 32 x 32, 16 x 16 and
+    // 8 x 8 maps, a convolution with the stride 2 between the groups (no skip connection across it)
+    let mut resnet = vec![Layer::conv(32, 32, 3, 3, 16, Relu).with_padding(1)];
+    let (mut side, mut ch) = (32u32, 16u32);
+    for group in 0..3 {
+        if group > 0 {
+            resnet.push(Layer { geo: Geo::Conv { h: side, w: side, c: ch, kh: 3, kw: 3, stride: 2, depthwise: false, pad: 1 }, ..Layer::new(ch * 9, ch * 2, Relu) });
+            side /= 2;
+            ch *= 2;
+        }
+        for _ in 0..3 {
+            let x = resnet.len() as i32 - 1;
+            resnet.push(Layer::conv(side, side, ch, 3, ch, Relu).with_padding(1));
+            resnet.push(Layer::conv(side, side, ch, 3, ch, Relu).with_padding(1).with_skip(x));
+        }
+    }
+    resnet.push(Layer::flat(side, side, ch, 10, None));
+    run(&dev, "a ResNet-20-like network (identity blocks)", &model(resnet, 56, Dtype::F32), 1, 57);
+
+    // A projection shortcut: `relu(conv(conv(x)) + proj(x))`, the projection a 1 x 1 convolution with the stride 2 that reads
+    // what the block's first convolution reads (a branch: such a model runs layer by layer).
+    let conv = |h: u32, c: u32, k: u32, stride: u32, pad: u32, n: u32, act| Layer { geo: Geo::Conv { h, w: h, c, kh: k, kw: k, stride, depthwise: false, pad }, ..Layer::new(c * k * k, n, act) };
+    let projection = vec![
+        conv(8, 3, 3, 1, 1, 8, Relu),
+        conv(8, 8, 1, 2, 0, 16, None),
+        conv(8, 8, 3, 2, 1, 16, Relu).with_input(0),
+        conv(4, 16, 3, 1, 1, 16, Relu).with_skip(1),
+        conv(4, 16, 3, 1, 1, 16, Relu),
+        conv(4, 16, 3, 1, 1, 16, Relu).with_skip(3),
+        Layer::flat(4, 4, 16, 10, None),
+    ];
+    run(&dev, "a projection shortcut", &model(projection, 58, Dtype::F32), 2, 59);
 
     // LeNet-5 on 28 x 28 with the padding 2 and max pooling (zkCNN's); three images are 2352 rows of the first convolution:
     // the layer is run in slices of its rows, and the host requantizes it
@@ -196,10 +286,29 @@ fn main() {
         on.load_parameters_with(&m.weights, &m.biases).unwrap();
         assert!(on.forward(&x, 1).unwrap() == first);
         // a model that runs layer by layer has no such count
-        let avg = model(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::pool2(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 43, Dtype::F32);
+        let avg = model(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::pool2(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 43, Dtype::Bf16);
         assert_eq!(Model::new(&dev, &avg.layers, avg.dtype).unwrap().parameter_uploads(), Option::None);
         println!("ok: the same parameters are loaded once; changed parameters replace them");
     }
+
+    // Sizes that do not fit the L1 of a core at once: the one program runs a layer in bands of its rows and chunks of its columns,
+    // with the outputs and the accumulators in DRAM. Not proven here (the proofs of these sizes take minutes).
+    let many = vec![
+        Layer::conv(32, 32, 3, 3, 64, Relu).with_padding(1),
+        Layer::conv(32, 32, 64, 3, 64, Relu).with_padding(1).with_skip(0),
+        Layer::max_pool2(32, 32, 64),
+        Layer::conv(16, 16, 64, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2(16, 16, 8),
+        Layer::flat(8, 8, 8, 10, None),
+    ];
+    compare(&dev, "8 images of 32 x 32: bands", &model(many, 65, Dtype::F32), 8, 66, true);
+    // fully connected layers too wide for the ordinary program: the model goes to the one program, which takes their weights in
+    // chunks of columns
+    let wide_fc = vec![Layer::new(2048, 2048, Relu), Layer::new(2048, 2080, Relu).with_skip(0), Layer::new(2080, 32, None)];
+    let wide_fc = { let mut l = wide_fc; l[1].skip_from = Option::None; l };
+    compare(&dev, "fully connected, 2048 x 2048 x 2080 x 32", &model(wide_fc, 67, Dtype::F32), 64, 68, true);
+    let very_wide = vec![Layer::new(4096, 4096, Relu), Layer::new(4096, 32, None)];
+    compare(&dev, "fully connected, 4096 x 4096 x 32", &model(very_wide, 69, Dtype::F32), 32, 70, true);
 
     // what such a model cannot have on the device
     let refused = |layers: Vec<Layer>, bits: u32| Model::with_activation_bits(&dev, &layers, Dtype::F32, bits).is_err();

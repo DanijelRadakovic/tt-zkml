@@ -59,6 +59,12 @@ pub struct ttzk_conv_layer {
     pub kw: u32,
     pub stride: u32,
     pub pad: u32,
+    /// The earlier layer whose output is added, or `TTZK_NO_SKIP` (NOT the default 0).
+    pub skip_from: i32,
+    /// The earlier layer whose output the layer reads, or `TTZK_NO_SKIP` for the layer in front (NOT the default 0).
+    pub input_from: i32,
+    /// 1: a depthwise convolution.
+    pub depthwise: u32,
 }
 
 /// `ttzk_layer_options::skip_from` of a layer without a skip connection.

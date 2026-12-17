@@ -223,15 +223,19 @@ fn absmax(values: &[f32]) -> f32 {
 }
 
 impl NetworkWitness {
-    /// The `q_x` of layer `l`: the input for layer 0, else the output of the previous layer.
+    /// The `q_x` of layer `l`: the input for layer 0, else the output of the layer it reads (the previous one, or the earlier
+    /// one it names).
     pub fn x(&self, l: usize) -> &[i32] {
-        if l == 0 { &self.q_x0 } else { &self.out[l - 1] }
+        match spec::source(&self.specs, l) {
+            s if s < 0 => &self.q_x0,
+            s => self.out.get(s as usize).map_or(&[][..], |o| o.as_slice()),
+        }
     }
 
     /// The public inputs of this witness: the commitment of its model (the floats the device saw, already rounded to the dtype, so the dtype is
     /// irrelevant here) and its input.
     pub fn public_inputs(&self) -> PublicInputs {
-        let layers = self.specs.iter().map(|s| Layer { in_features: s.k as u32, out_features: s.n as u32, activation: s.act, bias: s.bias, skip_from: s.skip_from, geo: s.geo }).collect();
+        let layers = self.specs.iter().map(|s| Layer { in_features: s.k as u32, out_features: s.n as u32, activation: s.act, bias: s.bias, skip_from: s.skip_from, geo: s.geo, input_from: s.input_from }).collect();
         let bits = self.specs.first().map_or(BITS_NARROW, |s| s.bits);
         let model =
             ModelCommitment::from_floats_full(Dtype::F32, layers, &self.w_float, &self.b_float, bits).expect("the weights of a witness have the shapes of its layers");
@@ -311,12 +315,29 @@ impl NetworkWitness {
         // the exponent of the activations layer l reads, and whether they are an all-zero tensor (the exponent is then the one the
         // layer gives it: `zero_input_exponent`)
         let (mut e_in, mut zero) = (kx as i64, kx >= 127);
+        // (of the output of every layer, for a layer that reads an earlier one than the layer in front of it)
+        let mut behind: Vec<(i64, bool)> = Vec::new();
         for (l, layer) in layers.iter().enumerate() {
             let (k, n) = (layer.in_features as usize, layer.out_features as usize);
+            if l > 0 {
+                behind.push((e_in, zero));
+            }
+            if let Some(from) = layer.input_from {
+                // a branch: the layer reads the output of an earlier layer
+                if from < 0 || from as usize + 1 >= l {
+                    return Err(WitnessError::Spec(SpecError::Shape(format!("layer {l}: it reads the output of an earlier layer that is not the one in front of it, not of {from}"))));
+                }
+                cur = out[from as usize].clone();
+                (e_in, zero) = behind[from as usize];
+                if zero {
+                    // (the exponent of an all-zero tensor is the one the layer BEHIND it gives it, which this layer is not)
+                    return Err(WitnessError::Spec(SpecError::Shape(format!("layer {l}: the output of layer {from}, which it reads, is all zero in this run: not supported for a layer that reads an earlier layer"))));
+                }
+            }
             if matches!(layer.geo, spec::Geo::MaxPool { .. }) {
                 // a max pooling: no weights, no accumulator, no change of scale; what the layer "accumulates" and "requantizes"
                 // is its output. An all-zero tensor stays the all-zero tensor it was (with the exponent it had).
-                let shape = LayerSpec { m: batch, k, n, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: layer.skip_from, zin: bits as i32, geo: layer.geo };
+                let shape = LayerSpec { m: batch, k, n, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: layer.skip_from, input_from: layer.input_from, zin: bits as i32, geo: layer.geo };
                 let (oh, ow) = shape.out_positions();
                 specs.push(LayerSpec { m: batch * oh * ow, ..shape });
                 spec::validate(&specs)?;
@@ -352,7 +373,7 @@ impl NetworkWitness {
             }
             let bq = quantize_bias(&bf, e_in + spec::chain_exponent(kw), l)?;
             // (a convolution has a row for every output position of every image)
-            let shape = LayerSpec { m: batch, k, n, act: layer.activation, ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: layer.skip_from, zin, geo: layer.geo };
+            let shape = LayerSpec { m: batch, k, n, act: layer.activation, ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: layer.skip_from, input_from: layer.input_from, zin, geo: layer.geo };
             let (oh, ow) = shape.out_positions();
             specs.push(LayerSpec { m: batch * oh * ow, ..shape });
             // (only where the new terms need it: the simulation of a plain layer has never validated its shape)
@@ -415,7 +436,7 @@ impl NetworkWitness {
             let ko = exponent_of(lt.scaler_out).ok_or_else(|| WitnessError::Trace(format!("layer {l}: scaler_out {} is not a power of two", lt.scaler_out)))?;
             let kw = exponent_of(lt.scaler_w).ok_or_else(|| WitnessError::Trace(format!("layer {l}: scaler_w {} is not a power of two", lt.scaler_w)))?;
             let rows = {
-                let shape = LayerSpec { m, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: None, zin: bits as i32, geo: layer.geo };
+                let shape = LayerSpec { m, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: None, input_from: Option::None, zin: bits as i32, geo: layer.geo };
                 let (oh, ow) = shape.out_positions();
                 m * oh * ow
             };
@@ -430,7 +451,7 @@ impl NetworkWitness {
                 if !model.weights[l].is_empty() || !model.bias(l).is_empty() {
                     return Err(WitnessError::Size { what: format!("weights[{l}] of a max pooling"), expected: 0, found: model.weights[l].len() + model.bias(l).len() });
                 }
-                specs.push(LayerSpec { m: rows, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: layer.skip_from, zin: bits as i32, geo: layer.geo });
+                specs.push(LayerSpec { m: rows, k: layer.in_features as usize, n: layer.out_features as usize, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: layer.skip_from, input_from: layer.input_from, zin: bits as i32, geo: layer.geo });
                 let a = lt.acc_values();
                 q_w.push(Vec::new());
                 w_float.push(Vec::new());
@@ -452,6 +473,7 @@ impl NetworkWitness {
                 // (from the model alone, as the commitment has it: the bias and the exponent of the weights as the device has them)
                 zin: spec::zero_input_exponent(&effective(model.bias(l), model.dtype), spec::pot_exponent(effective(&model.weights[l], model.dtype).iter().fold(0.0f32, |a, v| a.max(v.abs()))), bits),
                 geo: layer.geo,
+                input_from: layer.input_from,
             };
             if layer.bias != !model.bias(l).is_empty() || (layer.bias && model.bias(l).len() != layer.out_features as usize) {
                 return Err(WitnessError::Size { what: format!("bias[{l}]"), expected: if layer.bias { layer.out_features as usize } else { 0 }, found: model.bias(l).len() });
@@ -652,7 +674,7 @@ pub(crate) mod tests {
         let mut forged = w.clone();
         forged.specs[0].n = 2000; // more features than a softmax may have (the shapes no longer chain either)
         assert!(forged.check().is_err());
-        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
+        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
         assert!(wide.validate(0).is_err());
         assert!(LayerSpec { n: 1024, ..wide }.validate(0).is_ok());
     }

@@ -240,7 +240,7 @@ fn example(a: ExampleArgs) -> Result<(), String> {
     let mut biases = Vec::new();
     for l in 0..n_layers {
         let (i, o) = (a.dims[l], a.dims[l + 1]);
-        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)?, bias: with_bias[l], skip_from: skip_from[l], geo: Default::default() });
+        layers.push(Layer { in_features: i, out_features: o, activation: activation_of(l, n_layers)?, bias: with_bias[l], skip_from: skip_from[l], geo: Default::default(), input_from: Option::None });
         weights.push((0..i as usize * o as usize).map(|_| rng.next(-1.0, 1.0)).collect());
         biases.push(if with_bias[l] { (0..o as usize).map(|_| rng.next(-0.5, 0.5)).collect() } else { Vec::new() });
     }

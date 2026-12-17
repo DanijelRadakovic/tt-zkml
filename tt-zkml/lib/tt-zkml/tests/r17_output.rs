@@ -254,7 +254,7 @@ fn output_rows_that_do_not_read_the_last_layer_are_refused() {
 fn outputs_that_are_not_floats_are_refused() {
     for bits in [BITS_NARROW, BITS_WIDE] {
         let min = out_exponent_min(bits);
-        let spec = |ko: i32, kw: i32, kx: i32| LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw, kx, bits, bias: false, skip_from: NO, zin: bits as i32, geo: Default::default() };
+        let spec = |ko: i32, kw: i32, kx: i32| LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw, kx, bits, bias: false, skip_from: NO, input_from: Option::None, zin: bits as i32, geo: Default::default() };
         // (the exponent of the output is kx + kw + ko)
         for (e, ok) in [(min, true), (min - 1, false), (OUT_EXPONENT_MAX, true), (OUT_EXPONENT_MAX + 1, false), (0, true), (-200, false), (300, false)] {
             let (kx, kw) = ((e / 2).clamp(-122, 126) as i32, (e - e / 2 + 3).clamp(-122, 126) as i32);

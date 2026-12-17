@@ -103,14 +103,19 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   a feature map: enough for the LeNet family (`Layer::conv`, `Layer::pool2`, `Layer::flat`). A 2 x 2 max pooling is a layer
   too (`Layer::max_pool2`), and a convolution can have zero padding (`.with_padding(1)`): the layers of LeNet and of VGG.
   Such a model runs on the device like any other (`Model::new`, `Model::forward`), and its trace, that of the whole model, is
-  proven and verified like any other. An f32 model of convolutions, max poolings and fully connected layers is ONE program of the
-  device: a row of up to 16 cores, each with a slice of the output channels, which build the windows of every convolution
-  themselves (the matrix unit multiplies the output of the layer in front by 0/1 selection tiles the host has prepared), pool, and
-  send each other their slices between the layers (`tt-core/src/device/operations/conv_network_execution`). VGG16 on a CIFAR-10
-  image takes 3.7 ms that way, VGG11 2.2 ms (`tt-zkml/lib/tt-zkml/examples/vgg_device.rs`). What that program does not take (bf16,
-  an average pooling, a batch that does not fit the memory of a core) runs layer by layer: a device call per layer, the host
-  building the windows and pooling between the calls. On the device such a model has ReLU or no activation, 7-bit activations and
-  no skip connections; `NetworkWitness::simulate_model` executes any of them on the CPU, with the same integers.
+  proven and verified like any other. An f32 model of convolutions (also depthwise ones: an average pooling), max poolings and
+  fully connected layers is ONE program of the device, whatever its size: a row of up to 16 cores, each with a slice of the
+  output channels. The output of every layer is kept in DRAM, and a layer is run in pieces that fit the L1 of a core (bands of
+  its rows, chunks of its columns), so neither the size of a tensor nor the number of images matters. A layer builds the windows
+  of its convolution from the output of the layer it reads (the matrix unit multiplies tiles of it by 0/1 selection tiles the
+  host has prepared): the layer in front, or an earlier one, which makes a branch (`Layer::with_input`: the projection shortcut
+  of a residual block); and it can add the output of an earlier layer (`Layer::with_skip`). VGG11 to VGG19 on a CIFAR-10 image
+  take 1.8 to 3.2 ms that way, ResNet-18 3.8 ms (`tt-zkml/lib/tt-zkml/examples/vgg_device.rs`, `resnet_device.rs`). A fully
+  connected model whose tensors do not fit the cores of the ordinary program runs as this program too (`Model::forward` goes
+  there by itself; `examples/modulus_large.rs`). What the program does not take (bf16, a table activation) runs layer by layer:
+  a device call per layer, the host building the windows and pooling between the calls. On the device a model with convolutions
+  has ReLU or no activation and 7-bit activations; `NetworkWitness::simulate_model` executes any of them on the CPU, with the
+  same integers.
 
 - **A batch that is all zero.** Every tensor gets its scale from its largest value, and a tensor of zeros has none. So that the
   layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range
