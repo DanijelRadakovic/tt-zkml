@@ -121,7 +121,7 @@ fn pcs_config(max_log_size: u32, model_log_size: u32) -> PcsConfig {
 /// log2 of the rows of the largest weight tensor of `layers`.
 fn model_log_size(layers: &[Layer]) -> u32 {
     // (the weights; the bias of a layer has out_features rows, never more than its weights)
-    layers.iter().map(|l| log_rows(l.in_features as usize * l.out_features as usize)).max().unwrap_or(4)
+    layers.iter().filter(|l| l.weights() > 0).map(|l| log_rows(l.weights())).max().unwrap_or(4)
 }
 
 /// A model as a verifier knows it: the architecture (public) and the commitment to the weights. `root` is the Merkle root of the columns
@@ -190,6 +190,19 @@ impl ModelCommitment {
                 hasher.update(&l.skip_from.map_or(i32::MIN, |s| s).to_le_bytes());
             }
         }
+        // (a model of fully connected layers has the id it always had)
+        if self.layers.iter().any(|l| l.geo != spec::Geo::Dense) {
+            hasher.update(b"geometry");
+            for l in &self.layers {
+                let words: [u32; 8] = match l.geo {
+                    spec::Geo::Dense => [0; 8],
+                    spec::Geo::Conv { h, w, c, kh, kw, stride, depthwise, pad } => [1, h, w, c, kh, kw, stride, depthwise as u32 | pad << 1],
+                    spec::Geo::Flat { h, w, c } => [2, h, w, c, 0, 0, 0, 0],
+                    spec::Geo::MaxPool { h, w, c } => [3, h, w, c, 0, 0, 0, 0],
+                };
+                words.iter().for_each(|v| hasher.update(&v.to_le_bytes()));
+            }
+        }
         // (a model with the default width has the id it always had)
         if self.activation_bits != spec::BITS_NARROW {
             hasher.update(b"activation bits");
@@ -243,7 +256,7 @@ impl ModelCommitment {
         if layers.is_empty() || layers.len() != weights.len() {
             return bad("a model needs at least one layer, and one weight tensor per layer");
         }
-        if layers.iter().zip(weights).any(|(l, w)| l.in_features == 0 || l.out_features == 0 || w.len() != l.in_features as usize * l.out_features as usize) {
+        if layers.iter().zip(weights).any(|(l, w)| l.in_features == 0 || l.out_features == 0 || w.len() != l.weights()) {
             return bad("the weights do not have the shapes of the layers");
         }
         if weights.iter().flatten().any(|v| !v.is_finite()) {
@@ -253,6 +266,9 @@ impl ModelCommitment {
         // tensor must be quantizable (not made of only tiny non-zero values, and with a quantization shift of at least 1 for every element).
         spec::validate(&shape_specs(&layers, 1, activation_bits)).map_err(|e| ProveError::Witness(e.to_string()))?;
         for (l, w) in weights.iter().enumerate() {
+            if layers[l].weights() == 0 {
+                continue; // (a max pooling)
+            }
             let k = spec::pot_exponent(w.iter().fold(0.0f32, |a, v| a.max(v.abs())));
             let unquantizable = w.iter().any(|&v| {
                 let (_, m, ep) = crate::witness::float_parts(v);
@@ -268,7 +284,7 @@ impl ModelCommitment {
         let mut tree = scheme.tree_builder();
         // per layer: the columns of its weights, then (a layer with a bias) the columns of its bias: the order in which the components of
         // the proofs read them (`Kind::model_ids` over `layout`)
-        tree.extend_evals(layers.iter().zip(weights).enumerate().flat_map(|(l, (y, w))| {
+        tree.extend_evals(layers.iter().zip(weights).enumerate().filter(|(_, (y, _))| y.weights() > 0).flat_map(|(l, (y, w))| {
             let log = log_rows(y.in_features as usize * y.out_features as usize);
             let domain = CanonicCoset::new(log).circle_domain();
             let mut columns = model_columns(w, 1 << log).into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c)).collect_vec();
@@ -282,7 +298,7 @@ impl ModelCommitment {
         tree.commit(&mut Blake2sChannel::default());
         // the exponent an all-zero input tensor of each layer counts as: from its bias and the exponent of its weights
         let zs: Vec<i32> = (0..layers.len())
-            .map(|l| spec::zero_input_exponent(bias_of(l), spec::pot_exponent(weights[l].iter().fold(0.0f32, |a, v| a.max(v.abs()))), activation_bits))
+            .map(|l| if layers[l].weights() == 0 { activation_bits as i32 } else { spec::zero_input_exponent(bias_of(l), spec::pot_exponent(weights[l].iter().fold(0.0f32, |a, v| a.max(v.abs()))), activation_bits) })
             .collect();
         let zero_exponents = if zs.iter().all(|&z| z == activation_bits as i32) { Vec::new() } else { zs };
         Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits, zero_exponents })
@@ -305,7 +321,14 @@ pub struct VerifyingKey {
 fn shape_specs(layers: &[Layer], batch: usize, bits: u32) -> Vec<LayerSpec> {
     layers
         .iter()
-        .map(|l| LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko: -1, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, zin: bits as i32 })
+        .map(|l| {
+            // (the placeholder of the exponent of the requantization; a max pooling has none: its `ko` is 0)
+            let ko = if matches!(l.geo, spec::Geo::MaxPool { .. }) { 0 } else { -1 };
+            let s = LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, zin: bits as i32, geo: l.geo };
+            // (a convolution has a row for every output position of every image of the batch)
+            let (oh, ow) = s.out_positions();
+            LayerSpec { m: batch * oh * ow, ..s }
+        })
         .collect()
 }
 
@@ -490,7 +513,7 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
 /// Verifies a proof that the committed model `inputs.model`, on the float input `inputs.input`, gives `proof.output`. Builds the [`VerifyingKey`] for
 /// the batch size first; use [`verify_with_key`] to verify many proofs of one model.
 pub fn verify(proof: &Proof, inputs: &PublicInputs) -> Result<(), ProveError> {
-    let in0 = inputs.model.layers.first().map_or(0, |l| l.in_features as usize);
+    let in0 = inputs.model.layers.first().map_or(0, |l| l.input_per_image());
     if in0 == 0 || inputs.input.is_empty() || inputs.input.len() % in0 != 0 {
         return Err(ProveError::Verification("the input is not a whole number of rows of the model's input size".into()));
     }
@@ -516,10 +539,14 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     let first = &proof.specs[0];
     let layers = &model.layers;
     if layers.len() != proof.specs.len()
-        || first.m != batch
-        || input.len() != first.m * first.k
+        // (every layer has the rows of this batch: one per image, or one per output position of every image)
+        || proof.specs.iter().any(|s| {
+            let (oh, ow) = s.out_positions();
+            s.m != batch * oh * ow
+        })
+        || input.len() != first.input_dims().0 * first.input_dims().1
         || layers.iter().zip(&proof.specs).any(|(l, s)| {
-            l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act || l.bias != s.bias || l.skip_from != s.skip_from
+            l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act || l.bias != s.bias || l.skip_from != s.skip_from || l.geo != s.geo
         })
         // the exponent of an all-zero input tensor of every layer is the model's (a prover does not choose it)
         || proof.specs.iter().enumerate().any(|(l, s)| s.zin != model.zero_exponent(l))
@@ -971,7 +998,7 @@ mod tests {
             }
         }
         // a softmax over more features than the constraints allow is refused when the model is committed and when a statement names it
-        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax, bias: false, skip_from: Option::None }];
+        let wide = vec![Layer { in_features: 2, out_features: 1025, activation: Softmax, bias: false, skip_from: Option::None, geo: Default::default() }];
         assert!(ModelCommitment::from_floats(Dtype::F32, wide, &[vec![0.5; 2 * 1025]]).is_err());
     }
 

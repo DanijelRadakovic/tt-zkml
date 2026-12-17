@@ -552,7 +552,9 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 let (qx, qw, acc) = (w.x(*layer), &w.q_w[*layer], &w.acc[*layer]);
                 let mut cols = Vec::with_capacity(2 * k + 3);
                 for kk in 0..k {
-                    cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(qx[(r / n) * k + kk]))));
+                    // (the element of the input that the row reads as its feature kk: `[m, k]`, or by the geometry of the layer; a
+                    // forged witness may be too short: zeros then)
+                    cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(qx.get(spec.read_index(r / n, r % n, kk)).copied().unwrap_or(0)))));
                 }
                 for kk in 0..k {
                     cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(qw[kk * n + r % n]))));
@@ -703,6 +705,41 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
+            Kind::MaxPool { layer, spec, .. } => {
+                use super::kind::MpCols;
+                let n = spec.n;
+                let (x, out) = (w.x(*layer), w.out.get(*layer).map_or(&[][..], |o| o.as_slice()));
+                let mut table = vec![Vec::with_capacity(rows); MpCols::TOTAL];
+                for r in 0..rows {
+                    let mut row = vec![BaseField::from(0u32); MpCols::TOTAL];
+                    if r < spec.matmul_rows() {
+                        // (a forged witness may be too short, or name another output: zeros, and limbs of zero, then)
+                        let xs: Vec<i32> = (0..4).map(|kk| x.get(spec.read_index(r / n, r % n, kk)).copied().unwrap_or(0)).collect();
+                        let o = out.get(r).copied().unwrap_or(0);
+                        for (i, &v) in xs.iter().enumerate() {
+                            row[MpCols::X + i] = BaseField::from(v);
+                            if let Some(l) = u32::try_from(o as i64 - v as i64).ok().and_then(|d| limbs(d, 2)) {
+                                row[MpCols::D + 2 * i] = BaseField::from(l[0]);
+                                row[MpCols::D + 2 * i + 1] = BaseField::from(l[1]);
+                            } else if checked {
+                                return Err(WitnessError::Output { layer: *layer, index: r, expected: *xs.iter().max().unwrap(), found: o });
+                            }
+                        }
+                        row[MpCols::O] = BaseField::from(o);
+                        // the first input that is the output (an honest row has one)
+                        match xs.iter().position(|&v| v == o) {
+                            Some(i) => row[MpCols::S + i] = BaseField::from(1u32),
+                            None if checked => return Err(WitnessError::Output { layer: *layer, index: r, expected: *xs.iter().max().unwrap(), found: o }),
+                            None => row[MpCols::S] = BaseField::from(1u32),
+                        }
+                    } else {
+                        // a padding row: four zeros, their maximum, the first one chosen
+                        row[MpCols::S] = BaseField::from(1u32);
+                    }
+                    row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
+                }
+                table.into_iter().map(|col| column(rows, col)).collect()
+            }
             Kind::Output { spec, eout, .. } => {
                 let c = super::kind::OutCols::of(spec.bits);
                 let out = w.output();
@@ -810,6 +847,7 @@ fn packed(c: &BuiltComponent, s: Src, vec_row: usize) -> PackedBaseField {
         Src::Pre(i) => c.pre[i].data[vec_row],
         Src::Col(i) => c.base[i].data[vec_row],
         Src::Const(v) => PackedBaseField::broadcast(BaseField::from(v)),
+        Src::PreAdd(i, v) => c.pre[i].data[vec_row] + PackedBaseField::broadcast(BaseField::from(v)),
     }
 }
 

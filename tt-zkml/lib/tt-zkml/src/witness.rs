@@ -100,7 +100,23 @@ pub struct NetworkWitness {
 /// panicking on forged values.
 pub fn accumulate(specs: &[LayerSpec], l: usize, x: &[i32], q_w: &[i32], b_q: &[i32], sources: &[&[i32]]) -> Vec<i32> {
     let s = &specs[l];
-    let mut acc = matmul(s.m, s.k, s.n, x, q_w);
+    let mut acc = if s.geo == spec::Geo::Dense {
+        matmul(s.m, s.k, s.n, x, q_w)
+    } else {
+        // a convolution, or a layer on a feature map: every output row reads its features where the geometry says
+        let mut acc = vec![0i32; s.m * s.n];
+        for mi in 0..s.m {
+            for ni in 0..s.n {
+                let mut a = 0i32;
+                for kk in 0..s.k {
+                    let xv = x.get(s.read_index(mi, ni, kk)).copied().unwrap_or(0);
+                    a = a.wrapping_add(xv.wrapping_mul(q_w.get(kk * s.n + ni).copied().unwrap_or(0)));
+                }
+                acc[mi * s.n + ni] = a;
+            }
+        }
+        acc
+    };
     if s.bias && b_q.len() == s.n {
         for (i, a) in acc.iter_mut().enumerate() {
             *a = a.wrapping_add(b_q[i % s.n]);
@@ -116,6 +132,11 @@ pub fn accumulate(specs: &[LayerSpec], l: usize, x: &[i32], q_w: &[i32], b_q: &[
         }
     }
     acc
+}
+
+/// The output of a max pooling layer: for every output element the largest of the inputs its window reads.
+pub fn max_pool(s: &LayerSpec, x: &[i32]) -> Vec<i32> {
+    (0..s.m * s.n).map(|r| (0..s.k).map(|kk| x.get(s.read_index(r / s.n, r % s.n, kk)).copied().unwrap_or(0)).max().unwrap_or(0)).collect()
 }
 
 /// The bias of a layer at the exponent `k` of its accumulator: [`spec::quantize_float_bits`] of every float.
@@ -210,7 +231,7 @@ impl NetworkWitness {
     /// The public inputs of this witness: the commitment of its model (the floats the device saw, already rounded to the dtype, so the dtype is
     /// irrelevant here) and its input.
     pub fn public_inputs(&self) -> PublicInputs {
-        let layers = self.specs.iter().map(|s| Layer { in_features: s.k as u32, out_features: s.n as u32, activation: s.act, bias: s.bias, skip_from: s.skip_from }).collect();
+        let layers = self.specs.iter().map(|s| Layer { in_features: s.k as u32, out_features: s.n as u32, activation: s.act, bias: s.bias, skip_from: s.skip_from, geo: s.geo }).collect();
         let bits = self.specs.first().map_or(BITS_NARROW, |s| s.bits);
         let model =
             ModelCommitment::from_floats_full(Dtype::F32, layers, &self.w_float, &self.b_float, bits).expect("the weights of a witness have the shapes of its layers");
@@ -254,6 +275,30 @@ impl NetworkWitness {
         biases: &[Vec<f32>],
         skips: &[Option<i32>],
     ) -> Result<Self, WitnessError> {
+        let layers: Vec<Layer> = (0..dims.len() - 1)
+            .map(|l| Layer {
+                bias: biases.get(l).is_some_and(|b| !b.is_empty()),
+                skip_from: skips.get(l).copied().flatten(),
+                ..Layer::new(dims[l] as u32, dims[l + 1] as u32, acts[l])
+            })
+            .collect();
+        Self::simulate_layers(m, &layers, x, w, dtype, bits, biases)
+    }
+
+    /// Runs a model on the CPU, as [`NetworkWitness::simulate_full`] does, for `batch` inputs (images, for a model with
+    /// convolutions: `x` is then `[batch, h, w, c]` row-major). The only execution of a model with a convolution: the device
+    /// runs fully connected layers.
+    pub fn simulate_model(model: &ModelFile, batch: usize, x: &[f32]) -> Result<Self, WitnessError> {
+        Self::simulate_layers(batch, &model.layers, x, &model.weights, model.dtype, model.activation_bits, &model.biases)
+    }
+
+    fn simulate_layers(batch: usize, layers: &[Layer], x: &[f32], w: &[Vec<f32>], dtype: Dtype, bits: u32, biases: &[Vec<f32>]) -> Result<Self, WitnessError> {
+        if layers.is_empty() || w.len() != layers.len() {
+            return Err(WitnessError::Size { what: "weights".into(), expected: layers.len(), found: w.len() });
+        }
+        if x.len() != batch * layers[0].input_per_image() {
+            return Err(WitnessError::Size { what: "input".into(), expected: batch * layers[0].input_per_image(), found: x.len() });
+        }
         let x0_float = effective(x, dtype);
         let w_float: Vec<Vec<f32>> = w.iter().map(|v| effective(v, dtype)).collect();
         let pot_exponent = |a: f32| pot_exponent_for(a, QMAX);
@@ -266,8 +311,36 @@ impl NetworkWitness {
         // the exponent of the activations layer l reads, and whether they are an all-zero tensor (the exponent is then the one the
         // layer gives it: `zero_input_exponent`)
         let (mut e_in, mut zero) = (kx as i64, kx >= 127);
-        for l in 0..dims.len() - 1 {
-            let (k, n) = (dims[l], dims[l + 1]);
+        for (l, layer) in layers.iter().enumerate() {
+            let (k, n) = (layer.in_features as usize, layer.out_features as usize);
+            if matches!(layer.geo, spec::Geo::MaxPool { .. }) {
+                // a max pooling: no weights, no accumulator, no change of scale; what the layer "accumulates" and "requantizes"
+                // is its output. An all-zero tensor stays the all-zero tensor it was (with the exponent it had).
+                let shape = LayerSpec { m: batch, k, n, act: layer.activation, ko: 0, kw: 0, kx, bits, bias: false, skip_from: layer.skip_from, zin: bits as i32, geo: layer.geo };
+                let (oh, ow) = shape.out_positions();
+                specs.push(LayerSpec { m: batch * oh * ow, ..shape });
+                spec::validate(&specs)?;
+                if !w_float[l].is_empty() || biases.get(l).is_some_and(|b| !b.is_empty()) {
+                    return Err(WitnessError::Size { what: format!("weights[{l}] of a max pooling"), expected: 0, found: w_float[l].len() });
+                }
+                // (the chain of exponents, as `spec::exponents` has it: an all-zero tensor in front of the pooling counts as the bits of
+                // the activations, the pooling's `zin`, and behind it the tensor is an ordinary one at that exponent)
+                if zero {
+                    e_in = bits as i64;
+                    zero = false;
+                }
+                cur = max_pool(&specs[l], &cur);
+                q_w.push(Vec::new());
+                b_float.push(Vec::new());
+                b_q.push(Vec::new());
+                acc.push(cur.clone());
+                pre.push(cur.clone());
+                out.push(cur.clone());
+                continue;
+            }
+            if w_float[l].len() != k * n {
+                return Err(WitnessError::Size { what: format!("weights[{l}]"), expected: k * n, found: w_float[l].len() });
+            }
             let kw = pot_exponent(absmax(&w_float[l]));
             let qw: Vec<i32> = w_float[l].iter().map(|&v| quantize(v, 2f32.powi(kw), Dtype::F32)).collect();
             // the bias at the exponent of the accumulator, and the skip connection (the exponent of the layer itself is not known yet: the
@@ -278,9 +351,12 @@ impl NetworkWitness {
                 e_in = zin as i64;
             }
             let bq = quantize_bias(&bf, e_in + spec::chain_exponent(kw), l)?;
-            specs.push(LayerSpec { m, k, n, act: acts[l], ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: skips.get(l).copied().flatten(), zin });
+            // (a convolution has a row for every output position of every image)
+            let shape = LayerSpec { m: batch, k, n, act: layer.activation, ko: 0, kw, kx, bits, bias: !bf.is_empty(), skip_from: layer.skip_from, zin, geo: layer.geo };
+            let (oh, ow) = shape.out_positions();
+            specs.push(LayerSpec { m: batch * oh * ow, ..shape });
             // (only where the new terms need it: the simulation of a plain layer has never validated its shape)
-            if specs[l].bias || specs[l].skip_from.is_some() {
+            if specs[l].bias || specs[l].skip_from.is_some() || specs[l].geo != spec::Geo::Dense {
                 spec::validate(&specs)?;
                 spec::validate_exponents(&specs)?;
             }
@@ -350,6 +426,7 @@ impl NetworkWitness {
                 skip_from: layer.skip_from,
                 // (from the model alone, as the commitment has it: the bias and the exponent of the weights as the device has them)
                 zin: spec::zero_input_exponent(&effective(model.bias(l), model.dtype), spec::pot_exponent(effective(&model.weights[l], model.dtype).iter().fold(0.0f32, |a, v| a.max(v.abs()))), bits),
+                geo: layer.geo,
             };
             if layer.bias != !model.bias(l).is_empty() || (layer.bias && model.bias(l).len() != layer.out_features as usize) {
                 return Err(WitnessError::Size { what: format!("bias[{l}]"), expected: if layer.bias { layer.out_features as usize } else { 0 }, found: model.bias(l).len() });
@@ -428,11 +505,26 @@ impl NetworkWitness {
             Some(index) => Err(WitnessError::Range { what, index, value: values[index] }),
             None => Ok(()),
         };
-        size("q_x0".into(), self.specs[0].m * self.specs[0].k, self.q_x0.len())?;
+        size("q_x0".into(), self.specs[0].input_dims().0 * self.specs[0].input_dims().1, self.q_x0.len())?;
         size("x0_float".into(), self.q_x0.len(), self.x0_float.len())?;
         range("q_x0".into(), &self.q_x0, qa)?;
         self.check_quantization("q_x0", &self.x0_float, &self.q_x0, self.specs[0].kx, qa)?;
         for (l, s) in self.specs.iter().enumerate() {
+            if s.is_max_pool() {
+                // no weights and no bias; the output is the maximum of every window (and what stands for the accumulator and the
+                // requantized values is the output)
+                size(format!("q_w[{l}]"), 0, self.q_w[l].len())?;
+                size(format!("w_float[{l}]"), 0, self.w_float[l].len())?;
+                size(format!("b_q[{l}]"), 0, self.b_q[l].len() + self.b_float[l].len())?;
+                let expected = max_pool(s, self.x(l));
+                for (what, got) in [("out", &self.out[l]), ("acc", &self.acc[l]), ("pre", &self.pre[l])] {
+                    size(format!("{what}[{l}]"), expected.len(), got.len())?;
+                    if let Some(index) = expected.iter().zip(got.iter()).position(|(e, o)| e != o) {
+                        return Err(WitnessError::Output { layer: l, index, expected: expected[index], found: got[index] });
+                    }
+                }
+                continue;
+            }
             size(format!("q_w[{l}]"), s.k * s.n, self.q_w[l].len())?;
             size(format!("acc[{l}]"), s.m * s.n, self.acc[l].len())?;
             size(format!("out[{l}]"), s.m * s.n, self.out[l].len())?;
@@ -535,7 +627,7 @@ pub(crate) mod tests {
         let mut forged = w.clone();
         forged.specs[0].n = 2000; // more features than a softmax may have (the shapes no longer chain either)
         assert!(forged.check().is_err());
-        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
+        let wide = LayerSpec { m: 1, k: 1, n: 1025, act: Activation::Softmax, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
         assert!(wide.validate(0).is_err());
         assert!(LayerSpec { n: 1024, ..wide }.validate(0).is_ok());
     }

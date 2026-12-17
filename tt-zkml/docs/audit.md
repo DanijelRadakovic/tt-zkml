@@ -1548,3 +1548,116 @@ the checks that the tables are constant outside their range of exponents. Both w
 wrote, byte for byte, but for the two comment lines that name the generator (the same checksums: `0x294F02DF6BD8375A`,
 `0x94E432A82B4A6CFE`, `0xA307012E13A87600`, `0xE2D63A58F1ECF5B1`). The two programs share no code, so `tests/r11_tables.rs`, which
 compares the Rust tables with the C++ headers entry for entry, now compares two independent computations.
+
+## 28. Convolutions (LeNet): the matmul with computed addresses
+
+2026-12-17. No independent review. No device: a model with a convolution is executed on the CPU (`NetworkWitness::simulate_model`).
+
+**What is new.** A layer has a geometry (`spec::Geo`, in `LayerSpec::geo` and `Layer::geo`): `Dense` (what every layer was), `Conv`
+(a window of `kh x kw` over a feature map `h x w x c`, a stride, no padding; `depthwise` or not) and `Flat` (a fully connected layer
+on a feature map). A feature map is the tensor `[images * h * w, c]`. The 2 x 2 average pooling is the depthwise convolution with
+stride 2 and the weights 1/4 (`Layer::pool2`, `Layer::avg_pool_weights`).
+
+**The circuit** (`zk-circuits.typ`, "Convolutions"). No new component. The matmul component of such a layer has one more preprocessed
+column, `base`, and reads input feature `k` at `(base + offset_k, channel_k)` (`Src::PreAdd`; the row's own channel for a depthwise
+layer). The multiplicity with which the quantized input and a requantization yield an element is a preprocessed column,
+`LayerSpec::reads(i, j)`, where it was the constant `n`. Weights, bias, requantization, ReLU and the output are what they were.
+
+**The statement.** The geometry is the verifier's: it is in the model's commitment (and in its id, only for a model that has one, so
+the ids of the other models are what they were) and compared with the statement of a proof; the rows of every layer must be those of
+the batch (`batch * oh * ow`). `validate` refuses a geometry whose features do not follow from it, a chain whose feature maps do not
+fit, and what is not supported (a skip connection at such a layer, a softmax in front of one).
+
+**Tests** (`tests/cnn.rs`, no device).
+
+* The execution against a reference written in the test from the definition (loops over image, position, channel and window, its own
+  choice of the exponent and its own rounding), accumulators and outputs of every layer; and against the network in floats (1.1 to
+  2.5 % relative RMS).
+* Proven and verified: LeNet-5 on 28 x 28 (batch 2: 0.4 s, 3.2 MiB) and on 32 x 32 x 3 (the CIFAR-10 shape of zkCNN and DeepProve,
+  with average pooling), the networks `28_6_16_10_5` and `14_5_11_80_10_3` of ZKML-Benchmark, two convolutions on a 7 x 9 image.
+* `reads` against a count of the reads of every element (convolution, pooling with even and odd sides, a layer on a feature map).
+* Forgeries: another accumulator, output or input pixel (24 witnesses: refused by the check, and the prover cannot make the proof);
+  **the windows of another image** (the trace of the same model on a shifted image, presented with this input: every constraint
+  holds, the proof is made, the verifier refuses it for both inputs); statements with another geometry; a model with another
+  geometry; the images in another order.
+* The other suites pass unchanged.
+
+**Not done.** Max pooling: done the same day, section 29. Padding (VGG; zkCNN's LeNet on 28 x 28 pads
+its first layer by 2). The device does not run a convolution. No mutation testing of the new code yet, and the row-level exhaustive
+test does not cover a matmul row with a geometry. 10-bit activations with a convolution were not tried. Proofs made before this
+change do not parse (a layer of a statement has one more field).
+
+## 29. Max pooling
+
+2026-12-17. No independent review. No device.
+
+**What is new.** `Geo::MaxPool { h, w, c }` (`Layer::max_pool2`): a 2 x 2 max pooling with stride 2. The layer has no weights (an empty
+tensor in the model, nothing in the commitment's tree), no bias, no activation, and no scale of its own: `validate` requires
+`k = 4`, `n = c`, `kw = ko = 0`. Its output has the exponent of its input.
+
+**The circuit** (`zk-circuits.typ`, "Component `MaxPool`"): one component in the place of the matmul, the weights and the
+requantization of the layer (`Kind::MaxPool`, `MpCols`, 17 columns). A row reads the four inputs of its window by position, has a
+selector per input (bits, one set), `sum s_i (o - x_i) = 0`, and the limbs of every `o - x_i` (so `o >= x_i`); it yields `o` as the
+output of the layer. The public sum has no "largest accumulator" and no "largest weight" term for such a layer.
+
+**All-zero tensors.** A pooling passes the scale on: an all-zero tensor in front of it counts as the bits of the activations, and the
+tensor behind it is an ordinary one at that exponent (the simulation and `spec::exponents` agree; a blank image is proven in the
+test, with and without a bias).
+
+**Tests.**
+
+* `row_exhaustive.rs`, `max_pool_rows_exhaustive`: 550,560 candidate rows for 7 and 10 bits (every four inputs of a set of values
+  with both ends of the range; outputs: every input, one more and one less than the largest, the ends of the range and beyond;
+  selectors: the honest ones, none, two, a 2, and non-bits that add up to one; limbs moved out of the table). 7,184 are accepted;
+  each has the maximum as its output, reads its four inputs once and yields its output with the multiplicity of the row. The honest
+  row of every four inputs is accepted.
+* `cnn.rs`: LeNet-5 with max pooling on 32 x 32 (as zkCNN runs it), the CIFAR-10 CNN of DeepProve's benchmark (32 x 32 x 3, conv 5,
+  max pooling, conv 5, max pooling, 400-120-84-10), a max pooling as the last layer on odd sides, two in a row, and one as the first
+  layer (on the signed input): executed, compared with a reference written in the test and with the floats, proven and verified.
+  Forged outputs (another input of the window, one more or less than the largest: 20 and more witnesses) are refused; statements
+  that give the pooling a scale, weights, a bias or an activation are refused; the same network with the average pooling is another
+  model.
+
+**Not done.** Padding. The device. Mutation testing of sections 28 and 29. The forged outputs of the whole-proof test are stopped by
+the prover (a constraint of their own row fails), so it is the row test that speaks for the verifier there.
+
+## 30. Padding of a convolution
+
+2026-12-17. No independent review. No device.
+
+**What is new.** `Geo::Conv` has `pad`: that many rows and columns of zeros around the feature map (`Layer::conv(..).with_padding(p)`;
+smaller than the window, so every window has a position inside the image). `oh = (h + 2 pad - kh) / stride + 1`.
+
+**The circuit** (`zk-circuits.typ`, "Padding"). The matmul component of such a layer has a preprocessed flag per position of the
+window, `in_t` ("the row is real and position t is inside the image"). An input feature at position t is looked up with the
+multiplicity `in_t` (not `real`), and the new constraint `x_k (1 - in_t) = 0` makes a position in the padding 0. The base address of
+a row at the upper or left edge is negative and is held as a field element; the positions inside still get the row of the tensor.
+The multiplicity of a pixel counts the windows that cover it in the padded map (`LayerSpec::reads`).
+
+**Why the constraint is needed.** A position in the padding is not looked up, so without it the prover could put any value there
+and move the accumulator by it times a weight.
+
+**Tests.**
+
+* `row_exhaustive.rs`, `padded_convolution_rows`: every row of a 3 x 3 convolution with the padding 1 on a 3 x 3 image (every
+  pattern of positions inside and outside). The honest row is accepted and reads the positions inside once each and those in the
+  padding not at all; 256 rows with a value (1, -1, 127, p - 1) at a position in the padding, with the accumulator that is the dot
+  product of what the row holds, are refused; so is a padding row that holds a value.
+* `cnn.rs`: LeNet-5 on 28 x 28 as zkCNN runs it (the first convolution with the padding 2, max pooling: 0.6 s, 3.5 MiB for a batch
+  of 2), a small VGG (3 x 3 convolutions with the padding 1 in pairs, max pooling), and a network with a padding smaller than
+  "same", a stride of 2 with padding, a padding beyond the size the map keeps, and a 3 x 3 average pooling with stride 2 and
+  padding 1: executed, compared with the reference of the test (which pads the map itself) and with the floats, proven, verified.
+  `reads` against a count of the reads for four padded geometries. A padding the window does not allow is refused in a statement.
+
+**Not done.** The device. Mutation testing of sections 28 to 30. VGG11 / VGG16 themselves were not run: the circuit has them (3 x 3,
+padding 1, max pooling), their size was not tried.
+
+**VGG11 and VGG16 at full size** (2026-12-17, `tests/cnn.rs`, `vgg11_and_vgg16_at_full_size`, an ignored test; CIFAR-10, one image,
+the layers of zkCNN: 3 x 3 convolutions with the padding 1, 2 x 2 max pooling, 512 - 512 - 10). On a machine with a memory limit
+of 31 GiB and 8 threads:
+
+* executed and the witness checked: VGG11 (9.75 M parameters, 153 M multiply-adds) in 2.2 s, 2.6 % from the network in floats,
+  the same class; VGG16 (15.2 M parameters, 314 M multiply-adds) in 4.7 s, 2.5 %, the same class.
+* **not proven**: the proof of VGG11 did not fit 29 GiB (the prover ended at an allocation); VGG16 was not tried for a proof here.
+  By the memory of the fully connected networks (149 GiB for 705 M multiply-adds) VGG11 needs about 32 GiB and VGG16 about 66 GiB:
+  an estimate, to be measured on the machine with 249 GiB.

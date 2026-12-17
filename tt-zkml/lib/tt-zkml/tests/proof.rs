@@ -455,7 +455,7 @@ impl Network {
 
     fn with_activations(dtype: Dtype, dims: &[u32], acts: &[Activation], batch: u32, seed: u64) -> Self {
         let n = dims.len() - 1;
-        let layers: Vec<Layer> = (0..n).map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l], bias: false, skip_from: Option::None }).collect();
+        let layers: Vec<Layer> = (0..n).map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l], bias: false, skip_from: Option::None, geo: Default::default() }).collect();
         let weights = layers.iter().enumerate().map(|(l, ly)| lcg(seed + l as u64, (ly.in_features * ly.out_features) as usize, -1.0, 1.0)).collect();
         let input = lcg(seed + 100, (batch * dims[0]) as usize, -2.0, 2.0);
         Self { model: ModelFile { dtype, layers, weights, activation_bits: 7, biases: Vec::new() }, input, batch }

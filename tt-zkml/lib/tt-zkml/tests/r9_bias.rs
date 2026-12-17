@@ -580,7 +580,7 @@ fn hostile_exponents_and_bias_flags_are_refused_without_a_panic() {
 fn weights_and_bias_share_a_root_but_not_an_id() {
     let w0 = floats(16, 71, -1.0, 1.0);
     let b0 = floats(16, 72, -1.0, 1.0);
-    let layer = |i: u32, o: u32, bias: bool| Layer { in_features: i, out_features: o, activation: Activation::None, bias, skip_from: Option::None };
+    let layer = |i: u32, o: u32, bias: bool| Layer { in_features: i, out_features: o, activation: Activation::None, bias, skip_from: Option::None, geo: Default::default() };
     let with_bias = ModelCommitment::from_floats_full(Dtype::F32, vec![layer(1, 16, true)], &[w0.clone()], &[b0.clone()], BITS_NARROW).unwrap();
     let two_layers = ModelCommitment::from_floats_full(Dtype::F32, vec![layer(1, 16, false), layer(16, 1, false)], &[w0.clone(), b0.clone()], &[], BITS_NARROW).unwrap();
     assert_eq!(with_bias.root, two_layers.root); // (as documented for shapes; here for weights against a bias)

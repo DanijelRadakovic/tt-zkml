@@ -3,6 +3,7 @@
 //! The device context of tt-metal is thread-affine: open the [`Device`], create and run the [`Model`]s and drop them all on ONE thread, before the
 //! process exits. The types here are therefore `!Send` and `!Sync`, and a [`Model`] borrows its device so it cannot outlive it.
 
+pub use crate::air::spec::Geo;
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
@@ -121,11 +122,73 @@ pub struct Layer {
     /// most two such outputs are kept at a time. Added values that are finer than the accumulator are rounded to it (round half to even).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_from: Option<i32>,
+    /// How the layer reads its input: fully connected (the default), a convolution, or fully connected on a feature map
+    /// ([`Geo`]). `in_features` is then what follows from it (`c * kh * kw`, `kh * kw` for a depthwise convolution, `h * w * c`).
+    /// The device runs fully connected layers only: the others exist for the proofs (`NetworkWitness::simulate_model`).
+    #[serde(default, skip_serializing_if = "geo_is_dense")]
+    pub geo: Geo,
+}
+
+fn geo_is_dense(g: &Geo) -> bool {
+    *g == Geo::Dense
 }
 
 impl Layer {
     pub fn new(in_features: u32, out_features: u32, activation: Activation) -> Self {
-        Self { in_features, out_features, activation, bias: false, skip_from: Option::None }
+        Self { in_features, out_features, activation, bias: false, skip_from: Option::None, geo: Geo::Dense }
+    }
+
+    /// A convolution of a feature map `h x w` with `c` channels: `out_channels` filters of `kernel x kernel`, stride 1, no padding
+    /// (the output is `(h - kernel + 1) x (w - kernel + 1)` with `out_channels` channels). The weights are `[c * kernel * kernel,
+    /// out_channels]`, row `(ci * kernel + ky) * kernel + kx`: a PyTorch `Conv2d` weight `[out][c][ky][kx]`, transposed.
+    pub fn conv(h: u32, w: u32, c: u32, kernel: u32, out_channels: u32, activation: Activation) -> Self {
+        Self { geo: Geo::Conv { h, w, c, kh: kernel, kw: kernel, stride: 1, depthwise: false, pad: 0 }, ..Self::new(c * kernel * kernel, out_channels, activation) }
+    }
+
+    /// A 2 x 2 pooling with stride 2 of a feature map `h x w` with `c` channels, as a depthwise convolution: the weights are
+    /// `[4, c]`. With every weight 0.25 it is the average pooling ([`Layer::avg_pool_weights`]).
+    pub fn pool2(h: u32, w: u32, c: u32) -> Self {
+        Self { geo: Geo::Conv { h, w, c, kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0 }, ..Self::new(4, c, Activation::None) }
+    }
+
+    /// A 2 x 2 max pooling with stride 2 of a feature map `h x w` with `c` channels. It has no weights (an empty tensor in the
+    /// model), and its output has the scale of its input.
+    pub fn max_pool2(h: u32, w: u32, c: u32) -> Self {
+        Self { geo: Geo::MaxPool { h, w, c }, ..Self::new(4, c, Activation::None) }
+    }
+
+    /// The number of weights of the layer: `in_features * out_features`, none for a max pooling.
+    pub fn weights(&self) -> usize {
+        if matches!(self.geo, Geo::MaxPool { .. }) { 0 } else { self.in_features as usize * self.out_features as usize }
+    }
+
+    /// The weights with which [`Layer::pool2`] is the average pooling.
+    pub fn avg_pool_weights(c: u32) -> Vec<f32> {
+        vec![0.25; 4 * c as usize]
+    }
+
+    /// A fully connected layer on a feature map `h x w` with `c` channels (a flatten in front of it): the weights are
+    /// `[h * w * c, out_features]`, row `ci * h * w + y * w + x` (a PyTorch `Linear` after `flatten` of `[c][h][w]`, transposed).
+    pub fn flat(h: u32, w: u32, c: u32, out_features: u32, activation: Activation) -> Self {
+        Self { geo: Geo::Flat { h, w, c }, ..Self::new(h * w * c, out_features, activation) }
+    }
+
+    /// The values of the float input one image (one row of the batch) has: `in_features`, or the feature map `h * w * c` of a
+    /// convolution or of a layer on a feature map.
+    pub fn input_per_image(&self) -> usize {
+        match self.geo {
+            Geo::Dense => self.in_features as usize,
+            Geo::Conv { h, w, c, .. } | Geo::Flat { h, w, c } | Geo::MaxPool { h, w, c } => h as usize * w as usize * c as usize,
+        }
+    }
+
+    /// The same convolution with `pad` rows and columns of zeros around its feature map (`Layer::conv(..).with_padding(1)` for a
+    /// 3 x 3 window keeps the size of the map; 2 for 5 x 5). Smaller than the window. No effect on a layer that is not a convolution.
+    pub fn with_padding(mut self, pad: u32) -> Self {
+        if let Geo::Conv { pad: p, .. } = &mut self.geo {
+            *p = pad;
+        }
+        self
     }
 
     /// The same layer with a bias.
@@ -182,6 +245,12 @@ impl<'d> Model<'d> {
     /// memory (the activations, and 4 KB per table of a table activation). Every activation is supported; the results of a sigmoid, a tanh or
     /// a softmax are then in units of 1/1024 (output exponent 10). At most 2048 input features per layer.
     pub fn with_activation_bits(device: &'d Device, layers: &[Layer], dtype: Dtype, activation_bits: u32) -> Result<Model<'d>> {
+        if layers.iter().any(|l| l.geo != Geo::Dense) {
+            return Err(Error {
+                status: sys::TTZK_ERR_INVALID_ARGUMENT,
+                message: "the device runs fully connected layers only: a model with a convolution is executed on the CPU (NetworkWitness::simulate_model)".into(),
+            });
+        }
         let raw_layers: Vec<sys::ttzk_layer> =
             layers
                 .iter()

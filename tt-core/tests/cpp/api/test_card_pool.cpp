@@ -149,10 +149,14 @@ TEST(CardPool, TheTracesOfEveryCardAreThoseOfOneDevice) {
                 net.traces.push_back(pool.wait(i).copy());
             }
         }
-        // `forward` is the same loop
-        const auto again = pool.forward({net.inputs[0], net.inputs[1 % net.inputs.size()]}, net.batch);
-        ASSERT_EQ(again.size(), 2u);
-        expect_same(again[0].copy(), net.traces[0], net.name + ": forward, input 0");
+        // `forward` is the same loop. One round of it: the views of a card are valid until its next pass, so with more inputs than
+        // cards (on a machine with one card: with two inputs) the first views would already be those of the later inputs.
+        const std::vector<std::vector<float>> round(net.inputs.begin(), net.inputs.begin() + cards);
+        const auto again = pool.forward(round, net.batch);
+        ASSERT_EQ(again.size(), cards);
+        for (size_t i = 0; i < cards; i++) {
+            expect_same(again[i].copy(), net.traces[i], net.name + ": forward, input " + std::to_string(i));
+        }
     }
     // the pools are gone: the same on one device, in this process
     zkml::Device device(0);

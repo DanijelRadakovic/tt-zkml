@@ -99,6 +99,11 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
     proof: the prover refuses it with a message.
   - A zero is `+0.0`. The integers are still available (`proof.quantized_output()`), derived from the floats.
 
+- **Convolutions.** A layer can be a convolution (stride 1, no padding), a 2 x 2 average pooling, or a fully connected layer on
+  a feature map: enough for the LeNet family (`Layer::conv`, `Layer::pool2`, `Layer::flat`). Such a model is executed on the CPU
+  (`NetworkWitness::simulate_model`), not on the device, and proven and verified like any other. A 2 x 2 max pooling is a layer
+  too (`Layer::max_pool2`), and a convolution can have zero padding (`.with_padding(1)`): the layers of LeNet and of VGG.
+
 - **A batch that is all zero.** Every tensor gets its scale from its largest value, and a tensor of zeros has none. So that the
   layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range
   [-1, 1): it counts as the scale 2^7 with 7-bit activations and 2^10 with 10 bits. The same holds for a layer whose results are all

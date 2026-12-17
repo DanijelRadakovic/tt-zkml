@@ -35,6 +35,8 @@ pub const LIMB_BASE: u32 = 1 << LIMB_BITS;
 pub const ACC_LIMBS: usize = 4;
 /// `127 * 127 * K < 2^28` keeps every accumulator-sized value inside the limbs (and far below the M31 modulus).
 pub const MAX_K: usize = 8192;
+/// The largest side of a feature map.
+pub const MAX_SIDE: u32 = 1024;
 /// Largest right shift of the requantization: what the largest accumulator of a layer with a bias and a skip connection needs,
 /// `127 * 2^20 + 127 * 127 * MAX_K + 2^23 <= 127 * 2^22` (a plain layer, `127 * 127 * MAX_K < 127 * 2^20`, needs 20, the limit until
 /// 2026-12-15). Up to 21 the bound check is the two-sided one in four limbs (`254 * 2^21 <= 2^29 - 2`); 22 uses the sign-and-magnitude
@@ -133,6 +135,44 @@ impl Activation {
     }
 }
 
+/// How a layer reads its input tensor. Every tensor of activations is a matrix `[rows, columns]`; a FEATURE MAP of `h x w`
+/// positions and `c` channels of a batch of images is the matrix `[images * h * w, c]`, row `(image * h + y) * w + x` (so the
+/// float input of a network that starts with a convolution is given image by image, row by row, the channels of a pixel
+/// together: NHWC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Geo {
+    /// A fully connected layer: row `i` of the output is `x[i, ..] @ w`. `m` rows, `k` input features.
+    #[default]
+    Dense,
+    /// A convolution over a feature map `h x w x c`: windows of `kh x kw`, the stride `stride` in both directions, and `pad`
+    /// rows and columns of zeros around the feature map (0: no padding; `(kh - 1) / 2` keeps the size of the map at stride 1).
+    /// The output is the feature map `oh x ow x n` (`oh = (h + 2 pad - kh) / stride + 1`), so `m = images * oh * ow`.
+    ///
+    /// Not `depthwise`: every output channel reads every input channel; `k = c * kh * kw`, and the weight of input channel
+    /// `ci` at the window position `(ky, kx)` is row `(ci * kh + ky) * kw + kx` of `w` (the order of a PyTorch `Conv2d`
+    /// weight `[n][c][kh][kw]`, transposed to `[k, n]`).
+    /// `depthwise`: output channel `j` reads input channel `j` only (`n = c`); `k = kh * kw`, row `ky * kw + kx` of `w`.
+    /// An average pooling 2 x 2 is the depthwise convolution with `kh = kw = stride = 2` and every weight 1/4.
+    Conv {
+        h: u32,
+        w: u32,
+        c: u32,
+        kh: u32,
+        kw: u32,
+        stride: u32,
+        depthwise: bool,
+        #[serde(default)]
+        pad: u32,
+    },
+    /// A fully connected layer on a feature map `h x w x c` (a "flatten" in front of it): `m = images`, `k = h * w * c`, and
+    /// input feature `ci * (h * w) + y * w + x` is channel `ci` at `(y, x)` (the order of a PyTorch flatten of `[c][h][w]`).
+    Flat { h: u32, w: u32, c: u32 },
+    /// A 2 x 2 max pooling with stride 2 of a feature map `h x w x c`: every output is the largest of its four inputs. The layer
+    /// has no weights, no bias and no activation, and it changes no scale: `k = 4`, `n = c`, `kw = 0`, `ko = 0`, and its output
+    /// has the exponent of its input. `m = images * (h / 2) * (w / 2)`.
+    MaxPool { h: u32, w: u32, c: u32 },
+}
+
 /// A layer of the statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerSpec {
@@ -167,6 +207,9 @@ pub struct LayerSpec {
     /// the activations, or, for a layer with a bias that would not fit there, the largest exponent below them at which it does. A
     /// property of the model (the verifier has it from the commitment), used only in an execution in which that tensor is all zero.
     pub zin: i32,
+    /// How the layer reads its input ([`Geo`]): `Dense` for a fully connected layer.
+    #[serde(default)]
+    pub geo: Geo,
 }
 
 /// The largest shift of the activations a skip connection adds: `1023 * 2^20` stays below `2^30`, so the sum in the matmul constraint
@@ -421,6 +464,191 @@ impl LayerSpec {
         self.m * self.n
     }
 
+    /// Whether the layer is a max pooling: it has no weights and no accumulator of its own.
+    pub fn is_max_pool(&self) -> bool {
+        matches!(self.geo, Geo::MaxPool { .. })
+    }
+
+    /// The output positions per image of a convolution `(oh, ow)`; `(1, 1)` for the other layers.
+    pub fn out_positions(&self) -> (usize, usize) {
+        match self.geo {
+            Geo::MaxPool { h, w, .. } if h >= 2 && w >= 2 => ((h / 2) as usize, (w / 2) as usize),
+            Geo::Conv { h, w, kh, kw, stride, pad, .. } if stride > 0 && pad <= MAX_SIDE && kh <= h + 2 * pad && kw <= w + 2 * pad => {
+                (((h + 2 * pad - kh) / stride + 1) as usize, ((w + 2 * pad - kw) / stride + 1) as usize)
+            }
+            _ => (1, 1),
+        }
+    }
+
+    /// The images of the batch: `m` for a fully connected layer, `m / (oh * ow)` for a convolution.
+    pub fn images(&self) -> usize {
+        let (oh, ow) = self.out_positions();
+        self.m / (oh * ow)
+    }
+
+    /// The shape `[rows, columns]` of the tensor the layer reads: `[m, k]`, or the feature map `[images * h * w, c]`.
+    pub fn input_dims(&self) -> (usize, usize) {
+        match self.geo {
+            Geo::Dense => (self.m, self.k),
+            Geo::Conv { h, w, c, .. } | Geo::MaxPool { h, w, c } => (self.images() * (h * w) as usize, c as usize),
+            Geo::Flat { h, w, c } => (self.m * (h * w) as usize, c as usize),
+        }
+    }
+
+    /// The row of the input tensor that the matmul row of output row `mi` starts from: its reads are at `base + offset` of
+    /// [`LayerSpec::read`]. With padding the window of a row may start above or left of the image: the base is then negative (a
+    /// row of the tensor that does not exist), and only the reads that are inside the image are made ([`LayerSpec::tap_inside`]).
+    pub fn base(&self, mi: usize) -> i64 {
+        match self.geo {
+            Geo::Dense => mi as i64,
+            Geo::Conv { h, w, stride, pad, .. } => {
+                let (oh, ow) = self.out_positions();
+                let (img, p) = (mi / (oh * ow), mi % (oh * ow));
+                let (y, x) = ((p / ow) as i64 * stride as i64 - pad as i64, (p % ow) as i64 * stride as i64 - pad as i64);
+                img as i64 * (h * w) as i64 + y * w as i64 + x
+            }
+            Geo::Flat { h, w, .. } => (mi * (h * w) as usize) as i64,
+            Geo::MaxPool { h, w, .. } => {
+                let (oh, ow) = self.out_positions();
+                let (img, p) = (mi / (oh * ow), mi % (oh * ow));
+                (img * (h * w) as usize + (p / ow) * 2 * w as usize + (p % ow) * 2) as i64
+            }
+        }
+    }
+
+    /// The positions of the window of a convolution (`kh * kw`); 1 for the other layers.
+    pub fn taps(&self) -> usize {
+        match self.geo {
+            Geo::Conv { kh, kw, .. } => (kh * kw) as usize,
+            _ => 1,
+        }
+    }
+
+    /// Whether the convolution has padding: its matmul rows then have a flag per window position.
+    pub fn padded(&self) -> bool {
+        matches!(self.geo, Geo::Conv { pad, .. } if pad > 0)
+    }
+
+    /// Whether window position `tap` (`ky * kw + kx`) of output row `mi` is inside the image. A position in the padding reads
+    /// nothing: its value is 0.
+    pub fn tap_inside(&self, mi: usize, tap: usize) -> bool {
+        match self.geo {
+            Geo::Conv { h, w, kw, stride, pad, .. } => {
+                let (oh, ow) = self.out_positions();
+                let p = mi % (oh * ow);
+                let y = (p / ow) as i64 * stride as i64 + (tap / kw as usize) as i64 - pad as i64;
+                let x = (p % ow) as i64 * stride as i64 + (tap % kw as usize) as i64 - pad as i64;
+                (0..h as i64).contains(&y) && (0..w as i64).contains(&x)
+            }
+            _ => true,
+        }
+    }
+
+    /// What input feature `kk` of a matmul row is: the element `(base + offset, column)` of the input tensor. `column` is `None`
+    /// for a depthwise convolution: the row's own output channel.
+    pub fn read(&self, kk: usize) -> (usize, Option<usize>) {
+        match self.geo {
+            Geo::Dense => (0, Some(kk)),
+            Geo::Conv { w, kh, kw, depthwise, .. } => {
+                let taps = (kh * kw) as usize;
+                let (ci, tap) = (kk / taps, kk % taps);
+                ((tap / kw as usize) * w as usize + tap % kw as usize, (!depthwise).then_some(ci))
+            }
+            Geo::Flat { h, w, .. } => (kk % (h * w) as usize, Some(kk / (h * w) as usize)),
+            // (the window: (0, 0), (0, 1), (1, 0), (1, 1), in the row's own channel)
+            Geo::MaxPool { w, .. } => ((kk / 2) * w as usize + kk % 2, None),
+        }
+    }
+
+    /// The element of the input tensor (row-major index into [`LayerSpec::input_dims`]) that matmul row `(mi, ni)` reads as its
+    /// input feature `kk`.
+    /// `usize::MAX` (an index no tensor has) for a window position in the padding: see [`LayerSpec::read_at`].
+    pub fn read_index(&self, mi: usize, ni: usize, kk: usize) -> usize {
+        self.read_at(mi, ni, kk).unwrap_or(usize::MAX)
+    }
+
+    /// [`LayerSpec::read_index`], or `None` for a window position in the padding of a convolution (its value is 0).
+    pub fn read_at(&self, mi: usize, ni: usize, kk: usize) -> Option<usize> {
+        if !self.tap_inside(mi, kk % self.taps()) {
+            return None;
+        }
+        let (offset, column) = self.read(kk);
+        Some((self.base(mi) + offset as i64) as usize * self.input_dims().1 + column.unwrap_or(ni))
+    }
+
+    /// How many matmul rows of this layer read element `(i, j)` of its input tensor: what whoever yields that element (the
+    /// quantized input, or the layer in front) has as its multiplicity.
+    pub fn reads(&self, i: usize, j: usize) -> u32 {
+        let _ = j;
+        match self.geo {
+            Geo::Dense | Geo::Flat { .. } => self.n as u32,
+            Geo::Conv { h, w, kh, kw, stride, depthwise, pad, .. } => {
+                let (oh, ow) = self.out_positions();
+                let p = i % (h * w) as usize;
+                // the windows `o` of one direction that cover the coordinate `v` (`v + pad` in the padded map):
+                // o * stride <= v + pad <= o * stride + size - 1
+                let cover = |v: usize, size: u32, outs: usize| {
+                    (0..outs).filter(|o| o * stride as usize <= v + pad as usize && v + (pad as usize) < o * stride as usize + size as usize).count() as u32
+                };
+                cover(p / w as usize, kh, oh) * cover(p % w as usize, kw, ow) * if depthwise { 1 } else { self.n as u32 }
+            }
+            Geo::MaxPool { h, w, .. } => {
+                // once, by the window it is in (the last row and column of an odd side: by none)
+                let (oh, ow) = self.out_positions();
+                let p = i % (h * w) as usize;
+                (p / (w as usize) < 2 * oh && p % (w as usize) < 2 * ow) as u32
+            }
+        }
+    }
+
+    /// The geometry is one a layer of these sizes can have.
+    fn validate_geo(&self, layer: usize) -> Result<(), SpecError> {
+        let bad = |what: &str| Err(SpecError::Shape(format!("layer {layer}: {what}")));
+        match self.geo {
+            Geo::Dense => Ok(()),
+            Geo::Conv { h, w, c, kh, kw, stride, depthwise, pad } => {
+                // (a padding below the size of the window: every window has a position inside the image)
+                if h == 0 || w == 0 || c == 0 || kh == 0 || kw == 0 || stride == 0 || pad >= kh || pad >= kw || kh > h + 2 * pad || kw > w + 2 * pad || h > MAX_SIDE || w > MAX_SIDE || c as usize > MAX_K
+                {
+                    return bad("a convolution needs a feature map, a window inside the padded map, a padding smaller than the window and a stride, each within the limits");
+                }
+                let (oh, ow) = self.out_positions();
+                if self.m == 0 || self.m % (oh * ow) != 0 {
+                    return bad("the rows of a convolution are images * output positions");
+                }
+                if depthwise && (self.n != c as usize || self.k != (kh * kw) as usize) || !depthwise && self.k != (c * kh * kw) as usize {
+                    return bad("the features of a convolution do not follow from its geometry");
+                }
+                if self.skip_from.is_some() {
+                    return bad("a convolution has no skip connection");
+                }
+                Ok(())
+            }
+            Geo::MaxPool { h, w, c } => {
+                if h < 2 || w < 2 || c == 0 || h > MAX_SIDE || w > MAX_SIDE || self.k != 4 || self.n != c as usize {
+                    return bad("a max pooling reads 2 x 2 windows of a feature map and keeps its channels");
+                }
+                let (oh, ow) = self.out_positions();
+                if self.m == 0 || self.m % (oh * ow) != 0 {
+                    return bad("the rows of a max pooling are images * output positions");
+                }
+                if self.bias || self.skip_from.is_some() || self.act != Activation::None || self.kw != 0 || self.ko != 0 {
+                    return bad("a max pooling has no weights, no bias, no skip connection and no activation, and changes no scale (kw = ko = 0)");
+                }
+                Ok(())
+            }
+            Geo::Flat { h, w, c } => {
+                if h == 0 || w == 0 || c == 0 || h > MAX_SIDE || w > MAX_SIDE || (h as usize * w as usize).checked_mul(c as usize) != Some(self.k) {
+                    return bad("the input features of a layer on a feature map are its positions times its channels");
+                }
+                if self.skip_from.is_some() {
+                    return bad("a layer on a feature map has no skip connection");
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn validate(&self, layer: usize) -> Result<(), SpecError> {
         if self.m == 0 || self.k == 0 || self.n == 0 {
             return Err(SpecError::Shape(format!("layer {layer}: empty shape")));
@@ -444,6 +672,11 @@ impl LayerSpec {
         }
         if self.k > if self.wide() { MAX_K_WIDE } else { MAX_K } {
             return Err(SpecError::TooLarge { layer, k: self.k });
+        }
+        self.validate_geo(layer)?;
+        let (rows_in, cols_in) = self.input_dims();
+        if rows_in.checked_mul(cols_in).is_none_or(|e| e > MAX_TENSOR_ELEMENTS) {
+            return Err(SpecError::Shape(format!("layer {layer}: a tensor has more than {MAX_TENSOR_ELEMENTS} elements")));
         }
         self.act.validate().map_err(|e| SpecError::Shape(format!("layer {layer}: {e}")))?;
         if self.act == Activation::Softmax && self.n > MAX_SOFTMAX_FEATURES {
@@ -477,8 +710,19 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
         if s.bits != specs[0].bits {
             return Err(SpecError::Shape(format!("layer {l}: the width of the activations differs from layer 0")));
         }
-        if l > 0 && (specs[l - 1].n != s.k || specs[l - 1].m != s.m) {
+        // the tensor the layer reads is the output of the layer in front: `[m, n]` of that layer
+        if l > 0 && (specs[l - 1].m, specs[l - 1].n) != s.input_dims() {
             return Err(SpecError::Chain { layer: l });
+        }
+        if l > 0 && s.geo != Geo::Dense {
+            // (what such a layer reads is yielded with a multiplicity per element by a requantization: not by a softmax, and not a
+            // tensor that a skip connection reads too)
+            if specs[l - 1].act == Activation::Softmax || specs.iter().any(|t| t.skip_from == Some(l as i32 - 1)) {
+                return Err(SpecError::Shape(format!("layer {l}: a convolution or a layer on a feature map cannot follow a softmax or read a tensor a skip connection adds")));
+            }
+        }
+        if s.geo != Geo::Dense && specs.iter().any(|t| t.skip_from == Some(-1)) && l == 0 {
+            return Err(SpecError::Shape("a network that starts with a convolution has no skip connection from its input".into()));
         }
         // a skip connection: an earlier layer (or the input) with as many features as this layer has outputs
         if let Some(src) = s.skip_from {
@@ -628,7 +872,7 @@ mod tests {
             let fits = |k: i32| if k >= 0 { (amax as i64) << k <= 127 } else { amax as i64 <= 127i64 << -k };
             assert!(fits(ko), "amax {amax}: ko {ko} does not fit");
             assert!(!fits(ko + 1), "amax {amax}: ko {ko} is not the largest");
-            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
+            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
             assert!(amax as u32 >= spec.hit_threshold(), "amax {amax} ko {ko} threshold {}", spec.hit_threshold());
         }
         assert_eq!(choose_ko(&[0, 0]), 127);
@@ -641,7 +885,7 @@ mod activation_tests {
 
     #[test]
     fn exponents_follow_the_layers() {
-        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
+        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
         let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
         // (the last layer has zero accumulators: an all-zero tensor of activations, which has the nominal exponent, the 7 bits)
         assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (7, 7)]);
@@ -672,7 +916,7 @@ mod activation_tests {
             assert!(Activation::LeakyRelu(bad).validate().is_err(), "{bad}");
         }
         assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
-        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7 };
+        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, zin: 7, geo: Default::default() };
         assert!(spec.validate(0).is_err());
         assert_eq!(serde_json::to_string(&Activation::LeakyRelu(0.25)).unwrap(), r#"{"leaky_relu":0.25}"#);
         assert_eq!(serde_json::from_str::<Activation>(r#""gelu""#).unwrap(), Activation::Gelu);

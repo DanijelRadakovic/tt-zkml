@@ -772,7 +772,7 @@ fn random_net(rng: &mut Rng, index: usize, shape: Shape) -> Net {
         }
     }
     let layers: Vec<Layer> = (0..depth)
-        .map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l], bias: rng.chance(0.5), skip_from: skips[l] })
+        .map(|l| Layer { in_features: dims[l], out_features: dims[l + 1], activation: acts[l], bias: rng.chance(0.5), skip_from: skips[l], geo: Default::default() })
         .collect();
     let mut net = Net::new(&format!("random {shape:?} #{index}"), dtype, bits, batch, layers);
     // Amplitudes: small weights keep the exponent of an accumulator at or above the exponent of what a skip connection adds. Drawn until

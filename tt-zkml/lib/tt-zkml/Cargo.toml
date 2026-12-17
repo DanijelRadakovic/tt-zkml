@@ -83,6 +83,11 @@ path = "tests/r9_wide.rs"
 required-features = ["forgery"]
 
 [[test]]
+name = "cnn"
+path = "tests/cnn.rs"
+required-features = ["forgery"]
+
+[[test]]
 name = "r9_bias"
 path = "tests/r9_bias.rs"
 required-features = ["forgery"]

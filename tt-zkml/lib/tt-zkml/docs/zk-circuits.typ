@@ -331,6 +331,87 @@ Tuples used: row 0 uses $(x_l, 0, 0, 1), (x_l, 0, 1, 2), (w_l, 0, 0, 2), (w_l, 1
 The `Tensor` component of $X$ yields $(x_l, 0, 0, 1)$ with multiplicity $N = 2$, and indeed rows 0 and 1 use it once each. If row 1 claimed $x_0 = 5$, the tuple $(x_l, 0, 0, 5)$ would be
 used once with no matching yield, and the LogUp sum would not vanish.
 
+== Convolutions: the same component with another way of reading the input <conv>
+
+A convolution output is a dot product like any other: the accumulator of output channel $n$ at one output position is the sum over the window and the
+input channels, $K = C_"in" dot k_h dot k_w$ products. So a convolution is a `Matmul` component with one row per (image, output position, output channel),
+the same columns $x_0 dots x_(K-1)$, $w_0 dots w_(K-1)$, $a$ and the same constraint M1. What changes is *which element of the input tensor* column $k$ reads.
+
+A feature map of $H times W$ positions and $C$ channels of a batch of images is the tensor $[B dot H dot W, C]$: row $(b dot H + y) dot W + x$, column the channel.
+The output of a convolution has that form again (its rows are $B dot O_H dot O_W$, its columns the output channels), so layers chain as before.
+
+#ctable((auto, 1fr, 1fr),
+  [Layer], [Column $k$ of the row of output $(b, o_y, o_x)$, channel $n$ reads], [Rows $M$, features $K$],
+  [fully connected], [element $(m, k)$], [$B$, $K$],
+  [convolution, stride $s$ (no padding)], [$("base" + k_y W + k_x, c_"in")$ with $"base" = (b H + o_y s) W + o_x s$ and $k = (c_"in" k_h + k_y) k_w + k_x$], [$B dot O_H dot O_W$, $C dot k_h dot k_w$],
+  [depthwise convolution (the pooling)], [$("base" + k_y W + k_x, n)$: the row's own channel; $k = k_y k_w + k_x$], [$B dot O_H dot O_W$, $k_h dot k_w$],
+  [fully connected on a feature map], [$(b H W + p, c)$ with $k = c dot H W + p$], [$B$, $H W C$],
+)
+
+*In the circuit.* `base` is one more preprocessed column of the component (a constant of the architecture, like `m` and `n`); the offset $k_y W + k_x$ and the
+channel are constants of column $k$. The lookup L1 becomes: use `Tensor`$(x_l, "base" + "offset"_k, c_k, x_k)$. The tuple is still linear in the columns, so
+nothing is added to the trace and the degree of the constraints is what it was. The weights are read as before, L2: `Tensor`$(w_l, k, n, w_k)$.
+
+*How often an element is read.* In a fully connected layer every input element is read by $N$ rows. In a convolution a pixel is read by the windows that cover it:
+a corner by one, an inner pixel by $k_h dot k_w$ (times $N$ output channels; once per window for a depthwise one). Whoever yields the element (the quantized input, or the
+requantization of the layer in front) therefore has its multiplicity as a preprocessed *column*, $"reads"(i, j)$, in the place of the constant. A pixel that no
+window covers (the last row of an odd side under a pooling of stride 2) has the multiplicity 0.
+
+*The average pooling* $2 times 2$ is the depthwise convolution with $k_h = k_w = s = 2$ and every weight $1 slash 4$: weights like any others (committed, quantized to $64 dot 2^(-8)$),
+the accumulator $64 (x_0 + x_1 + x_2 + x_3)$, and the ordinary requantization, which rounds half to even. No new component.
+
+*Why the argument of the fully connected layer still holds.* A row can only read the value that the tensor yields *at the address of its window*: the address is made of
+preprocessed constants, and the multiset of the reads must be the multiset of the yields. A prover who takes the windows of another image, or the right pixels in another
+order, has rows whose every constraint holds and whose tuples no one yields (`tests/cnn.rs` makes that proof; the verifier refuses it). The verifier's work grows by the
+constants only: `base` and the multiplicities are part of the tree of constants that follows from the architecture.
+
+*Padding.* With $P$ rows and columns of zeros around the feature map ($O_H = (H + 2P - k_h) slash s + 1$), the window of a row at an edge has positions outside the
+image. Such a position reads nothing and its value is 0. The component then has one more preprocessed column per position $t$ of the window, $"in"_t$: "the row is
+real and position $t$ of its window is inside the image".
+
+#ctable((auto, 1fr, 1fr),
+  [], [Constraint / lookup], [Meaning],
+  [L1'], [for each $k$ (position $t$ of the window): use `Tensor`$(x_l, "base" + "offset"_k, c_k, x_k)$, mult $+"in"_t$], [read where the position is inside; nothing where it is in the padding],
+  [M2], [$x_k (1 - "in"_t) = 0$ for each $k$], [a position in the padding has the value 0 (it is not looked up: nothing else says what it holds)],
+)
+
+$"base" = (b H + o_y s - P) W + o_x s - P$ can be negative for a row at the upper or left edge; the column holds it as a field element, so that
+$"base" + "offset"_k$ is the row of the tensor for every position that is inside (and an address nobody yields, with the multiplicity 0, for the others).
+A pixel is read by the windows that cover it in the padded map; $P$ is smaller than the window, so every window has a position inside the image.
+`padded_convolution_rows` has every row of a $3 times 3$ convolution with $P = 1$ on a $3 times 3$ image: the honest rows read exactly the positions inside, and a row
+with a value in the padding is refused, also with the accumulator that fits it.
+
+*Not supported:* dilation, groups other than 1 and depthwise; a skip connection into or from such a layer; a softmax in front of one.
+The device does not run these layers: such a model is executed on the CPU.
+
+== Component `MaxPool`: the 2 x 2 max pooling <maxpool>
+
+A max pooling layer has no weights, no accumulator and no requantization: its output is one of its inputs, at the scale of its input (in the statement the layer has
+$k_w = k_o = 0$, so the chain of exponents passes through it). One component takes the place of `Matmul`, `Tensor`($W$) and `Requant`: one row per output element
+$(b, p_y, p_x)$, channel $n$.
+
+*Preprocessed*: `i`, `j`, `real`, `mult`, `base`. *Trace* (17 columns): the four inputs $x_0 dots x_3$ of the window, the output $o$, a selector $s_i$ per input, and
+two limbs $d_i [2]$ per input.
+
+#ctable((auto, 1fr, 1fr),
+  [], [Constraint / lookup], [Meaning],
+  [P1], [$s_i (s_i - 1) = 0$ for $i = 0 dots 3$; $sum_i s_i - 1 = 0$], [exactly one input is chosen],
+  [P2], [$sum_i s_i (o - x_i) = 0$], [the output is the chosen input (degree 2)],
+  [P3], [$d_i [0] + d_i [1] dot B - (o - x_i) = 0$ for every $i$], [with $op("Limbs")(d_i)$: $o - x_i >= 0$],
+  [L1], [for each $i$: use `Tensor`$(x_l, "base" + "offset"_i, n, x_i)$, mult $+"real"$], [the inputs are the window of the row, in the row's channel ($"offset" = d_y W + d_x$)],
+  [L2], [yield `Tensor`$(x_(l+1), i, j, o)$, mult $-"mult"$], [the output of the layer, to whoever reads it (with its number of reads, as a requantization yields)],
+  [L3], [$op("Limbs")(d_0) dots op("Limbs")(d_3)$], [8 `Range` lookups],
+)
+
+*Why $o$ is the maximum.* By P1 and P2, $o$ is one of the four inputs. By P3 it is not below any of them: two limbs hold at most $254 (1 + B)$, far below $p$, and the
+inputs are activations, which whoever yields them has range checked ($|x_i| <= 127$ or $1023$), so a difference $o - x_i$ that has limbs is a small non-negative integer and
+cannot be a wrapped negative one. An input that is at least every input is the maximum. A padding row is the row of four zeros with the first one chosen.
+`max_pool_rows_exhaustive` tries 550,560 rows (every four inputs of a set of values, outputs around them, selectors that are not one bit): the 7,184 accepted ones all
+have the maximum as their output.
+
+*All-zero tensors.* A pooling keeps the scale it is given: an all-zero tensor in front of it counts as the bits of the activations (the layer's `zin`), and the tensor
+behind it is an ordinary one at that exponent.
+
 = Component `Requant`: ReLU and the requantization
 
 One row per output element of layer $l$ (the same shape as the matmul output). *Preprocessed*: `i`, `j`, `real`, `mult` (how often the next matmul reads

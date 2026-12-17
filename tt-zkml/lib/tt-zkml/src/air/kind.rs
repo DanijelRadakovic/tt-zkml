@@ -9,7 +9,7 @@ use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use stwo_constraint_framework::{EvalAtRow, FrameworkEval, RelationEntry, relation};
 
 use super::act::table_len;
-use super::spec::{ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, MAX_SKIP_ROUND, MAX_SKIP_SHIFT, Mode, acc_exponent, exponents, skip_shift};
+use super::spec::{Geo, ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, MAX_SKIP_ROUND, MAX_SKIP_SHIFT, Mode, acc_exponent, exponents, skip_shift};
 use crate::witness::float_parts;
 
 relation!(RangeLookup, 1);
@@ -351,7 +351,9 @@ pub enum Kind {
     Bias { layer: usize, spec: LayerSpec, kexp: i32 },
     /// `consumers`: how often the next matmul reads each output (its `n`; 1 for the last layer, whose output is public). `act`: the table of the
     /// layer's table activation, if it has one.
-    Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse> },
+    /// `next`: the layer that reads the output, if it does not read it as a fully connected layer does: every element then has its
+    /// own number of reads ([`LayerSpec::reads`]) in the place of `consumers`.
+    Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse>, next: Option<LayerSpec> },
     Table,
     /// The powers of two used by the quantization.
     Pow2Table,
@@ -365,6 +367,28 @@ pub enum Kind {
     /// and yields the float `o * 2^-eout`, which is the PUBLIC output of the statement. `spec`: the last layer; `eout`: the exponent
     /// of its output ([`exponents`]); `tag`: of the float relation ([`tag_fout`]).
     Output { spec: LayerSpec, eout: i32, tag: u32 },
+    /// A 2 x 2 max pooling layer ([`MpCols`]): one row per output element. It reads its four inputs where the geometry of the
+    /// layer says and yields their maximum as the output of the layer. `consumers`, `next`: as for a requantization.
+    MaxPool { layer: usize, spec: LayerSpec, consumers: u32, next: Option<LayerSpec> },
+}
+
+/// The columns of a max pooling row: the four inputs `x`, the output `o`, a selector per input and, for every input, the two
+/// limbs of `o - x_i`.
+///
+/// ```text
+///   s_i (s_i - 1) = 0       s_0 + s_1 + s_2 + s_3 = 1        one input is chosen
+///   sum_i s_i (o - x_i) = 0                                  the output is the chosen input
+///   d_i[0] + d_i[1] * LIMB_BASE = o - x_i                    with the range lookups of the limbs: o >= x_i, for every i
+/// ```
+/// So `o` is one of the inputs and not below any of them: the maximum. (The limbs hold at most `254 * (1 + LIMB_BASE)`, far below
+/// the modulus, and the inputs are activations, which whoever yields them has range checked: a difference cannot wrap.)
+pub struct MpCols;
+impl MpCols {
+    pub const X: usize = 0;
+    pub const O: usize = 4;
+    pub const S: usize = 5;
+    pub const D: usize = 9;
+    pub const TOTAL: usize = 17;
 }
 
 /// The tag of the public output floats in the float relation: behind the input (0) and the weights of the layers (`l + 1`).
@@ -429,6 +453,16 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     // how many layers add the output of layer `s` (-1: the input) through a skip connection: more uses of that tensor
     let skips_of = |s: i32| specs.iter().filter(|t| t.skip_from == Some(s)).count() as u32;
     for (l, &spec) in specs.iter().enumerate() {
+        if spec.is_max_pool() {
+            // no weights, no accumulator, no requantization: one component reads the inputs and yields the output of the layer
+            let consumers = specs.get(l + 1).map_or(1, |next| next.n as u32);
+            kinds.push(Kind::MaxPool { layer: l, spec, consumers, next: specs.get(l + 1).copied().filter(|n| n.geo != Geo::Dense) });
+            if l == 0 {
+                // (the first layer of the network: the quantization of the public input, which this layer reads)
+                kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: 0 });
+            }
+            continue;
+        }
         // (the shift is clamped for a statement whose exponents are placeholders: the constants of a component do not depend on it, and
         // `validate_exponents` refuses a real statement outside the range)
         let skip = spec.skip_from.map(|s| (s, skip_shift(specs, l).unwrap_or(0).clamp(-MAX_SKIP_ROUND, MAX_SKIP_SHIFT) as i32));
@@ -445,11 +479,12 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
         if spec.act == Activation::Softmax {
             // the requantization hands its values to the softmax component (once each), which yields the output of the layer
-            kinds.push(Kind::Requant { layer: l, spec, consumers: 1, act: None });
+            kinds.push(Kind::Requant { layer: l, spec, consumers: 1, act: None, next: None });
             kinds.push(Kind::Softmax { layer: l, spec, consumers, eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
             continue;
         }
-        kinds.push(Kind::Requant { layer: l, spec, consumers, act });
+        let next = specs.get(l + 1).copied().filter(|n| n.geo != Geo::Dense);
+        kinds.push(Kind::Requant { layer: l, spec, consumers, act, next });
     }
     // the public output: the floats the integers of the last layer stand for
     if let Some(last) = specs.last() {
@@ -514,6 +549,8 @@ pub(super) enum Src {
     Pre(usize),
     Col(usize),
     Const(u32),
+    /// A constant column plus a constant: the row of the input tensor a convolution reads (`base + offset`).
+    PreAdd(usize, u32),
 }
 
 /// The multiplicity of a lookup.
@@ -805,14 +842,14 @@ impl Kind {
         match self {
             Kind::Matmul { spec, .. } => log_rows(spec.matmul_rows()),
             Kind::Bias { spec, .. } => log_rows(spec.n),
-            Kind::Tensor { spec, which: Which::X, .. } => log_rows(spec.m * spec.k),
+            Kind::Tensor { spec, which: Which::X, .. } => log_rows(spec.input_dims().0 * spec.input_dims().1),
             Kind::Tensor { spec, which: Which::W, .. } => log_rows(spec.k * spec.n),
             Kind::Requant { spec, .. } => log_rows(spec.matmul_rows()),
             Kind::Table => TABLE_LOG_SIZE,
             Kind::Pow2Table => POW2_LOG_SIZE,
             Kind::ActTable { act, bits, .. } => log_rows(act.n_tables_bits(*bits) * table_len(*bits)),
             Kind::Softmax { spec, .. } => log_rows(spec.m),
-            Kind::Output { spec, .. } => log_rows(spec.matmul_rows()),
+            Kind::Output { spec, .. } | Kind::MaxPool { spec, .. } => log_rows(spec.matmul_rows()),
         }
     }
 
@@ -833,11 +870,22 @@ impl Kind {
             Kind::ActTable { aid, .. } => format!("tt_zkml_act{aid}"),
             Kind::Softmax { layer, .. } => format!("tt_zkml_l{layer}_softmax"),
             Kind::Output { .. } => "tt_zkml_output".to_string(),
+            Kind::MaxPool { layer, .. } => format!("tt_zkml_l{layer}_maxpool"),
         }
     }
 
     pub fn pre_ids(&self) -> Vec<String> {
+        if let Kind::Matmul { spec, .. } = self {
+            if spec.padded() {
+                // a convolution with padding: a flag per position of the window, "the row is real and this position is inside the image"
+                let mut names = vec!["m".to_string(), "n".into(), "real".into(), "base".into()];
+                names.extend((0..spec.taps()).map(|t| format!("in{t}")));
+                return names.iter().map(|n| format!("{}_{n}", self.prefix())).collect();
+            }
+        }
         let names: &[&str] = match self {
+            // (`base`: the row of the input tensor the reads of a convolution start from; a fully connected layer reads row `m`)
+            Kind::Matmul { spec, .. } if spec.geo != Geo::Dense => &["m", "n", "real", "base"],
             Kind::Matmul { .. } => &["m", "n", "real"],
             Kind::Tensor { .. } => &["i", "j", "mult", "real"],
             Kind::Bias { .. } => &["j", "real", "mult"],
@@ -847,6 +895,7 @@ impl Kind {
             Kind::ActTable { .. } => &["e", "r", "out"],
             Kind::Softmax { .. } => &["i", "real", "mult"],
             Kind::Output { .. } => &["i", "j", "real"],
+            Kind::MaxPool { .. } => &["i", "j", "real", "mult", "base"],
         };
         names.iter().map(|n| format!("{}_{n}", self.prefix())).collect()
     }
@@ -870,33 +919,49 @@ impl Kind {
         let values: Vec<Vec<u32>> = match self {
             Kind::Matmul { spec, .. } => {
                 let real = spec.matmul_rows();
-                vec![build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }), build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }), build(&|r| (r < real) as u32)]
+                let mut cols = vec![build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }), build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }), build(&|r| (r < real) as u32)];
+                if spec.geo != Geo::Dense {
+                    // (with padding the base of a row at the upper or left edge is negative: the field element, so that
+                    // `base + offset` is the row of the tensor for the positions that are inside)
+                    cols.push(build(&|r| if r < real { spec.base(r / spec.n).rem_euclid((1i64 << 31) - 1) as u32 } else { 0 }));
+                }
+                if spec.padded() {
+                    for t in 0..spec.taps() {
+                        cols.push(build(&|r| (r < real && spec.tap_inside(r / spec.n, t)) as u32));
+                    }
+                }
+                cols
             }
             Kind::Bias { spec, .. } => {
                 // every bias is read by the m matmul rows of its column
                 vec![build(&|r| if r < spec.n { r as u32 } else { 0 }), build(&|r| (r < spec.n) as u32), build(&|r| if r < spec.n { spec.m as u32 } else { 0 })]
             }
             Kind::Tensor { spec, which, skips, .. } => {
-                let (rows_t, cols_t, mult) = match which {
-                    // (the input: read by the n matmul rows of its row, and once by every layer that adds it)
-                    Which::X => (spec.m, spec.k, spec.n as u32 + skips),
-                    Which::W => (spec.k, spec.n, spec.m as u32),
+                let (rows_t, cols_t) = match which {
+                    Which::X => spec.input_dims(),
+                    Which::W => (spec.k, spec.n),
                 };
                 let real = rows_t * cols_t;
+                // (the input: read by the matmul rows that have it among their features, `n` of them in a fully connected layer, and
+                // once by every layer that adds it; a weight: by the `m` matmul rows of its column)
+                let mult = |r: usize| match which {
+                    Which::X => spec.reads(r / cols_t, r % cols_t) + skips,
+                    Which::W => spec.m as u32,
+                };
                 vec![
                     build(&|r| if r < real { (r / cols_t) as u32 } else { 0 }),
                     build(&|r| if r < real { (r % cols_t) as u32 } else { 0 }),
-                    build(&|r| if r < real { mult } else { 0 }),
+                    build(&|r| if r < real { mult(r) } else { 0 }),
                     build(&|r| (r < real) as u32),
                 ]
             }
-            Kind::Requant { spec, consumers, .. } => {
+            Kind::Requant { spec, consumers, next, .. } => {
                 let real = spec.matmul_rows();
                 vec![
                     build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }),
                     build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }),
                     build(&|r| (r < real) as u32),
-                    build(&|r| if r < real { *consumers } else { 0 }),
+                    build(&|r| if r < real { next.map_or(*consumers, |n| n.reads(r / spec.n, r % spec.n)) } else { 0 }),
                 ]
             }
             Kind::Table => vec![build(&|r| r.min(TABLE_MAX as usize) as u32)],
@@ -921,6 +986,16 @@ impl Kind {
                 let real = spec.matmul_rows();
                 vec![build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }), build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }), build(&|r| (r < real) as u32)]
             }
+            Kind::MaxPool { spec, consumers, next, .. } => {
+                let real = spec.matmul_rows();
+                vec![
+                    build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }),
+                    build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }),
+                    build(&|r| (r < real) as u32),
+                    build(&|r| if r < real { next.map_or(*consumers, |n| n.reads(r / spec.n, r % spec.n)) } else { 0 }),
+                    build(&|r| if r < real { spec.base(r / spec.n) as u32 } else { 0 }),
+                ]
+            }
         };
         ids.into_iter().zip(values).map(|(id, values)| PreCol { id, log_size, values }).collect()
     }
@@ -934,6 +1009,7 @@ impl Kind {
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => 1,
             Kind::Softmax { spec, .. } => SmCols::of(spec).total,
             Kind::Output { spec, .. } => OutCols::of(spec.bits).total,
+            Kind::MaxPool { .. } => MpCols::TOTAL,
         }
     }
 
@@ -944,7 +1020,14 @@ impl Kind {
                 let k = spec.k;
                 let mut uses = Vec::with_capacity(2 * k + 3);
                 for kk in 0..k {
-                    uses.push(Use::Tensor { tag: tag_x(*layer), i: Src::Pre(0), j: Src::Const(kk as u32), value: Src::Col(kk), num: Num::Pre(2) });
+                    // input feature kk: element (m, kk) of the input, or, with a geometry, the element at `base + offset` in the
+                    // column of its channel (the row's own output channel for a depthwise convolution)
+                    let (offset, column) = spec.read(kk);
+                    let i = if spec.geo == Geo::Dense { Src::Pre(0) } else { Src::PreAdd(3, offset as u32) };
+                    let j = column.map_or(Src::Pre(1), |c| Src::Const(c as u32));
+                    // (with padding: read only where the position of the window is inside the image; the value is 0 elsewhere)
+                    let num = if spec.padded() { Num::Pre(4 + kk % spec.taps()) } else { Num::Pre(2) };
+                    uses.push(Use::Tensor { tag: tag_x(*layer), i, j, value: Src::Col(kk), num });
                     uses.push(Use::Tensor { tag: tag_w(*layer), i: Src::Const(kk as u32), j: Src::Pre(1), value: Src::Col(k + kk), num: Num::Pre(2) });
                 }
                 uses.push(Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(2 * k), num: Num::NegPre(2) });
@@ -1079,6 +1162,17 @@ impl Kind {
             Kind::Table => vec![Use::RangeYield { value: Src::Pre(0), num: Num::NegCol(0) }],
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
             Kind::ActTable { aid, .. } => vec![Use::ActYield { aid: *aid, e: Src::Pre(0), r: Src::Pre(1), out: Src::Pre(2), num: Num::NegCol(0) }],
+            Kind::MaxPool { layer, spec, .. } => {
+                let mut uses = Vec::with_capacity(13);
+                // the four inputs: the window of the row, in the row's own channel
+                for kk in 0..4 {
+                    uses.push(Use::Tensor { tag: tag_x(*layer), i: Src::PreAdd(4, spec.read(kk).0 as u32), j: Src::Pre(1), value: Src::Col(MpCols::X + kk), num: Num::Pre(2) });
+                }
+                // the output of the layer, to whoever reads it
+                uses.push(Use::Tensor { tag: tag_x(*layer + 1), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(MpCols::O), num: Num::NegPre(3) });
+                uses.extend((0..8).map(|t| Use::Range { value: Src::Col(MpCols::D + t), offset: 0 }));
+                uses
+            }
             Kind::Output { spec, tag, .. } => {
                 let c = OutCols::of(spec.bits);
                 // the integer output is read once (the last layer yields it once); the float is yielded once, to the verifier
@@ -1143,6 +1237,13 @@ impl Kind {
                     sum = sum + cols[2 * k + 1 + spec.bias as usize].clone() * c(1u64 << (*d).clamp(0, MAX_SKIP_SHIFT as i32));
                 }
                 eval.add_constraint(cols[2 * k].clone() - sum);
+                if spec.padded() {
+                    // a position of the window in the padding contributes nothing: its x is 0 (it is not looked up, so nothing else
+                    // says what it is). Also on a padding ROW, whose flags are all 0.
+                    for kk in 0..k {
+                        eval.add_constraint(cols[kk].clone() * (E::F::one() - pre[4 + kk % spec.taps()].clone()));
+                    }
+                }
                 if let Some((_, d)) = skip.filter(|(_, d)| *d < 0) {
                     // ar = RNE(a / 2^s), see `SrCols`. Every constraint also holds on a padding row (a = ar = 0: the rounding of 0), where
                     // nothing is read.
@@ -1213,6 +1314,23 @@ impl Kind {
                 eval.add_constraint(not_e * (limb_sum(&b.v2) - (half_p2 - one - r)));
             }
             Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => {}
+            Kind::MaxPool { .. } => {
+                // The maximum of four inputs: see `MpCols`.
+                let one = E::F::one();
+                let o = cols[MpCols::O].clone();
+                let (mut chosen, mut picked) = (E::F::zero(), E::F::zero());
+                for i in 0..4 {
+                    let (x, s) = (cols[MpCols::X + i].clone(), cols[MpCols::S + i].clone());
+                    eval.add_constraint(s.clone() * (s.clone() - one.clone()));
+                    chosen = chosen + s.clone();
+                    picked = picked + s * (o.clone() - x.clone());
+                    // o - x_i is the value of its two limbs: not negative
+                    let d = cols[MpCols::D + 2 * i].clone() + cols[MpCols::D + 2 * i + 1].clone() * c(LIMB_BASE as u64);
+                    eval.add_constraint(d - (o.clone() - x));
+                }
+                eval.add_constraint(chosen - one);
+                eval.add_constraint(picked);
+            }
             Kind::Output { spec, eout, .. } => {
                 // The float `o * 2^-E` of an integer output `o`, as (sign, significand, biased exponent): see `OutCols`.
                 let oc = OutCols::of(spec.bits);
@@ -1510,6 +1628,7 @@ impl FrameworkEval for NetEval {
                 Src::Pre(i) => pre[i].clone(),
                 Src::Col(i) => cols[i].clone(),
                 Src::Const(v) => E::F::from(BaseField::from(v)),
+                Src::PreAdd(i, v) => pre[i].clone() + E::F::from(BaseField::from(v)),
             }
         };
         let num = |n: Num| -> E::EF {
@@ -1583,18 +1702,22 @@ pub fn public_sum(specs: &[LayerSpec], output: &[f32], input: &[f32], lookups: &
         sum += float(tag_fout(specs.len()), r / n, r % n, v);
     }
     for (l, spec) in specs.iter().enumerate() {
-        if spec.mode() != Mode::Zero {
+        // (a max pooling has no requantization, and so no accumulator that justifies an exponent)
+        if spec.mode() != Mode::Zero && !spec.is_max_pool() {
             sum -= tensor(tag_hit(l), 0, 0, BaseField::zero());
         }
     }
     for (r, &v) in input.iter().enumerate() {
-        sum -= float(0, r / specs[0].k, r % specs[0].k, v);
+        // (the input tensor: `[m, k]`, or the feature map a convolution reads)
+        let cols_in = specs[0].input_dims().1;
+        sum -= float(0, r / cols_in, r % cols_in, v);
     }
     if specs[0].kx < 127 {
         sum -= tensor(tag_fhit(0), 0, 0, BaseField::zero());
     }
     for (l, spec) in specs.iter().enumerate() {
-        if spec.kw < 127 {
+        // (nor weights)
+        if spec.kw < 127 && !spec.is_max_pool() {
             sum -= tensor(tag_fhit(l as u32 + 1), 0, 0, BaseField::zero());
         }
     }
