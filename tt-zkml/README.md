@@ -72,6 +72,12 @@ outputs are the same. What is given up: this commitment does not bind the floats
 largest weight of every tensor. The two commitments of a model have different ids, and a proof verifies against the one it was made for only. Weights per
 layer: `2^26` with the float commitment, `2^28` with the quantized one.
 
+**The products are checked at random.** The multiplications of a layer are not written into the proof's trace: every output position shows one random
+combination of its outputs against combinations of the weights that the prover states and the lookups tie to the committed weights (Freivalds' check;
+`lib/tt-zkml/docs/zk-circuits.pdf`, "The products of a layer"; `docs/audit.md`, section 36). The cost of a layer is that of its inputs, outputs and
+weights, not of their product: VGG16 on a 224 x 224 image (138 M parameters, 15.5 G multiplications) is proven in 54 s with 63 GiB and verified in
+5.5 s, with the quantized commitment, on 32 threads. `TT_ZKML_PROFILE=1` prints where the time of a proof goes.
+
 **Not hidden in the cryptographic sense.** The proof is not zero knowledge (stwo does not blind the trace). The verifier is never given the weights, but
 every proof opens the committed columns at about 64 positions and one random point; these are evaluations of fixed polynomials, so a number of proofs of
 the order of (number of weights of the largest layer) / 65 determines them. Treat the commitment as "the verifier does not need the model", not as

@@ -1,0 +1,67 @@
+//! Where the time of a proof goes: with the environment variable `TT_ZKML_PROFILE` set, the prover prints the time and the
+//! memory of its stages, and the time of building the columns of every kind of component. Nothing is measured without it.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+static STATE: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
+static PARTS: Mutex<BTreeMap<(&'static str, &'static str), (f64, u64)>> = Mutex::new(BTreeMap::new());
+
+pub fn enabled() -> bool {
+    std::env::var_os("TT_ZKML_PROFILE").is_some()
+}
+
+fn rss_gib() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok())).unwrap_or(0.0) / 1048576.0
+}
+
+/// Starts the clock of a proof.
+pub fn start() {
+    if enabled() {
+        let now = Instant::now();
+        *STATE.lock().unwrap() = Some((now, now));
+        PARTS.lock().unwrap().clear();
+    }
+}
+
+/// The stage `name` ends here.
+pub fn stage(name: &str) {
+    if !enabled() {
+        return;
+    }
+    let mut state = STATE.lock().unwrap();
+    let now = Instant::now();
+    let (start, last) = state.unwrap_or((now, now));
+    eprintln!("[profile] {:8.1} s  (+{:7.1} s)  {:6.1} GiB  {name}", (now - start).as_secs_f64(), (now - last).as_secs_f64(), rss_gib());
+    *state = Some((start, now));
+}
+
+/// Adds `since.elapsed()` to the part `(phase, kind)`, for `cells` cells.
+pub fn add(phase: &'static str, kind: &'static str, since: Option<Instant>, cells: u64) {
+    if let Some(t) = since {
+        let mut parts = PARTS.lock().unwrap();
+        let e = parts.entry((phase, kind)).or_insert((0.0, 0));
+        e.0 += t.elapsed().as_secs_f64();
+        e.1 += cells;
+    }
+}
+
+/// A clock for [`add`], if profiling is on.
+pub fn clock() -> Option<Instant> {
+    enabled().then(Instant::now)
+}
+
+/// Prints the parts of a phase, the longest first.
+pub fn report(phase: &'static str) {
+    if !enabled() {
+        return;
+    }
+    let parts = PARTS.lock().unwrap();
+    let mut rows: Vec<_> = parts.iter().filter(|((p, _), _)| *p == phase).map(|((_, k), (s, c))| (*k, *s, *c)).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (kind, s, cells) in rows {
+        eprintln!("[profile]     {phase:<22} {kind:<10} {s:8.1} s  {:9.1} M cells", cells as f64 / 1e6);
+    }
+}

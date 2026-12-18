@@ -378,7 +378,7 @@ index $t >= K$, for which the statement has no claim: nothing can be hidden ther
 `Matmul` of the next section, with a row per output element.
 
 *Cost.* $M (K + N)$ cells for the rows and $K N$ for the weights, instead of $M N (2K + 1)$. One layer of $16384 times 4096$ weights (quantized commitment): 9 s and
-6 GiB (29 s and 18 GiB with `Matmul`); VGG16 on CIFAR-10, one image, 314 M products: 13 s and 3.2 GiB with the quantized commitment, 84 s and 63 GiB with
+6 GiB (29 s and 18 GiB with `Matmul`); VGG16 on ImageNet, one image, 15.5 G products: 54 s and 63 GiB with the quantized commitment; VGG16 on CIFAR-10, 314 M products: 3.4 s and 3.2 GiB with the quantized commitment, 84 s and 63 GiB with
 the float commitment (its proof did not fit 31 GiB before). The proof grows by the claims, 16 bytes per input feature.
 
 = Component `Matmul`

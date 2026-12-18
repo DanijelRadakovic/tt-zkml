@@ -296,3 +296,65 @@ fn more_rows_than_inputs() {
         assert!(unprovable(&fitted), "40 rows, 7 unknowns: no claims fit a wrong accumulator");
     }
 }
+
+/// The prover's own check of a witness uses the same idea (`products_hold`: a random combination per output position instead
+/// of every product). It says yes for the accumulators of an execution, no for any single wrong one, and a wrong accumulator
+/// is still reported by its place and its true value.
+#[test]
+fn the_check_of_a_witness_finds_every_wrong_accumulator() {
+    let conv = ModelFile {
+        dtype: Dtype::F32,
+        layers: vec![
+            Layer::conv(6, 6, 2, 3, 4, Activation::Relu).with_padding(1).with_bias(),
+            Layer::pool2(6, 6, 4),
+            Layer::conv(3, 3, 4, 3, 4, Activation::Relu).with_padding(1),
+            Layer::flat(3, 3, 4, 5, Activation::None).with_bias(),
+        ],
+        weights: vec![floats(18 * 4, 71, -0.5, 0.5), Layer::avg_pool_weights(4), floats(36 * 4, 72, -0.5, 0.5), floats(36 * 5, 73, -0.5, 0.5)],
+        activation_bits: 7,
+        biases: vec![floats(4, 74, -0.1, 0.1), Vec::new(), Vec::new(), floats(5, 75, -0.1, 0.1)],
+    };
+    let mut skip = conv.clone();
+    skip.layers[2].skip_from = Some(1);
+    let witnesses = vec![
+        network(5, &[12, 9, 9, 4], &[Activation::Relu, Activation::Tanh, Activation::None], &[true, false, true], 81, BITS_NARROW),
+        network(2, &[7, 3], &[Activation::None], &[true], 82, BITS_WIDE),
+        NetworkWitness::simulate_model(&conv, 2, &floats(2 * 72, 83, -1.0, 1.0)).unwrap(),
+        NetworkWitness::simulate_model(&skip, 2, &floats(2 * 72, 84, -1.0, 1.0)).unwrap(),
+    ];
+    let mut decided = 0;
+    for w in &witnesses {
+        w.check().unwrap();
+        let sources: Vec<&[i32]> = std::iter::once(w.q_x0.as_slice()).chain(w.out.iter().map(|o| o.as_slice())).collect();
+        for (l, s) in w.specs.iter().enumerate() {
+            let hold = |acc: &[i32]| products_hold(&w.specs, l, w.x(l), &w.q_w[l], &w.b_q[l], &sources, acc);
+            // (a depthwise convolution is not decided at random: `false` sends the caller to the exact computation)
+            assert_eq!(hold(&w.acc[l]), s.randomized(), "layer {l}: the accumulators of the execution");
+            if !s.randomized() {
+                continue;
+            }
+            decided += 1;
+            for at in 0..w.acc[l].len() {
+                for delta in [1, -1, 1 << 20] {
+                    let mut acc = w.acc[l].clone();
+                    acc[at] += delta;
+                    assert!(!hold(&acc), "layer {l}: accumulator {at} moved by {delta}");
+                }
+            }
+            // two accumulators of a row moved against each other; a whole row; other sizes
+            let mut acc = w.acc[l].clone();
+            (acc[0], acc[1]) = (acc[0] + 5, acc[1] - 5);
+            assert!(!hold(&acc));
+            assert!(!hold(&w.acc[l][1..]));
+            // the check of the witness names the accumulator and its value
+            let mut forged = w.clone();
+            let at = w.acc[l].len() - 1;
+            forged.acc[l][at] += 3;
+            match forged.check() {
+                Err(WitnessError::Accumulator { layer, index, expected, found }) => assert_eq!((layer, index, expected, found), (l, at, w.acc[l][at], w.acc[l][at] + 3)),
+                other => panic!("layer {l}: {other:?}"),
+            }
+        }
+    }
+    assert!(decided >= 9);
+}

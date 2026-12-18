@@ -6,7 +6,11 @@
 //!
 //! Components (all [`NetEval`], they differ in [`Kind`]):
 //!
-//! * `Matmul(l)`: one row per output element `(m, n)`, columns `x_0 .. x_{K-1}, w_0 .. w_{K-1}, acc`; `acc = sum_k x_k * w_k`. The `x_k` / `w_k` are not
+//! * `Dot(l)`, `WRows(l)`, `SkipAdd(l)` (since 2026-12-19, every layer with weights but a depthwise convolution): the products of the layer by the
+//!   randomized check ([`Rand`]). A row per output POSITION with its inputs `x_t` and outputs `d_j`: `sum_t x_t u_t + beta = sum_j c_j d_j`, for
+//!   coefficients `c_j` drawn after the trace is committed and combinations `u_t = sum_j c_j w[t][j]`, `beta = sum_j c_j b_j` that the prover
+//!   claims and the lookups tie to the committed weights and biases.
+//! * `Matmul(l)` (a depthwise convolution only, since then): one row per output element `(m, n)`, columns `x_0 .. x_{K-1}, w_0 .. w_{K-1}, acc`; `acc = sum_k x_k * w_k`. The `x_k` / `w_k` are not
 //!   free: each is looked up in the tensor relation as `(tag, i, j, value)` of the committed tensor, the `acc` is produced into the relation.
 //! * `Tensor(W, l)` and `Tensor(X, 0)`: the quantized weights and input, one row per element. Each row consumes the public float `(sign, m, e')` of its
 //!   element and proves `q = round_half_even(float * 2^k)` (`m = |q| * 2^sh + r`, `|r| <= 2^(sh-1)`, ties to even, `2^sh` from the `Pow2Table`), that

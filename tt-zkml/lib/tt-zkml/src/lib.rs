@@ -10,6 +10,8 @@
 pub mod air;
 pub mod device;
 pub mod modelfile;
+#[doc(hidden)]
+pub mod profile;
 pub mod proof;
 pub mod witness;
 

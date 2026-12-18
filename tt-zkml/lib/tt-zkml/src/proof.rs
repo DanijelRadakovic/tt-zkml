@@ -569,8 +569,14 @@ pub fn prove_unchecked(witness: &NetworkWitness) -> Result<Proof, ProveError> {
 
 /// `checked = false` skips the consistency checks of the witness: for the tests that a forged witness cannot be proven or verified.
 pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proof, ProveError> {
+    use crate::profile::{report, stage};
+    crate::profile::start();
     check_lookup_budget(&layout(&witness.specs)).map_err(ProveError::Witness)?;
     let trace = build(witness, checked)?;
+    stage("trace built (columns of every component)");
+    report("trace columns");
+    report("constant columns");
+    report("counting lookups");
     let kinds = trace.components.iter().map(|c| c.kind.clone()).collect_vec();
     let max_log = max_log_size(&kinds);
     let model_log = kinds.iter().filter(|k| !k.model_ids().is_empty()).map(|k| k.log_size()).max().unwrap();
@@ -581,16 +587,19 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     let output = spec::output_floats(&witness.specs, witness.output());
     mix_statement(channel, &witness.specs, &output, &witness.x0_float);
     let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
+    stage("twiddles");
 
     // tree 0: the committed model (its root is the model commitment)
     let mut tree = scheme.tree_builder();
     tree.extend_evals(trace.components.iter().flat_map(|c| c.model_evals()).collect_vec());
     tree.commit(channel);
+    stage("tree 0 committed (model)");
 
     // tree 1: the trace
     let mut tree = scheme.tree_builder();
     tree.extend_evals(trace.components.iter().flat_map(|c| c.base_evals()).collect_vec());
     tree.commit(channel);
+    stage("tree 1 committed (trace)");
 
     // the randomized product check: the coefficients after the trace, then the claimed combinations of the weights and biases,
     // and only then the elements of the lookups that tie the claims to the trace
@@ -605,23 +614,30 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     });
     channel.mix_felts(&product_claims.iter().flatten().copied().collect_vec());
     let rand = rand.with_claims(product_claims.clone());
+    stage("claims of the product check");
 
     // tree 2: the LogUp interaction trace
     let lookups = Lookups::draw(channel);
     let (interaction, claimed_sums) = interaction_traces(&trace, &lookups, &rand);
     channel.mix_felts(&claimed_sums);
+    stage("lookup columns built");
+    report("lookup columns");
     let mut tree = scheme.tree_builder();
     tree.extend_evals(interaction);
     tree.commit(channel);
+    stage("tree 2 committed (lookup columns)");
 
     // tree 3: the constants of the statement (the verifier knows their root from the shapes)
     let mut tree = scheme.tree_builder();
-    tree.extend_evals(constants_evals(&kinds));
+    // (the columns the trace was built with: the same as `constants_evals`, which a verifier's key is made of)
+    tree.extend_evals(trace.components.iter().flat_map(|c| c.pre_evals()).collect_vec());
     tree.commit(channel);
+    stage("tree 3 committed (constants)");
 
     let comps = components(&kinds, &lookups, &rand, &claimed_sums);
     let refs = comps.iter().map(|c| c as &dyn ComponentProver<SimdBackend>).collect_vec();
     let proof = stwo_prove::<SimdBackend, Blake2sMerkleChannel>(&refs, channel, scheme).map_err(|e| ProveError::Prover(format!("{e:?}")))?;
+    stage("stwo: constraints, quotients, FRI, openings");
     let bytes = bincode::serialize(&proof).map_err(|e| ProveError::Prover(e.to_string()))?;
     Ok(Proof { specs: witness.specs.clone(), output, claimed_sums, product_claims, bytes })
 }

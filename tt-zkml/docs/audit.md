@@ -1922,10 +1922,33 @@ not once per output feature).
 | one layer 16,384 x 4096, float commitment | 321 s, 261 GiB | 284 s, 259 GiB (the quantization of the weights is the cost) |
 | VGG11, CIFAR-10 size, one image (153 M products), float / quantized | did not fit 31 GiB | 56 s, 43 GiB / 7.5 s, 1.9 GiB (46 MiB) |
 | VGG16, CIFAR-10 size, one image (314 M products), float / quantized | did not fit 31 GiB | 84 s, 63 GiB / 13 s, 3.2 GiB (71 MiB) |
-| VGG16, ImageNet size, one image (138 M parameters, 15.5 G products), quantized | out of reach | 554 s, 63.5 GiB, 145 MiB; verified in 5.5 s |
+| VGG16, ImageNet size, one image (138 M parameters, 15.5 G products), quantized | out of reach | 54 s, 63 GiB, 145 MiB; verified in 5.5 s (554 s before the two changes below) |
 
-(Random weights of the right shapes; the forward pass is the CPU simulation of the device. Of the 554 s most is the prover's own
-check of the witness, a single-threaded re-execution of the network: see the profile below the table when it is recorded.)
+(Random weights of the right shapes; the forward pass is the CPU simulation of the device, 461 s on one thread for VGG16 on
+ImageNet. The VGG rows of CIFAR-10 size are from before the two changes below; with them VGG16 takes 3.4 s.)
+
+**Where the time went, and two changes to the prover's own work** (`TT_ZKML_PROFILE=1` prints the stages of a proof and the
+time per kind of component: `profile.rs`). The first proof of VGG16 on ImageNet took 554 s, of which 461 s were the prover's
+check of the witness: an exact re-execution of every product on one thread. Two changes, neither of which a verifier sees:
+
+* `witness::products_hold`: the check of the accumulators of a layer is the same randomized check, over the integers modulo
+  `2^61 - 1` with coefficients of the process, on all cores; only a layer that fails it (or a depthwise convolution) is
+  computed again exactly, which names the wrong accumulator as before. An accumulator that is wrong and passes (about `2^-61`)
+  gives a proof that cannot be made, not a wrong proof. 461 s -> 1.8 s.
+* The columns of the components (trace, constants, the counts of the lookups, the lookup columns) are built in parallel, a
+  component per task, and the tree of the constants takes the columns already built. 49 s -> 11 s.
+
+| stage (VGG16, ImageNet size) | before | after |
+|---|---|---|
+| check of the witness | 461.2 s | 1.8 s |
+| trace and constant columns, counting | 18.9 s | 4.2 s |
+| lookup columns | 30.4 s | 7.0 s |
+| the four trees committed | 23.9 s | 20.2 s |
+| stwo: constraints, quotients, FRI, openings | 21.0 s | 20.3 s |
+| total | 556 s | 54 s |
+
+The requantization, with a row per output element, is now the largest component (567 M trace cells and 1062 M cells of lookup
+columns of 1.6 G and 1.75 G).
 A standalone prototype of the two designs with the same surroundings is `benchmarks/randomized_matmul`.
 
 **Tests.**
@@ -1942,7 +1965,10 @@ A standalone prototype of the two designs with the same surroundings is `benchma
 * Mutations: without the tie of the claims to the weights (the fraction and its public term), without the constraint of the
   row, without the tie of `beta`: each makes a test fail. NOT caught by a test: the factor `real` in the fraction of a bias row
   (a padding row of the bias has `q = 0` by its own constraints; the factor is a second guard).
-* The whole suite: 26 programs, no failure; the device differential suite as before (694 runs, 657 proved and verified, 37 refused).
+* `r21_randomized.rs`, `the_check_of_a_witness_finds_every_wrong_accumulator`: every accumulator of four networks moved by 1,
+  -1 and 2^20 is found by `products_hold`, and `check` names it.
+* The whole suite (with the two changes above): 26 programs, no failure; the device differential suite as before (694 runs,
+  657 proved and verified, 37 refused).
 
 **Not done.** The same check for a depthwise convolution. The components with a row per output element that remain
 (requantization, `SkipAdd`, the quantization of a large input) are not packed. A check that the transcript binds the claims

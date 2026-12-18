@@ -1,6 +1,7 @@
 //! The trace generation: the CPU turns the witness (int8 tensors and int32 accumulators) into M31 columns, and builds the LogUp interaction columns.
 
 use itertools::Itertools;
+use rayon::prelude::*;
 use stwo::core::ColumnVec;
 use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::SecureField;
@@ -633,37 +634,9 @@ impl BuiltComponent {
     }
 }
 
-/// Builds the columns of every component. With `checked` the witness must be consistent (see [`NetworkWitness::check`]); without, values outside the
-/// ranges are written as they are (tests of the verifier use that to forge proofs).
-pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessError> {
-    if checked {
-        w.check()?;
-    }
-    let kinds = layout(&w.specs);
-    let starts = super::kind::range_starts(&kinds);
-    let groups = kinds.iter().find_map(|k| if let Kind::Table { groups } = k { Some(*groups) } else { None }).expect("a layout has the range table");
-    let mut components = Vec::with_capacity(kinds.len());
-    // (per copy of the range table: how often each of its values is looked up)
-    let mut mult = vec![0u32; groups as usize * TABLE_ROWS];
-    let mut pow2_mult = vec![0u32; POW2_ROWS];
-    // per activation table (its id): how often each of its rows is looked up
-    // (the tables are the last components of the layout: their counters exist before the rows that use them are counted)
-    // (with the length of one of its tables: 255, or 2047 for 10-bit activations)
-    let mut act_mult: std::collections::BTreeMap<u32, (usize, Vec<u32>)> = kinds
-        .iter()
-        .filter_map(|k| if let Kind::ActTable { aid, act, bits } = k { Some((*aid, (table_len(*bits), vec![0u32; act.n_tables_bits(*bits) * table_len(*bits)]))) } else { None })
-        .collect();
-    let mut act_tables = Vec::new();
-    for (kind, range_start) in kinds.into_iter().zip(starts) {
-        if matches!(kind, Kind::ActTable { .. }) {
-            act_tables.push(kind);
-            continue;
-        }
-        if kind.is_table() {
-            continue;
-        }
-        let rows = 1usize << kind.log_size();
-        let base: Vec<BaseColumn> = match &kind {
+/// The trace columns of one component (not a table) from the witness.
+fn base_columns(w: &NetworkWitness, kind: &Kind, rows: usize, checked: bool) -> Result<Vec<BaseColumn>, WitnessError> {
+    Ok(match kind {
             Kind::Matmul { layer, spec, skip } => {
                 let (k, n) = (spec.k, spec.n);
                 let (qx, qw, acc) = (w.x(*layer), &w.q_w[*layer], &w.acc[*layer]);
@@ -885,19 +858,88 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
             }
             Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
             Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => unreachable!(),
-        };
-        let base = hooked(&kind, base);
-        let model = match &kind {
-            Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
-            Kind::Tensor { layer, which: Which::W, .. } => model_columns(&w.w_float[*layer], rows),
-            Kind::Bias { layer, .. } => model_columns(&w.b_float[*layer], rows),
-            _ => Vec::new(),
-        };
-        let mut built = BuiltComponent::new(kind, base, model);
-        built.range_start = range_start;
-        count_range_uses(&built, &mut mult, &mut pow2_mult, &mut act_mult);
-        components.push(built);
+            })
+}
+
+/// Builds the columns of every component. With `checked` the witness must be consistent (see [`NetworkWitness::check`]); without, values outside the
+/// ranges are written as they are (tests of the verifier use that to forge proofs).
+pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessError> {
+    if checked {
+        w.check()?;
     }
+    crate::profile::stage("witness checked");
+    let kinds = layout(&w.specs);
+    let starts = super::kind::range_starts(&kinds);
+    let groups = kinds.iter().find_map(|k| if let Kind::Table { groups } = k { Some(*groups) } else { None }).expect("a layout has the range table");
+    let mut components = Vec::with_capacity(kinds.len());
+    // (per copy of the range table: how often each of its values is looked up)
+    let mut mult = vec![0u32; groups as usize * TABLE_ROWS];
+    let mut pow2_mult = vec![0u32; POW2_ROWS];
+    // per activation table (its id): how often each of its rows is looked up
+    // (the tables are the last components of the layout: their counters exist before the rows that use them are counted)
+    // (with the length of one of its tables: 255, or 2047 for 10-bit activations)
+    let mut act_mult: std::collections::BTreeMap<u32, (usize, Vec<u32>)> = kinds
+        .iter()
+        .filter_map(|k| if let Kind::ActTable { aid, act, bits } = k { Some((*aid, (table_len(*bits), vec![0u32; act.n_tables_bits(*bits) * table_len(*bits)]))) } else { None })
+        .collect();
+    let mut act_tables = Vec::new();
+    // The columns of the components are built in parallel (a component is one task); the hook of the tests and the order of
+    // the components are those of a sequential build.
+    let mut work = Vec::new();
+    for (kind, range_start) in kinds.into_iter().zip(starts) {
+        if matches!(kind, Kind::ActTable { .. }) {
+            act_tables.push(kind);
+            continue;
+        }
+        if kind.is_table() {
+            continue;
+        }
+        work.push((kind, range_start));
+    }
+    type Columns = (Vec<BaseColumn>, Vec<BaseColumn>, Vec<BaseColumn>);
+    let built: Vec<Result<Columns, WitnessError>> = work
+        .par_iter()
+        .map(|(kind, _)| {
+            let rows = 1usize << kind.log_size();
+            let clock = crate::profile::clock();
+            let base = base_columns(w, kind, rows, checked)?;
+            crate::profile::add("trace columns", kind.name(), clock, (base.len() as u64) << kind.log_size());
+            let clock = crate::profile::clock();
+            let model = match kind {
+                Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
+                Kind::Tensor { layer, which: Which::W, .. } => model_columns(&w.w_float[*layer], rows),
+                Kind::Bias { layer, .. } => model_columns(&w.b_float[*layer], rows),
+                _ => Vec::new(),
+            };
+            let pre: Vec<BaseColumn> = kind.pre_cols().into_iter().map(|p| column(rows, p.values.into_iter().map(BaseField::from))).collect();
+            crate::profile::add("constant columns", kind.name(), clock, (pre.len() as u64) << kind.log_size());
+            Ok((base, model, pre))
+        })
+        .collect();
+    for ((kind, range_start), columns) in work.into_iter().zip(built) {
+        let (base, model, pre) = columns?;
+        let base = hooked(&kind, base);
+        components.push(BuiltComponent { kind, pre, base, model, range_start });
+    }
+    // how often each table value is looked up: counted per component, in parallel, and added up
+    let clock = crate::profile::clock();
+    let zero_act: std::collections::BTreeMap<u32, (usize, Vec<u32>)> = act_mult.iter().map(|(k, (len, v))| (*k, (*len, vec![0u32; v.len()]))).collect();
+    let counts: Vec<_> = components
+        .par_iter()
+        .map(|c| {
+            let (mut m, mut p, mut a) = (vec![0u32; mult.len()], vec![0u32; POW2_ROWS], zero_act.clone());
+            count_range_uses(c, &mut m, &mut p, &mut a);
+            (m, p, a)
+        })
+        .collect();
+    for (m, p, a) in counts {
+        mult.iter_mut().zip(&m).for_each(|(t, v)| *t += v);
+        pow2_mult.iter_mut().zip(&p).for_each(|(t, v)| *t += v);
+        for (aid, (_, v)) in a {
+            act_mult.get_mut(&aid).expect("the tables of the layout").1.iter_mut().zip(&v).for_each(|(t, x)| *t += x);
+        }
+    }
+    crate::profile::add("counting lookups", "all", clock, 0);
     // The table: its multiplicity column (the value 254 occurs in two rows; all its uses are booked on the first).
     let table_kind = Kind::Table { groups };
     // (row g * 256 + v; the value 254 of every copy is in two rows, booked on the first)
@@ -1041,9 +1083,9 @@ pub fn product_claims(t: &NetworkTrace, specs: &[LayerSpec], rand: &super::kind:
 
 /// The LogUp interaction columns of every component and their claimed sums, in the order of the components.
 pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups, rand: &super::kind::Rand) -> (Vec<Eval>, Vec<SecureField>) {
-    let mut all = Vec::new();
-    let mut sums = Vec::new();
-    for c in &t.components {
+    // (a component is one task)
+    let parts: Vec<(Vec<Eval>, SecureField)> = t.components.par_iter().map(|c| {
+        let clock = crate::profile::clock();
         let log_size = c.kind.log_size();
         let uses = c.kind.uses();
         // the copy of the range table of every range lookup (its slot: its number among the range lookups of a row)
@@ -1117,6 +1159,12 @@ pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups, rand: &super::kin
             col.finalize_col();
         }
         let (trace, sum) = logup.finalize_last();
+        crate::profile::add("lookup columns", c.kind.name(), clock, (trace.len() as u64) << log_size);
+        (trace, sum)
+    }).collect();
+    let mut all = Vec::new();
+    let mut sums = Vec::new();
+    for (trace, sum) in parts {
         all.extend(trace);
         sums.push(sum);
     }

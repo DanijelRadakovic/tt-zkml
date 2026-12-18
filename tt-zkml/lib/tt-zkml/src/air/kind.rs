@@ -1099,6 +1099,25 @@ impl Kind {
         QCols::with(kexp, matches!(self, Kind::Tensor { which: Which::X, spec, .. } if spec.wide()))
     }
 
+    /// The name of the kind of component (for the profile of a proof).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Matmul { .. } => "Matmul",
+            Kind::Dot { .. } => "Dot",
+            Kind::WRows { .. } => "WRows",
+            Kind::SkipAdd { .. } => "SkipAdd",
+            Kind::Tensor { which: Which::X, .. } => "Tensor X",
+            Kind::Tensor { which: Which::W, .. } => "Tensor W",
+            Kind::QWeights { .. } => "QWeights",
+            Kind::Bias { .. } => "Bias",
+            Kind::Requant { .. } => "Requant",
+            Kind::Softmax { .. } => "Softmax",
+            Kind::Output { .. } => "Output",
+            Kind::MaxPool { .. } => "MaxPool",
+            Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => "tables",
+        }
+    }
+
     pub fn log_size(&self) -> u32 {
         match self {
             Kind::Matmul { spec, .. } | Kind::SkipAdd { spec, .. } => log_rows(spec.matmul_rows()),

@@ -95,6 +95,58 @@ pub struct NetworkWitness {
     pub b_q: Vec<Vec<i32>>,
 }
 
+/// Whether `acc` is the accumulator of layer `l` ([`accumulate`]), by a randomized check (Freivalds): with random `r_j` modulo
+/// the prime `2^61 - 1`, `sum_j r_j acc[m][j] = sum_t x[m][t] u_t + sum_j r_j (b_j + skip[m][j])` for every output position
+/// `m`, where `u_t = sum_j r_j w[t][j]`. It costs `m (k + n) + k n` multiplications instead of `m k n`, on all cores.
+///
+/// `true`: every accumulator is right, up to an error of about `2^-61` per position (then the proof of the witness fails:
+/// this is the prover's own check, a verifier never relies on it). `false`: some accumulator is wrong, OR the layer is not
+/// one this function decides (a depthwise convolution, sizes that do not match): the caller computes the layer exactly.
+pub fn products_hold(specs: &[LayerSpec], l: usize, x: &[i32], q_w: &[i32], b_q: &[i32], sources: &[&[i32]], acc: &[i32]) -> bool {
+    use rayon::prelude::*;
+    use std::hash::{BuildHasher, Hasher};
+    const P: i128 = (1 << 61) - 1;
+    let s = &specs[l];
+    let (m, k, n) = (s.m, s.k, s.n);
+    if !s.randomized() || q_w.len() != k * n || acc.len() != m * n || (s.bias && b_q.len() != n) {
+        return false;
+    }
+    // (a seed of the process: the errors this check is for do not depend on it)
+    let seed = std::collections::hash_map::RandomState::new();
+    let r: Vec<i128> = (0..n)
+        .map(|j| {
+            let mut h = seed.build_hasher();
+            h.write_usize(j);
+            (h.finish() % P as u64) as i128
+        })
+        .collect();
+    let u: Vec<i128> = (0..k).into_par_iter().map(|t| (0..n).map(|j| r[j] * q_w[t * n + j] as i128).sum::<i128>().rem_euclid(P)).collect();
+    let bias: i128 = if s.bias { (0..n).map(|j| r[j] * b_q[j] as i128).sum::<i128>().rem_euclid(P) } else { 0 };
+    // the skip connection, as `accumulate` adds it
+    let skip = match (s.skip_from, spec::skip_shift(specs, l)) {
+        (Some(from), Some(d)) => usize::try_from(from + 1).ok().and_then(|i| sources.get(i)).filter(|src| src.len() == acc.len()).map(|src| (*src, d.clamp(-spec::MAX_SKIP_ROUND, spec::MAX_SKIP_SHIFT))),
+        _ => None,
+    };
+    let dense = s.geo == spec::Geo::Dense;
+    (0..m).into_par_iter().all(|mi| {
+        let mut lhs: i128 = bias;
+        for t in 0..k {
+            let xv = if dense { x.get(mi * k + t) } else { x.get(s.read_index(mi, 0, t)) }.copied().unwrap_or(0);
+            lhs += xv as i128 * u[t];
+        }
+        let mut rhs: i128 = 0;
+        for j in 0..n {
+            let e = mi * n + j;
+            rhs += r[j] * acc[e] as i128;
+            if let Some((src, d)) = skip {
+                let v = src[e];
+                lhs += r[j] * if d < 0 { spec::skip_round(v, (-d) as u32) as i128 } else { (v as i128) << d };
+            }
+        }
+        (lhs - rhs).rem_euclid(P) == 0
+    })
+}
+
 /// The accumulator of layer `l`: `q_x @ q_w`, plus the bias of every column, plus the activations of the skip connection shifted to the
 /// accumulator's exponent (`sources[s + 1]` is the output of layer `s`, `sources[0]` the input of the network). Wraps instead of
 /// panicking on forged values.
@@ -606,9 +658,14 @@ impl NetworkWitness {
                 return Err(WitnessError::Quantization { what: format!("b_q[{l}]"), index, expected: want_b[index], found: self.b_q[l][index] });
             }
             let sources: Vec<&[i32]> = std::iter::once(self.q_x0.as_slice()).chain(self.out.iter().map(|o| o.as_slice())).collect();
-            let expected = accumulate(&self.specs, l, self.x(l), &self.q_w[l], &self.b_q[l], &sources);
-            if let Some(index) = expected.iter().zip(&self.acc[l]).position(|(e, a)| e != a) {
-                return Err(WitnessError::Accumulator { layer: l, index, expected: expected[index], found: self.acc[l][index] });
+            // acc = x @ w + b + the skip connection. Checked at random first (`products_hold`: the cost of the layer's inputs and
+            // outputs, not of its products); only a layer that fails it, or has no such check, is computed again, which also says
+            // which accumulator is wrong.
+            if !products_hold(&self.specs, l, self.x(l), &self.q_w[l], &self.b_q[l], &sources, &self.acc[l]) {
+                let expected = accumulate(&self.specs, l, self.x(l), &self.q_w[l], &self.b_q[l], &sources);
+                if let Some(index) = expected.iter().zip(&self.acc[l]).position(|(e, a)| e != a) {
+                    return Err(WitnessError::Accumulator { layer: l, index, expected: expected[index], found: self.acc[l][index] });
+                }
             }
             // out = the activation of requant(relu?(acc)) at the exponent of the layer: the value itself, its table entry, or the softmax of its row
             let requantized: Vec<i32> = self.acc[l].iter().map(|&a| activate(a, s)).collect();
