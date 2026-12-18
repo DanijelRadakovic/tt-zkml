@@ -402,6 +402,13 @@ fn c1_a_shift_in_range_has_its_requantization() {
         net.x[3] = top;
         net.w[0].iter_mut().for_each(|v| *v = (v.abs() * 100.0).max(1.0) * 2f32.powi(-kw));
         net.w[0][0] = 100.0 * 2f32.powi(-kw);
+        if bits == BITS_WIDE && kw == 20 {
+            // 10 bits, d = 20: not a statement since 2026-12-18, whatever the added values are (until then the run with a source at
+            // 0.9 was proven and the one at full scale refused; in between, a wrapped accumulator had a proof: tests/r18_inputs.rs)
+            let e = net.witness(Dtype::F32, bits).err().expect("the shift 20 of a 10-bit skip connection runs").to_string();
+            assert!(e.contains("at most 19"), "{e} (source {top})");
+            continue;
+        }
         let w = net.witness(Dtype::F32, bits).unwrap();
         let d = skip_shift(&w.specs, 0).unwrap();
         assert_eq!(d, kw as i64);

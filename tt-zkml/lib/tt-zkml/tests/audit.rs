@@ -476,16 +476,39 @@ fn g3_malformed_proofs_are_rejected_without_panicking() {
     }
 }
 
-/// G4: LogUp proves equality of counts modulo p only; a statement with p or more range lookups is refused.
+/// G4: LogUp proves equality of counts modulo p only. Until 2026-12-18 a statement with p or more range lookups was refused (one
+/// range table for all of them); since then the lookups are spread over copies of the table, none of which is used p times, and
+/// such a statement is one.
 #[test]
 fn g4_statements_with_too_many_range_lookups_are_refused() {
-    use tt_zkml::air::{check_lookup_budget, layout, range_lookups};
-    let spec = |relu| LayerSpec { m: 2048, k: 1024, n: 1024, act: Activation::from(relu), ko: -18, kw: 7, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
+    use tt_zkml::air::{check_lookup_budget, layout, range_lookups, Kind};
+    let spec = |relu| LayerSpec { m: 2048, k: 1024, n: 1024, act: Activation::from(relu), ko: -18, kw: 7, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
     let big: Vec<LayerSpec> = (0..64).map(|l| spec(l % 2 == 0)).collect();
     validate(&big).unwrap(); // every limit of a single layer is respected
-    assert!(range_lookups(&layout(&big)) >= (1u128 << 31) - 1);
-    assert!(check_lookup_budget(&layout(&big)).is_err());
-    let small = vec![LayerSpec { m: 32, k: 64, n: 32, act: Activation::Relu, ko: -12, kw: 7, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() }];
+    let kinds = layout(&big);
+    assert!(range_lookups(&kinds) >= (1u128 << 31) - 1);
+    let groups = kinds.iter().find_map(|k| if let Kind::Table { groups } = k { Some(*groups) } else { Option::None }).unwrap();
+    assert!(groups >= 2, "more than 2^31 range lookups have one copy of the table");
+    check_lookup_budget(&kinds).unwrap();
+    // every copy is used less than p times (2^30 and the rows of one component at most)
+    let starts = tt_zkml::air::kind::range_starts(&kinds);
+    let mut per_copy = vec![0u64; groups as usize];
+    for (k, start) in kinds.iter().zip(&starts) {
+        if matches!(k, Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. }) {
+            continue;
+        }
+        let slots = tt_zkml::air::range_lookups(std::slice::from_ref(k)) >> k.log_size();
+        for s in 0..slots as u64 {
+            per_copy[((start + (s << k.log_size())) >> 30) as usize] += 1u64 << k.log_size();
+        }
+    }
+    assert!(per_copy.iter().all(|&n| n > 0 && n < (1 << 30) + (1 << 28)), "{per_copy:?}");
+    assert_eq!(per_copy.iter().map(|&n| n as u128).sum::<u128>(), range_lookups(&kinds));
+    // a statement with a table of fewer copies than its lookups use is refused
+    let mut fewer = kinds.clone();
+    fewer.iter_mut().for_each(|k| if let Kind::Table { groups } = k { *groups -= 1 });
+    assert!(check_lookup_budget(&fewer).is_err());
+    let small = vec![LayerSpec { m: 32, k: 64, n: 32, act: Activation::Relu, ko: -12, kw: 7, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false }];
     assert!(check_lookup_budget(&layout(&small)).is_ok());
 }
 

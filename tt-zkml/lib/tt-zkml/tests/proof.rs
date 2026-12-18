@@ -324,8 +324,10 @@ fn main() {
             let (_, proof) = honest_proof_of(&device, &net, false);
             assert_eq!((tt_zkml::air::spec::skip_shift(&proof.specs, 1), proof.specs[1].ko), (Some(20), -21));
         } else {
-            let e = forward(&net).expect_err("a requantization shift above the largest ran without a message").to_string();
-            assert!(e.contains("requantization shift"), "{e}");
+            // (since 2026-12-18 the shift 20 of a skip connection is itself refused with 10 bits: its accumulators can pass what
+            // the field of the proofs tells apart from negative numbers. The host says so before it looks at the requantization.)
+            let e = forward(&net).expect_err("a 10-bit skip connection with the shift 20 ran without a message").to_string();
+            assert!(e.contains("skip connection") && e.contains("at most 19"), "{e}");
         }
         println!("a skip from an all-zero source, and a requantization shift above the largest, {bits} bits: ok");
     }

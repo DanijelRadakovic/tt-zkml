@@ -463,11 +463,11 @@ void Model::finish_into(Run run, TraceDest& dest) const {
         if (layers_[l].skip_from != no_skip) {
             const int64_t d = e_acc - out_e.at(layers_[l].skip_from + 1);
             // (a negative difference is supported: the added values are then finer than the accumulator and are rounded to it)
-            if (!zero_out.at(layers_[l].skip_from + 1) && d > zkml::network::max_skip_shift) {
+            if (!zero_out.at(layers_[l].skip_from + 1) && d > zkml::network::max_skip_shift_of(activation_bits_)) {
                 throw std::runtime_error(
                     "forward: the skip connection of layer " + std::to_string(l) + " is not supported for this input: the added values have the exponent " +
                     std::to_string(out_e.at(layers_[l].skip_from + 1)) + ", the accumulator " + std::to_string(e_acc) + " (the difference must be at most " +
-                    std::to_string(zkml::network::max_skip_shift) + ")");
+                    std::to_string(zkml::network::max_skip_shift_of(activation_bits_)) + ")");
             }
         }
         // The requantization: its right shift has a largest value in the proofs. (Without this check the run came back without a word and

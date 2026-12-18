@@ -382,7 +382,7 @@ impl<'d> Cnn<'d> {
             if ko >= 41 {
                 return Err(invalid(format!("layer {l}: all its accumulators are zero: not supported in a model with convolutions on the device")));
             }
-            let spec = LayerSpec { m: rows, k, n, act: layer.activation, ko, kw: 0, kx: 0, bits: 7, bias: layer.bias, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo };
+            let spec = LayerSpec { m: rows, k, n, act: layer.activation, ko, kw: 0, kx: 0, bits: 7, bias: layer.bias, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo, wq: false };
             let out: Vec<i32> = acc.iter().map(|&a| activate(a, &spec)).collect();
             if exponent.is_none() {
                 scaler_x = 2f32.powi(kx);

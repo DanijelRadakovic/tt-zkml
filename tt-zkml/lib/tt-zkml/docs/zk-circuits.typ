@@ -198,6 +198,44 @@ changed weight is rejected with "the proof is not about the committed model".
   cheating committer could commit a small tensor that is not periodic, i.e. several triples per element. By the argument of the audit (not demonstrated) the LogUp sum,
   which is periodic, forces all of them to the same $q$ and $k_w$, so the quantized weights and the output are still unique.
 
+== The second commitment: the quantized weights <qweights>
+
+The quantization of a weight (the next section) is 37 trace columns and 26 range lookups per weight, and it is repeated in every proof although the weights
+never change: for a large layer it is nearly all of the memory of a proof. A model therefore has a *second* commitment, `ModelCommitment::new_quantized`
+(`tt-zkml commit --quantized-weights`), in which the quantization is done once, by the committer:
+
+- the tree holds, for every weight, the integer $q = "RNE"(w dot 2^(k_w))$ in $[-127, 127]$ (negative values as $p - |q|$) instead of the triple $(S, M, E)$;
+- the commitment states the exponent $k_w$ of every weight tensor (`weight_exponents`, hashed into `id()`);
+- the biases are committed as floats, as before.
+
+A statement says which commitment it is about (the flag `wq` of its layers, the same in all of them, mixed into the transcript), and the verifier refuses a
+statement whose flag or whose $k_w$ is not the commitment's. For such a statement the weights of layer $l$ are the component `QWeights` in place of `Tensor`:
+
+#ctable((auto, 1fr),
+  [Rule], [Meaning],
+  [Q1], [$q_p - Q_p = 0$ for every slot $p$ of the row: the trace repeats the committed integer (tree 0).],
+  [Q2], [range lookup of $q_p + 127$: $-127 <= q_p <= 127$. The committer is not trusted for the range: a committed 128 has no proof.],
+  [Q3], [yield $("tag"_w, 0, "idx" + p, q_p)$ with multiplicity $m$ (the matmul rows that read the weight). The place of weight $(i, j)$ is $i dot n + j$; the matmul row of
+    output column $j$ reads feature $i$ at the place $j + i dot n$ (its column index plus a constant).],
+)
+
+*Rows.* A row holds `slots` weights: 1 for a tensor of up to $2^(16)$ weights, then the power of two that keeps the component at $2^(16)$ rows, at most 1024
+(`qweight_slots`). Weight $r$ is in row $floor(r slash "slots")$, slot $r mod "slots"$; the constant `idx` of a row is the place of its first weight. The reason is
+memory: the cells are the same, but the hash trees and the FRI layers of a proof follow the *rows* of its tallest component (with a weight per row, 67 million weights
+still needed 156 GiB; with 1024 per row, 18 GiB). The last row with weights may be partly empty: its missing slots hold 0 and use a second multiplicity
+constant that is 0 in that row.
+
+*What changes in meaning.* The exponent $k_w$ is not derived in the proof (there is no float it would be the scaler of, and no "largest float" term in the public
+sum): it is part of the commitment. The quantized commitment binds the integer model the device executes; it does not bind the floats the integers were
+rounded from, and it shows $k_w$, the power of two above the largest weight of every tensor. Both commitments of a model give the same outputs.
+
+#ctable((auto, auto, auto, auto),
+  [one layer, batch 1], [weights], [float commitment], [quantized commitment],
+  [$16384 times 4096$], [$2^(26)$], [321 s, 261 GiB], [29 s, 18 GiB],
+  [$25088 times 4096$ (VGG16, first fully connected layer)], [$2^(26.6)$], [refused (size)], [51 s, 31 GiB],
+  [$32768 times 8192$], [$2^(28)$], [refused], [118 s, 67 GiB],
+)
+
 = Component `Tensor`: quantizing a float
 
 One component for the input $X$ (layer 0) and one for every weight matrix $W_l$. For the tensor $t$ with scaler exponent $k$, row $r$ is element $(i, j)$ with
@@ -315,7 +353,10 @@ One row per output element $(m, n)$ of $[M, K] dot [K, N]$; row index $m N + n$.
 
 The tuples contain the *position* $(m, k)$ or $(k, n)$, and the tensor yields each element exactly $N$ (resp. $M$) times, so a row cannot read another value than the
 committed element: the used multiset must equal the yielded one, and a different value at $(m, k)$ in any of the $N$ rows breaks the balance.
-Since $|x_k|, |w_k| <= 127$ and $K <= 8192$, $|a| <= 127^2 dot 8192 < 2^(28) < p$: the dot product is exact in $FF_p$.
+Since $|x_k|, |w_k| <= 127$ and $K <= 32768$, the dot product is at most $127^2 dot 32768 = 528,515,072 < 2^(29)$. The accumulator $a$ is the value the
+requantization reads, which bounds it by $127 dot 2^(22)$ (@ranges). With a bias below $2^(23)$ the three together stay below $p$
+($528,515,072 + 8,388,608 + 532,676,608 < 2^(31) - 1$), so an $a$ that satisfies M1 in $FF_p$ is the dot product as an integer. (A layer with a skip
+connection has at most 8192 inputs: the added activations take up to $1023 dot 2^(20)$ of that room.)
 
 *Example.* $X = mat(1, 2; 3, -1)$, $W = mat(2, 0; -1, 3)$, so $A = X W = mat(0, 6; 7, -3)$ ($M = K = N = 2$). The four data rows (the other 12 rows of the 16-row trace are padding with $"real" = 0$):
 
@@ -659,8 +700,16 @@ the honest row: only the honest row satisfies O1-O8.
 
 = Tables
 
-*Range table* (component `Table`, preprocessed $v_i = min(i, 254)$ for $i = 0 dots 255$; trace: $mu_i$): yields `Range`$(v_i)$ with multiplicity $-mu_i$. All uses of `Range` in the whole
-network must be matched, so every checked value is in $[0, 254]$ (the table has $254$ twice so that it has 256 rows; the prover books the uses of $254$ on the first row).
+*Range table* (component `Table`, preprocessed $(g_i, v_i)$ with $v_i = min(i mod 256, 254)$ and $g_i = floor(i slash 256)$, for $G$ *copies* of the values $0 dots 254$; trace: $mu_i$): yields
+`Range`$(g_i, v_i)$ with multiplicity $-mu_i$. All uses of `Range` in the whole network must be matched, so every checked value is in $[0, 254]$ (a copy has $254$ twice so that it has
+256 rows; the prover books the uses of $254$ on the first).
+
+*Why copies.* LogUp proves that the uses of a tuple and its yields are equal _modulo $p$_. A value outside the table that could be used $p$ times would cancel, so no tuple may
+be used $p$ times. With one table that bounded the range lookups of a whole statement by $p$ (about 82 million weights, at 26 range lookups each). A range lookup therefore names
+a copy: the lookups of a statement are counted in the order of its components and, within a component, of the lookups of a row; a lookup with $c$ lookups in front of it uses the
+copy $floor(c slash 2^(30))$. The number $c$ is a constant of the statement (it follows from the shapes), so the copy is a constant in the tuple, `Range`$(g, v)$, not a column. A copy
+then has fewer than $2^(30)$ uses plus those of one column of one component (at most $2^(28)$ rows): below $p$. A statement of fewer than $2^(30)$ range lookups has one copy,
+$G = 1$. (`r19_range.rs` runs small networks with copies of $2^(10)$ lookups: a use that is booked on another copy than the one its lookup names does not verify.)
 
 *Power-of-two table* (component `Pow2Table`, 32 rows: $s_i = min(i + 1, 25)$, $p_(2,i) = 2^(s_i)$; trace: $mu_i$): yields `Pow2`$(s_i, p_(2,i))$ with $-mu_i$. It fixes the pair
 $("sh", p_2)$ of every quantized float: $p_2$ is exactly $2^("sh")$ and $1 <= "sh" <= 25$.
@@ -692,17 +741,17 @@ The verifier's work is proportional to the input and the output, not to the mode
 + $sum_c "claimed"_c + P = 0$ (it is bound to the per-row LogUp constraints by the framework, and must vanish for each relation: they have independent random elements);
 + the stwo verification (composition polynomial at the out-of-domain point, FRI, proof of work) succeeds with the verifier's parameters: blowup 4, 118 queries, 16 bits of proof of work.
 
-= Supported ranges and the integer bounds that prevent wrap-around
+= Supported ranges and the integer bounds that prevent wrap-around <ranges>
 
 Statements outside these ranges are refused by prover and verifier (never unsound):
-$k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 8192$; right shift $s <= 22$ (a layer without a bias and a skip connection needs at most 20; with them, which this document does not describe, the accumulator is $b_q + a_s dot 2^d + x dot w$ with $|b_q| < 2^(23)$ and $d <= 20$, and needs up to 22); at most 1024 layers (the depth the device runs); every tensor at most $2^(24)$ elements;
+$k_x, k_w in [-122, 127]$ (every finite f32) with a quantization shift of at least 1 for every non-zero float; $K <= 32768$ (8192 for a layer with a skip connection; 2048 with 10-bit activations); right shift $s <= 22$ (a layer without a bias and a skip connection needs at most 20; with them, which this document does not describe, the accumulator is $b_q + a_s dot 2^d + x dot w$ with $|b_q| < 2^(23)$ and $d <= 20$, and needs up to 22); at most 1024 layers (the depth the device runs); every tensor at most $2^(24)$ elements;
 a tensor of only tiny non-zero floats (scaler capped at 127) is not supported; the slope of a leaky ReLU is in $[0, 1]$; a softmax layer has at most 1024 features; the total number of range and
 activation lookups of all components (rows times lookups per row, padding included) must be below $p$.
 
 #ctable((auto, auto, 1fr),
   [Quantity], [Bound], [Why it is below $p = 2^31 - 1$ (no wrap-around)],
   [$x$, $w$, $o$], [$[-127, 127]$], [range checked],
-  [$a$], [$|a| <= 127^2 dot 8192 < 2^(28)$; with a bias and a skip connection $<= 127 dot 2^(22) < 2^(29)$], [$K <= 8192$; the bound of the requantization (R11, R12, R11b)],
+  [$a$], [$|a| <= 127^2 dot 32768 < 2^(29)$ for a plain layer; with a bias and a skip connection (then $K <= 8192$) $<= 127 dot 2^(22) < 2^(29)$], [$K <= 32768$; the bound of the requantization (R11, R12, R11b)],
   [$m$], [$< 2^(24)$ (input), $< 2^(29)$ (weights)], [input: pinned to the public float by the `Float` lookup; weights: the committed value, limb checked (T0c)],
   [$q_a p_2$], [$<= 127 dot 2^(24) = 2.13 dot 10^9$], [$"sh" <= 24$ unless $c = 1$, where $q_a = 0$],
   [$o dot 2^s$, $s <= 22$], [$<= 127 dot 2^(22)$], [$o$ is range checked],

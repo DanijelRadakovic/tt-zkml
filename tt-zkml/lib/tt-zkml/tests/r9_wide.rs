@@ -155,10 +155,10 @@ fn r9w1_a_wide_skip_connection_at_the_largest_shift_is_proven() {
         forged.bump_output(0, -1);
         assert!(proof::verify(&forged, &far.public_inputs()).is_err());
     }
-    // what is left: d = 20 with a source at full scale would need 21, and `1023 * 2^21` is above the modulus of the field
-    let far = net(20, BITS_WIDE).unwrap();
-    assert_eq!((skip_shift(&far.specs, 0), far.specs[0].ko), (Some(20), -21));
-    assert!(far.check().is_err() && prove_witness(&far).is_err());
+    // d = 20 is not a statement with 10 bits (2026-12-18; until then it was refused only when the accumulator needed the shift
+    // 21, which left room for a wrapped accumulator: tests/r18_inputs.rs)
+    let e = net(20, BITS_WIDE).err().expect("the shift 20 of a 10-bit skip connection runs").to_string();
+    assert!(e.contains("at most 19"), "{e}");
 }
 
 /// Sanity of the generated tables that the soundness argument relies on: every entry of a wide table activation is a 10-bit activation

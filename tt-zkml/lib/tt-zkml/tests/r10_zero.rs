@@ -219,7 +219,7 @@ fn every_other_exponent_is_refused(proof: &Proof, public: &PublicInputs, what: &
 /// `== 127` there).
 #[test]
 fn the_mark_has_one_spelling() {
-    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1), input_from: Option::None, zin: 7, geo: Default::default() };
+    let spec = |ko, kw, kx| LayerSpec { m: 2, k: 3, n: 3, act: Activation::None, ko, kw, kx, bits: 7, bias: true, skip_from: Some(-1), input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
     assert!(validate(&[spec(127, 127, 127)]).is_ok());
     assert!(validate_exponents(&[spec(127, 127, 127)]).is_ok());
     assert_eq!((acc_exponent(&[spec(127, 127, 127)], 0), skip_shift(&[spec(127, 127, 127)], 0), exponents(&[spec(127, 127, 127)])), (7, Some(0), vec![(7, 7)]));

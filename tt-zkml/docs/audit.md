@@ -1661,3 +1661,218 @@ of 31 GiB and 8 threads:
 * **not proven**: the proof of VGG11 did not fit 29 GiB (the prover ended at an allocation); VGG16 was not tried for a proof here.
   By the memory of the fully connected networks (149 GiB for 705 M multiply-adds) VGG11 needs about 32 GiB and VGG16 about 66 GiB:
   an estimate, to be measured on the machine with 249 GiB.
+
+## 31. Up to 32,768 input features per layer
+
+2026-12-18. No independent review.
+
+**What changed.** `MAX_K` is 32,768 (it was 8192) for 7-bit activations. A layer with a skip connection keeps 8192 (`MAX_K_SKIP`,
+new, checked in `validate`); 10-bit activations keep 2048. Asked for by the widest layer of VGG16 on ImageNet (25,088 inputs).
+
+**Why 8192 was not a limit of the field.** It was the number at which the four-limb range checks and the largest shift of the time
+(20) met. The checks of the requantization depend on its shift, not on `K`, and since section 24 they reach `127 * 2^22`. What
+`K` has to respect is stated in `spec.rs` and asserted at compile time:
+
+* a plain layer always has a proof: `127 * 127 * 32768 = 528,515,072 <= 127 * 2^22 = 532,676,608`;
+* the matmul constraint cannot wrap: `|x @ w| + |b| + |a| <= 528,515,072 + 2^23 + 127 * 2^22 < p`, with the dot product bounded
+  by the range of its factors, the bias by its row (`< 2^23`) and the accumulator by the requantization that reads it;
+* with a skip connection (`K <= 8192`): `127^2 * 8192 + 2^23 + 1023 * 2^20 + 127 * 2^22 < p`.
+
+**What is refused.** With a bias, more than 32,505 saturated inputs can pass `127 * 2^22`: the run needs the shift 23 and has no
+proof (refused by the simulation with the exponent in its message; not a statement). No layer of a real network is near it.
+
+**Tests** (`tests/r18_inputs.rs`, no device): 32,768 saturated inputs (the accumulator 528,515,072, shift 22) proven and verified,
+with another exponent, output or accumulator refused; 25,088 saturated inputs with a bias of +-2^22 units proven; 32,769 inputs,
+2049 inputs with 10 bits, a skip connection on 8193 inputs refused; the bias with which the largest layer still fits
+(`127 * 2^22` exactly) proven, one unit more refused. `r9_bias.rs` keeps its largest-layer test at 8192.
+
+**Not changed, and in the way of VGG16 on ImageNet.** `MAX_TENSOR_ELEMENTS` is `2^24`: a weight tensor of 25,088 x 4096 has
+102,760,448 elements and is refused. The matmul component of such a layer is 50,177 columns wide. The device does not run layers
+of this width.
+
+## 32. FOUND AND FIXED: a wrapped accumulator with 10-bit activations and a skip connection shifted by 20
+
+2026-12-18. Found while the bounds of section 31 were written down. **A soundness bug, open from 2026-12-15 (commit `7d54f3d`,
+section 24) to this fix.** No independent review.
+
+**The bug.** The matmul constraint `a = x @ w + b + a_s * 2^d` holds in the field. It says that `a` is the sum only if the two
+cannot differ by the modulus, that is, if `|sum| + |a| < p` for everything a statement allows. With 10-bit activations:
+
+* the added activations reach `1023 * 2^20 = 2^30 - 2^20` at the largest shift of a skip connection, `d = 20`;
+* a dot product on top (up to `1023 * 127 * 2048`) takes the sum beyond `2^30`;
+* the accumulator is bounded by the requantization, `|a| <= 1023 * 2^s`, and since section 24 `s` may be 20: `2^30 - 2^20`.
+
+So for a sum between `p - 1023 * 2^20` and `2^30 + ...` the field element is also a negative number within the bound. The honest
+run is refused (it needs the shift 21). A prover could present it with the negative reading: every constraint holds.
+
+**Shown.** `tests/r18_inputs.rs`, `wide_skip_at_the_largest_shift_cannot_wrap`: 64 inputs of 1023, weights of `127 * 2^-20`, a skip
+from the input. The accumulators are 1,081,008,192; as `acc - p` they are -1,066,475,455, inside `1023 * 2^20`. The forged proof
+claims the output -1017 for every element (the true value is positive). **Before the fix the verifier answered `Ok`.**
+
+**Why section 24 missed it.** It raised the largest shift of the 10-bit requantization from 18 to 20 and checked that the BOUND
+`1023 * 2^20` is below `2^30`. With the shift 18 the bound was `1023 * 2^18`, which left no negative reading for any sum a
+statement allows; nobody looked at the sum of the matmul constraint again when the bound grew. The assertion that was written
+covers `d <= 19` and was read as "d = 20 is refused when it does not fit", which is true of the honest prover only.
+
+**The fix.** With 10-bit activations a skip connection is shifted by at most 19 (`MAX_SKIP_SHIFT_WIDE`, `max_skip_shift(bits)`,
+`validate_exponents`: prover and verifier). Then `1023 * 2^19 + 1023 * 127 * 2048 + 2^23 + 1023 * 2^20 = 1,883,468,800 < p`.
+The same inequality is now a compile-time assertion for each of the three cases (10 bits; 7 bits with a skip connection; 7 bits
+with 32,768 inputs), next to the constants it depends on, so that a limit cannot be raised without it. The device's host refuses
+`d = 20` with 10 bits too (`network_layout.hpp`, `max_skip_shift_of`; `model.cpp`).
+
+**What it costs.** A 10-bit run with `d = 20` and small added values, which was proven, is refused. (`d` near 20 is a source a
+million times coarser than the layer that adds it.)
+
+**7-bit activations were not affected**: `127 * 2^20 + 127^2 * 8192 + 2^23 + 127 * 2^22 = 806,311,424 < p`.
+
+**Still to do.** The other sums that are constraints in the field (the bias row, the rounding of a skip connection, the softmax,
+the output) were written with their own "no wrap" arguments and were not looked at again today.
+
+## 33. Tensors of up to 2^26 elements, and what the lookup budget allows
+
+2026-12-18. No independent review.
+
+`MAX_TENSOR_ELEMENTS` is `2^26` (it was `2^24`). The number was asked for by the widest layer of VGG16 on ImageNet, 25,088 x 4096 =
+102,760,448 weights, and does NOT reach it: what decides is `check_lookup_budget`. Every range lookup of a statement goes to one
+table, LogUp counts the uses of a tuple modulo `p`, and a weight has 26 range lookups; the rows of a component are padded to a
+power of two. Measured with the function itself, for one layer with a bias and a ReLU:
+
+| weights | | budget |
+|---|---|---|
+| 16,384 x 4096, 32,768 x 2048 | 2^26 | within |
+| 25,088 x 4096 | 102.8 M (rows: 2^27) | 3,490,754,560 range lookups: refused |
+| 32,768 x 4096 | 2^27 | refused |
+
+So `2^26` is the largest weight tensor a statement can have, and the constant is set to it: a larger one would only move the
+refusal from `validate` to the budget, and would allow tensors with fewer lookups per row at a size nothing here has run.
+Two layers of `2^26` weights in one statement are refused by the budget too: it is of the whole statement.
+
+**Tests** (`tests/r18_inputs.rs`): the sizes above through `validate` and `check_lookup_budget`; and, as an ignored test, a layer of
+16,384 x 4096 proven and verified (the result is recorded below when it has run).
+
+**What VGG16 on ImageNet needs beyond this.** A budget per table and not per statement: range lookups split over several tables
+(one per range-checked column, for instance), each of which then counts at most the rows of one component. And, for its size (138
+million weights, 15.5 billion multiply-adds for one image), another matmul check than a row per output.
+
+**The largest weight tensor, proven** (2026-12-18, 32 threads, 503 GiB): 16,384 x 4096 = 67,108,864 weights, one input: proven
+in 321 s, peak memory 261 GiB, a proof of 49 MiB, verified in 30 s (with the commitment of the model and the key built for it).
+That run was with one range table.
+
+## 34. Copies of the range table
+
+2026-12-18. No independent review.
+
+**What it removes.** One range table for a statement bounded its range lookups by `p` (LogUp counts the uses of a tuple modulo
+`p`): section 33. With copies of the table the bound is per copy, and a statement can have as many range lookups as its rows.
+
+**The rule** (`kind.rs`: `range_starts`, `range_group`, `Kind::Table { groups }`; `zk-circuits.typ`, "Tables"). The tuple of the
+range relation is `(copy, value)`. The range lookups of a statement are counted in the order of its components and, within a
+component, of the lookups of a row; a lookup with `c` lookups in front of it uses the copy `c >> 30`. The table component has
+`groups * 256` rows `(g, v)` and a multiplicity for each. `groups` follows from the shapes, like every constant: the prover chooses
+nothing, and the copy of a lookup is a constant in its tuple.
+
+**Why it is sound.** A tuple `(g, v)` with `v` outside `0 ..= 254` is yielded by nobody. To cancel its uses it would have to be
+used `p` times. The uses of the tuples of copy `g` are at most the lookups that name `g`: fewer than `2^30` plus the rows of one
+component (a "slot" is not split), and `check_lookup_budget` refuses a component of more than `2^28` rows:
+`2^30 + 2^28 < p` (a compile-time assertion). The function also checks that every lookup names a copy the table has, and bounds
+the lookups into the activation tables and the table of powers of two, which have one copy each, by `p`.
+
+**What changes for the proofs there were.** A statement of fewer than `2^30` range lookups has one copy: the same rows and
+columns as before, with one more constant column in the table and one more element (0) in the tuple. The constants of every
+statement changed (the keys of the verifiers), and the proofs are not those of before.
+
+**Tests.**
+
+* `r19_range.rs` (a program of its own: it sets the size of a copy for the whole process, a switch of the test builds, to
+  `2^10` lookups): three networks (ReLU; bias and a skip connection; table activations and a softmax with 10 bits) with 10 to 15
+  copies: proven, verified, the same outputs as with one copy. A proof made with one copy does not verify against the statement
+  with many, nor one made with copies of `2^10` against `2^12`. **A use booked on another copy** (the multiplicity of a value of
+  copy 0 moved to the same value of the last copy, through the hook: every row constraint holds, the proof is made) does not verify.
+* `audit.rs`, G4: the statement of 64 layers that was refused for its lookups (more than `2^31`) is one now, with every copy
+  below `2^30 + 2^28` uses; a table with a copy too few is refused.
+* `r18_inputs.rs`: two layers of `2^26` weights in one statement (more than `p` range lookups) pass `check_lookup_budget`.
+* The row tests (`row_exhaustive.rs`) run with copy 0.
+
+**A real statement with more than one copy.** The run of 67 million weights (16,384 x 4096, 1.7 billion range lookups, two
+copies) was made again with this change: proven, verified, 49 MiB, 261 GiB of peak memory as before. (Its 344 s are not a
+measurement: another proof ran on the machine at the time; 321 s before the change.)
+`MAX_TENSOR_ELEMENTS` stays `2^26`: the next size needs about 520 GiB by that run. (Section 35 removes the cost that this
+number is made of, for a commitment that holds the quantized weights.)
+
+## 35. A commitment of the quantized weights: no quantization of the weights in a proof
+
+2026-12-18. No independent review.
+
+**What it removes.** The quantization of a weight is 37 trace columns and 26 range lookups, a row per weight, and it is repeated
+in every proof although the weights never change. It was about 95 % of the memory of a proof of a large layer (261 GiB for 67
+million weights, section 33).
+
+**The change.** A model has a second commitment, `ModelCommitment::new_quantized` (CLI: `commit --quantized-weights`,
+`prove --quantized-weights`). Its tree holds, for every weight, the integer `q = RNE(w * 2^kw)` the device computes with, and the
+commitment states the exponent `kw` of every weight tensor (`weight_exponents`; hashed into the id). The biases stay floats. The
+statement says which commitment it is about (`LayerSpec::wq`, the same in every layer, part of the transcript), and for such a
+statement the weights of a layer are the component `Kind::QWeights` instead of `Kind::Tensor`:
+
+* a trace column per weight with the constraint `q - Q_committed = 0` (the committed column, tree 0),
+* a range lookup of `q + 127` (so `-127 <= q <= 127`: what every bound of the accumulator assumes),
+* the tuple `(tag_w, 0, place, q)` yielded `m` times, `place = i * n + j`; the matmul rows read the same tuple (`place` is
+  the column index of the row plus the constant `kk * n`).
+
+There is no "largest float" term for these weights in the public sum: nothing in the proof derives `kw`. The verifier takes it
+from the commitment and refuses a statement with another one.
+
+**Many weights in a row.** With six columns left per weight the memory was still 156 GiB for 67 million weights: what was left
+was not cells but the hash trees and the FRI layers, which follow the number of rows of the tallest component (about 4 GiB per
+tree and 2^24 rows, four trees). So a large tensor has `slots` weights per row (`qweight_slots`: the power of two that keeps the
+component at `2^16` rows, at most 1024): the same cells, a short component. Slot `p` of a row yields `(tag_w, 0, idx + p, q_p)`;
+the last row with weights may be partly empty, and the slots it does not have use a second multiplicity column that is 0 there.
+
+**What the two commitments mean.** Both are commitments of the same model file and give the same outputs. The float commitment
+binds the floats; the quantized one binds the integers and exponents, i.e. the model the device executes. What is given up:
+(1) nothing proves that the integers are the rounding of particular floats (whoever commits chooses them, as whoever commits to
+floats chooses the floats); (2) the commitment shows the exponent of every weight tensor, i.e. the power of two above its largest
+weight. A committer could commit integers with another exponent than the rounding gives: that is another model, with its own id.
+
+**Why it is sound.** A committed value outside `-127 ..= 127` has no proof: its range lookup finds no row (the committer is
+not trusted for the range; test below). The trace cannot differ from the commitment (the equality constraint), and the matmul
+cannot read a weight that was not yielded (LogUp, as before). The place of a weight is below `2^28`, so the tuples of different
+weights differ. The verifier compares the way of committing and every `kw` with the commitment before any cryptography.
+
+**Measured** (2026-12-18, 32 threads, 503 GiB; one layer, batch 1, `r18_inputs.rs` `largest_weight` with `QUANTIZED=1`):
+
+| layer | weights | float commitment | quantized commitment |
+|---|---|---|---|
+| 16,384 x 4096 | 2^26 | 321 s, 261 GiB, 49 MiB; verified in 30 s | 29 s, 18 GiB, 51 MiB; committed in 2 s, verified in 1 s |
+| 25,088 x 4096 (VGG16 on ImageNet, first fully connected layer) | 2^26.6 | refused (the size) | 51 s, 31 GiB, 75 MiB |
+| 32,768 x 8192 | 2^28 | refused | 118 s, 67 GiB, 98 MiB |
+
+(The proof size is that of the matmul, whose columns follow `k`.) `MAX_QUANTIZED_WEIGHTS = 2^28` is the limit of the weights of
+a layer of such a statement; the other tensors keep `MAX_TENSOR_ELEMENTS`.
+
+**FOUND AND FIXED on the way: the source of a layer was not compared with the model.** `verify` compared the layers of the
+statement with the commitment field by field, and `input_from` (the layer whose output a branch reads, added with the residual
+projections) was not among the fields. The reads of the matmul follow the statement and the multiplicities of the tensors follow
+the model, so most changes fail in the LogUp sum; but two layers of the same shapes can swap their sources with all counts
+unchanged. `r20_qweights.rs`, `the_source_of_a_layer_is_the_models`: three layers 8 -> 8, the third reading the output of the
+first; a proof whose statement says it reads the second is now refused as "not about this model" (without the comparison the
+test fails: the statement was accepted as far as that check goes).
+
+**Tests** (`r20_qweights.rs`, each with a weight per row and with components of 16 rows, 8 to 32 weights per row and a partly
+empty last row):
+
+* the same execution proves against either commitment, with the same output; ids and roots differ; neither proof verifies
+  against the other commitment; a convolution network with padding and a max pooling; 7 and 10 bits; bias; table activation.
+* another model (a weight changed), a commitment with another exponent, a statement with another exponent or another way of
+  committing: refused.
+* **a committed 128, -128, 255, 2^20** (a commitment built for the test with the integers given): no proof verifies; with
+  100, 127, -127 in the same place it does.
+* **a trace that leaves the commitment consistently** (another integer in the weights component and in every matmul row that
+  holds it, for a weight no accumulator depends on, so every lookup agrees): refused.
+* Mutations: without the range lookup, without the equality constraint, without the comparison of `kw`, without the comparison
+  of `input_from`, with the place of a weight without its feature: each makes a test fail.
+* On the device, through the CLI (128 -> 256 -> 128 -> 32, bias, skip connection, sigmoid, bf16): both proofs made from one
+  run, each verified against its commitment and refused against the other.
+
+**Not done.** The same packing of rows for the float commitment and for the other tall components (the quantization of a
+large input, the requantization of a large feature map). The device differential suite (`r11_device`) proves against the float
+commitment only. A whole VGG16: its matmul rows (15.5 G multiplications) are the next cost, not its weights.

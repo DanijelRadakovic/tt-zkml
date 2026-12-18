@@ -49,6 +49,10 @@ struct CommitArgs {
     /// Where to write the commitment (JSON)
     #[arg(long, default_value = "model.commitment")]
     out: PathBuf,
+    /// Commit to the quantized weights (the integers the device computes with, and the exponent of every weight tensor) instead
+    /// of the floats: proofs about this commitment do not repeat the quantization of the weights and need far less memory
+    #[arg(long)]
+    quantized_weights: bool,
 }
 
 #[derive(Args)]
@@ -147,6 +151,9 @@ struct ProveArgs {
     /// Where to write the proof
     #[arg(long, default_value = "proof.bin")]
     proof: PathBuf,
+    /// Prove against the commitment of the quantized weights (`commit --quantized-weights`)
+    #[arg(long)]
+    quantized_weights: bool,
 }
 
 fn main() -> ExitCode {
@@ -351,12 +358,12 @@ fn prove(a: ProveArgs) -> Result<ExitCode, String> {
     let (model, x, trace) = forward(&a.fwd)?;
     // The CPU rebuilds q_x / q_w from the trace, converts everything to M31 and proves the constraints.
     let t = Instant::now();
-    let proof = proof::prove(&model, &x, &trace).map_err(|e| e.to_string())?;
+    let proof = if a.quantized_weights { proof::prove_quantized(&model, &x, &trace) } else { proof::prove(&model, &x, &trace) }.map_err(|e| e.to_string())?;
     println!("proof generated in {:.2} s ({} KiB)", t.elapsed().as_secs_f64(), proof.bytes.len() / 1024);
     fs::write(&a.proof, proof.to_bytes()).map_err(|e| format!("{}: {e}", a.proof.display()))?;
     println!("proof written to {}", a.proof.display());
     // what a verifier would hold: the commitment of the model (not the weights) and the input
-    let commitment = ModelCommitment::new(&model).map_err(|e| e.to_string())?;
+    let commitment = if a.quantized_weights { ModelCommitment::new_quantized(&model) } else { ModelCommitment::new(&model) }.map_err(|e| e.to_string())?;
     println!("model commitment id: {}", hex(&commitment.id()));
     let t = Instant::now();
     proof::verify(&proof, &PublicInputs { model: commitment, input: x }).map_err(|e| e.to_string())?;
@@ -371,7 +378,7 @@ fn hex(bytes: &[u8]) -> String {
 fn commit(a: CommitArgs) -> Result<(), String> {
     let model = modelfile::load_model(&a.model)?;
     let t = Instant::now();
-    let commitment = ModelCommitment::new(&model).map_err(|e| e.to_string())?;
+    let commitment = if a.quantized_weights { ModelCommitment::new_quantized(&model) } else { ModelCommitment::new(&model) }.map_err(|e| e.to_string())?;
     fs::write(&a.out, commitment.to_json()).map_err(|e| format!("{}: {e}", a.out.display()))?;
     println!("model commitment (id {}; {} layers, {}) written to {} in {:.2} s", hex(&commitment.id()), commitment.layers.len(), modelfile::dtype_name(commitment.dtype), a.out.display(), t.elapsed().as_secs_f64());
     Ok(())
@@ -385,6 +392,8 @@ fn verify(a: VerifyArgs) -> Result<ExitCode, String> {
             let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             ModelCommitment::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))?
         }
+        // (a model has two commitments, of its float weights and of its quantized weights: the one the proof says it is about)
+        (None, Some(dir)) if proof.specs.first().is_some_and(|s| s.wq) => ModelCommitment::new_quantized(&modelfile::load_model(dir)?).map_err(|e| e.to_string())?,
         (None, Some(dir)) => ModelCommitment::new(&modelfile::load_model(dir)?).map_err(|e| e.to_string())?,
         (None, None) => return Err("give --commitment (the model's commitment) or --model (the model itself)".into()),
     };

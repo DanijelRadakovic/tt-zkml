@@ -33,16 +33,33 @@ pub const LIMB_BITS: u32 = 7;
 pub const LIMB_BASE: u32 = 1 << LIMB_BITS;
 /// Limbs of a non-negative accumulator-sized value (`< 2^28`).
 pub const ACC_LIMBS: usize = 4;
-/// `127 * 127 * K < 2^28` keeps every accumulator-sized value inside the limbs (and far below the M31 modulus).
-pub const MAX_K: usize = 8192;
+/// The largest number of input features of a layer with 7-bit activations (8192 until 2026-12-18).
+///
+/// What bounds it is the field, in two places, and neither is the number of limbs of a range check (the checks of the
+/// requantization depend on its shift, not on `K`):
+/// * the accumulator of a plain layer must be one the largest shift covers, so that every such layer has a proof:
+///   `127 * 127 * K <= 127 * 2^MAX_SHIFT` (`528,515,072 <= 532,676,608`);
+/// * the matmul constraint `a = x @ w + b` must not wrap: `|x @ w| + |b| + |a| < p` with `|x @ w| <= 127 * 127 * K`, `|b| < 2^23`
+///   (the bias row) and `|a| <= 127 * 2^MAX_SHIFT` (the requantization that reads `a`): `1,069,580,288 < 2,147,483,647`. So an
+///   accumulator that is equal to the dot product in the field is equal to it.
+///
+/// With a bias a layer of more than 32,505 inputs, all of them and all weights at their largest, can pass `127 * 2^22`: such a run
+/// is refused (the shift 23 is not supported), not proven wrongly. A layer with a skip connection keeps [`MAX_K_SKIP`].
+pub const MAX_K: usize = 32768;
+/// The largest number of input features of a layer WITH a skip connection: the added activations (up to `127 * 2^20`) take room
+/// of their own in the accumulator, and with them the bounds are the ones that always held (see [`MAX_SHIFT`]).
+pub const MAX_K_SKIP: usize = 8192;
+const _: () = assert!(127 * 127 * (MAX_K as u64) <= 127 << MAX_SHIFT);
+const _: () = assert!(127 * 127 * (MAX_K as u64) + (1 << 23) + (127u64 << MAX_SHIFT) < (1 << 31) - 1);
+const _: () = assert!(127 * 127 * (MAX_K_SKIP as u64) + (1 << 23) + (1023u64 << MAX_SKIP_SHIFT) + (127u64 << MAX_SHIFT) < (1 << 31) - 1);
 /// The largest side of a feature map.
 pub const MAX_SIDE: u32 = 1024;
 /// Largest right shift of the requantization: what the largest accumulator of a layer with a bias and a skip connection needs,
-/// `127 * 2^20 + 127 * 127 * MAX_K + 2^23 <= 127 * 2^22` (a plain layer, `127 * 127 * MAX_K < 127 * 2^20`, needs 20, the limit until
+/// `127 * 2^20 + 127 * 127 * MAX_K_SKIP + 2^23 <= 127 * 2^22` (a plain layer of 8192 inputs, `127 * 127 * 8192 < 127 * 2^20`, needs 20, the limit until
 /// 2026-12-15). Up to 21 the bound check is the two-sided one in four limbs (`254 * 2^21 <= 2^29 - 2`); 22 uses the sign-and-magnitude
 /// form (`RqBig` in kind.rs). `127 * 2^22 < 2^30`: no wrap-around in M31.
 pub const MAX_SHIFT: u32 = 22;
-const _: () = assert!((127u64 << MAX_SKIP_SHIFT) + 127 * 127 * (MAX_K as u64) + (1 << 23) <= 127 << MAX_SHIFT);
+const _: () = assert!((127u64 << MAX_SKIP_SHIFT) + 127 * 127 * (MAX_K_SKIP as u64) + (1 << 23) <= 127 << MAX_SHIFT);
 const _: () = assert!((127u64 << MAX_SHIFT) < 1 << 30);
 /// Limits that keep a verifier's work and memory bounded by the statement it is given.
 ///
@@ -51,7 +68,20 @@ const _: () = assert!((127u64 << MAX_SHIFT) < 1 << 30);
 /// the tensor relation are distinct for every layer up to it (`4 * l + 3 < 2^20`, the float counters `2^20 + tensor`, the pre-activations
 /// `2^21 + l`), a leaky ReLU's table id is `16 + l`, and the sums of exponents are in `i64`. It was 64 until 2026-12-04, then 584.
 pub const MAX_LAYERS: usize = 1024;
-pub const MAX_TENSOR_ELEMENTS: usize = 1 << 24;
+/// The elements of a tensor of a layer (`m * k`, `k * n`, `m * n`, and the tensor a convolution reads): `2^26` since 2026-12-18
+/// (`2^24` before). It bounds the rows of a component, and so what a verifier commits to for its key.
+///
+/// It is the largest size that has been proven here: a layer of 16,384 x 4096 weights took 321 s and 261 GiB (2026-12-18, 32
+/// threads). The range lookups do not limit it any more (they are spread over copies of the range table, `kind::range_starts`);
+/// `check_lookup_budget` allows components of up to `2^28` rows. The next power of two would need about twice the memory, which
+/// no machine this ran on has; 25,088 x 4096, the widest layer of VGG16 on ImageNet, is `2^27` rows. (That layer is within reach
+/// of the commitment that holds the quantized weights: [`MAX_QUANTIZED_WEIGHTS`].)
+pub const MAX_TENSOR_ELEMENTS: usize = 1 << 26;
+/// The weights of a layer whose commitment holds them quantized ([`LayerSpec::wq`]): `2^28`. Such a tensor is not a component
+/// of a row per element (`Kind::QWeights` has up to 1024 weights in a row, `2^18` rows at this size), and a weight costs a
+/// committed value and a range lookup: 2^28 weights (32,768 x 8192) were proven here in 118 s with 67 GiB, and the 25,088 x 4096
+/// of VGG16 in 51 s with 31 GiB (2026-12-18, 32 threads; audit section 35).
+pub const MAX_QUANTIZED_WEIGHTS: usize = 1 << 28;
 
 /// The activation of a layer. The ReLU is exact on the integer accumulator, before the requantization. The others are lookup tables on the
 /// requantized int8 value ([`super::act`] has their definitions): the constraints prove `out = T[r]` with a lookup.
@@ -215,6 +245,11 @@ pub struct LayerSpec {
     /// block's first convolution reads, `relu(conv(conv(x)) + proj(x))`. ([`source`].)
     #[serde(default)]
     pub input_from: Option<i32>,
+    /// The model commitment holds the QUANTIZED weights of the layer (one integer per weight) and not its floats: the weights
+    /// are then read from the commitment as they are (`Kind::QWeights`), their quantization is not part of the proof, and `kw`
+    /// is the exponent the commitment states. The same value in every layer: it is a property of the commitment.
+    #[serde(default)]
+    pub wq: bool,
 }
 
 /// The layer whose output layer `l` reads: -1 is the input of the network.
@@ -231,6 +266,22 @@ pub fn source(specs: &[LayerSpec], l: usize) -> i32 {
 /// meets a dot product of the same sign). Audit finding C1 / R9W-2; `d` near 19 means a source about a million times coarser than
 /// the accumulator, which a residual network does not have.
 pub const MAX_SKIP_SHIFT: i64 = 20;
+/// With 10-bit activations the largest shift of a skip connection is 19, and this one is a limit of SOUNDNESS (2026-12-18).
+/// The matmul constraint `a = x @ w + b + a_s * 2^d` holds in the field, so the accumulator the requantization reads is the sum
+/// only if the sum and the accumulator cannot differ by the modulus: `|sum| + |a| < p`. With `d = 20` the added activations
+/// alone reach `1023 * 2^20 = 2^30 - 2^20`; a dot product on top passes `2^30`, and the same field element is then also a
+/// negative number within the bound of the requantization (`1023 * 2^20` at its largest shift): a prover could present the run
+/// with it, with a wrong output. (Found with a forged proof that verified: `tests/r18_inputs.rs`. The shift 20 of the
+/// requantization came on 2026-12-15; before, the bound `1023 * 2^18` left no room for it.) With `d <= 19`:
+/// `1023 * 2^19 + 1023 * 127 * 2048 + 2^23 + 1023 * 2^20 < p`.
+pub const MAX_SKIP_SHIFT_WIDE: i64 = 19;
+/// The largest shift of a skip connection for activations of `bits` bits: [`MAX_SKIP_SHIFT`], or [`MAX_SKIP_SHIFT_WIDE`].
+pub const fn max_skip_shift(bits: u32) -> i64 {
+    if bits == BITS_WIDE { MAX_SKIP_SHIFT_WIDE } else { MAX_SKIP_SHIFT }
+}
+// The sums of the matmul constraint and the accumulators cannot differ by the modulus (7 bits: at `MAX_K`).
+const _: () = assert!((1023u64 << MAX_SKIP_SHIFT_WIDE) + 1023 * 127 * (MAX_K_WIDE as u64) + (1 << 23) + (1023u64 << MAX_SHIFT_WIDE) < (1 << 31) - 1);
+const _: () = assert!((127u64 << MAX_SKIP_SHIFT) + 127 * 127 * (MAX_K_SKIP as u64) + (1 << 23) + (127u64 << MAX_SHIFT) < (1 << 31) - 1);
 /// A skip connection whose source is FINER than the accumulator (`d < 0`) is rounded to the accumulator's exponent: the added value is
 /// `RNE(a / 2^s)` with `s = min(-d, MAX_SKIP_ROUND)` ([`skip_round`]). Beyond 11 bits every activation (at most 1023) rounds to 0, so
 /// the shift is capped there: any negative `d` is supported.
@@ -360,9 +411,10 @@ pub fn validate_exponents(specs: &[LayerSpec]) -> Result<(), SpecError> {
     for (l, s) in specs.iter().enumerate() {
         if let Some(d) = skip_shift(specs, l) {
             // (a negative shift is a rounding, of any size: see MAX_SKIP_ROUND)
-            if d > MAX_SKIP_SHIFT {
+            let most = max_skip_shift(s.bits);
+            if d > most {
                 return Err(SpecError::Shape(format!(
-                    "layer {l}: the activations of its skip connection would be shifted by {d} bits into the accumulator (supported: at most {MAX_SKIP_SHIFT})"
+                    "layer {l}: the activations of its skip connection would be shifted by {d} bits into the accumulator (supported: at most {most})"
                 )));
             }
         }
@@ -668,9 +720,11 @@ impl LayerSpec {
         if self.zin as i64 > top || (self.zin as i64) < top - ZERO_EXPONENT_SPAN as i64 || (!self.bias && self.zin as i64 != top) {
             return Err(SpecError::Shape(format!("layer {layer}: {} is not an exponent of an all-zero input tensor", self.zin)));
         }
-        for (a, b) in [(self.m, self.k), (self.k, self.n), (self.m, self.n)] {
-            if a.checked_mul(b).is_none_or(|e| e > MAX_TENSOR_ELEMENTS) {
-                return Err(SpecError::Shape(format!("layer {layer}: a tensor has more than {MAX_TENSOR_ELEMENTS} elements")));
+        // (the weights have a limit of their own where the commitment holds them quantized)
+        let max_weights = if self.wq { MAX_QUANTIZED_WEIGHTS } else { MAX_TENSOR_ELEMENTS };
+        for (a, b, max) in [(self.m, self.k, MAX_TENSOR_ELEMENTS), (self.k, self.n, max_weights), (self.m, self.n, MAX_TENSOR_ELEMENTS)] {
+            if a.checked_mul(b).is_none_or(|e| e > max) {
+                return Err(SpecError::Shape(format!("layer {layer}: a tensor has more than {max} elements")));
             }
         }
         if self.ko >= 41 && self.ko != 127 {
@@ -681,6 +735,10 @@ impl LayerSpec {
         }
         if self.k > if self.wide() { MAX_K_WIDE } else { MAX_K } {
             return Err(SpecError::TooLarge { layer, k: self.k });
+        }
+        // (a layer that adds a skip connection: the bounds of the accumulator have room for the added activations up to here)
+        if self.skip_from.is_some() && self.k > MAX_K_SKIP {
+            return Err(SpecError::Shape(format!("layer {layer}: a layer with a skip connection has at most {MAX_K_SKIP} input features, not {}", self.k)));
         }
         self.validate_geo(layer)?;
         let (rows_in, cols_in) = self.input_dims();
@@ -706,6 +764,13 @@ impl LayerSpec {
     }
 }
 
+/// [`validate`] for an execution that is not yet a statement about one of the two commitments of its model (a witness as it
+/// is built): the weights may have the size that the commitment of the quantized weights allows ([`MAX_QUANTIZED_WEIGHTS`]). The
+/// statement itself is validated when it is proven ([`validate`]: a witness about the float commitment has the smaller limit).
+pub fn validate_execution(specs: &[LayerSpec]) -> Result<(), SpecError> {
+    validate(&specs.iter().map(|s| LayerSpec { wq: true, ..*s }).collect::<Vec<_>>())
+}
+
 /// Checks every layer and that the layers chain.
 pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
     if specs.is_empty() || specs.len() > MAX_LAYERS {
@@ -718,6 +783,9 @@ pub fn validate(specs: &[LayerSpec]) -> Result<(), SpecError> {
         }
         if s.bits != specs[0].bits {
             return Err(SpecError::Shape(format!("layer {l}: the width of the activations differs from layer 0")));
+        }
+        if s.wq != specs[0].wq {
+            return Err(SpecError::Shape(format!("layer {l}: the weights are committed in another way than those of layer 0 (quantized, or as floats)")));
         }
         // the tensor the layer reads is the output of the layer in front, or of the earlier layer it names: `[m, n]` of that layer
         if let Some(from) = s.input_from {
@@ -897,7 +965,7 @@ mod tests {
             let fits = |k: i32| if k >= 0 { (amax as i64) << k <= 127 } else { amax as i64 <= 127i64 << -k };
             assert!(fits(ko), "amax {amax}: ko {ko} does not fit");
             assert!(!fits(ko + 1), "amax {amax}: ko {ko} is not the largest");
-            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
+            let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
             assert!(amax as u32 >= spec.hit_threshold(), "amax {amax} ko {ko} threshold {}", spec.hit_threshold());
         }
         assert_eq!(choose_ko(&[0, 0]), 127);
@@ -910,7 +978,7 @@ mod activation_tests {
 
     #[test]
     fn exponents_follow_the_layers() {
-        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
+        let spec = |act, ko, kw| LayerSpec { m: 1, k: 1, n: 1, act, ko, kw, kx: 5, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
         let specs = [spec(Activation::Relu, -8, 6), spec(Activation::Tanh, -9, 7), spec(Activation::Swish, -7, 6), spec(Activation::None, 127, 127)];
         // (the last layer has zero accumulators: an all-zero tensor of activations, which has the nominal exponent, the 7 bits)
         assert_eq!(exponents(&specs), vec![(3, 3), (1, 7), (6, 6), (7, 7)]);
@@ -941,7 +1009,7 @@ mod activation_tests {
             assert!(Activation::LeakyRelu(bad).validate().is_err(), "{bad}");
         }
         assert!(Activation::LeakyRelu(1.0).validate().is_ok() && Activation::LeakyRelu(0.0).validate().is_ok());
-        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default() };
+        let spec = LayerSpec { m: 1, k: 1, n: 1, act: Activation::LeakyRelu(2.0), ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
         assert!(spec.validate(0).is_err());
         assert_eq!(serde_json::to_string(&Activation::LeakyRelu(0.25)).unwrap(), r#"{"leaky_relu":0.25}"#);
         assert_eq!(serde_json::from_str::<Activation>(r#""gelu""#).unwrap(), Activation::Gelu);

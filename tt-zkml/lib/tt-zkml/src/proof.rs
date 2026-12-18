@@ -32,7 +32,7 @@ use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 
 use crate::air::spec::{self, LayerSpec};
 use crate::air::kind::{CONSTANTS_TREE, log_rows};
-use crate::air::trace::model_columns;
+use crate::air::trace::{model_columns, quantized_columns};
 use crate::air::{Kind, Lookups, NetEval, build, check_lookup_budget, interaction_traces, layout, public_sum};
 use crate::device::{Dtype, Layer};
 use crate::device::Trace;
@@ -119,9 +119,18 @@ fn pcs_config(max_log_size: u32, model_log_size: u32) -> PcsConfig {
 }
 
 /// log2 of the rows of the largest weight tensor of `layers`.
-fn model_log_size(layers: &[Layer]) -> u32 {
-    // (the weights; the bias of a layer has out_features rows, never more than its weights)
-    layers.iter().filter(|l| l.weights() > 0).map(|l| log_rows(l.weights())).max().unwrap_or(4)
+fn model_log_size(layers: &[Layer], quantized: bool) -> u32 {
+    // (the weights, a row each, and never fewer than the bias of the layer has; committed quantized they share rows
+    // (`qweight_slots`), and the bias, with a row per output feature, can be the taller one)
+    layers
+        .iter()
+        .filter(|l| l.weights() > 0)
+        .map(|l| {
+            let slots = if quantized { crate::air::kind::qweight_slots(l.weights()) } else { 1 };
+            log_rows(l.weights().div_ceil(slots)).max(if l.bias { log_rows(l.out_features as usize) } else { 0 })
+        })
+        .max()
+        .unwrap_or(4)
 }
 
 /// A model as a verifier knows it: the architecture (public) and the commitment to the weights. `root` is the Merkle root of the columns
@@ -151,6 +160,15 @@ pub struct ModelCommitment {
     /// for every layer, which is what every layer without a bias has, and every layer whose bias fits at that scale.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zero_exponents: Vec<i32>,
+    /// Empty (and not written): the commitment holds the FLOAT weights, and every proof shows their quantization. Otherwise the
+    /// commitment holds the QUANTIZED weights (the integers `q = RNE(w * 2^kw)` in `-127 ..= 127`, one per weight) and this is
+    /// the exponent `kw` of every layer (0 for a layer without weights): the model is then, by definition, these integers at
+    /// these exponents, and a proof reads them as they are. Proofs of such a model are much smaller in memory (a weight costs
+    /// one committed value and one range lookup, not a quantization circuit); what is given up is that the commitment no
+    /// longer binds the floats the integers came from, and that it shows the exponent of every weight tensor (the power of
+    /// two above its largest weight). The biases are committed as floats in both cases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weight_exponents: Vec<i32>,
 }
 
 fn bits_narrow() -> u32 {
@@ -222,7 +240,40 @@ impl ModelCommitment {
                 hasher.update(&z.to_le_bytes());
             }
         }
+        // (and so has a model whose commitment holds the floats of the weights)
+        if self.quantized() {
+            hasher.update(b"quantized weights");
+            for k in &self.weight_exponents {
+                hasher.update(&k.to_le_bytes());
+            }
+        }
         hasher.finalize().0
+    }
+
+    /// The commitment holds the quantized weights, not their floats ([`ModelCommitment::weight_exponents`]).
+    pub fn quantized(&self) -> bool {
+        !self.weight_exponents.is_empty()
+    }
+
+    /// [`ModelCommitment::new`] with the weights committed quantized ([`ModelCommitment::weight_exponents`]): a different
+    /// commitment of the same model file, for proofs that do not repeat the quantization of the weights.
+    pub fn new_quantized(model: &ModelFile) -> Result<Self, ProveError> {
+        let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
+        let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
+        Self::from_floats_quantized(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits)
+    }
+
+    /// [`ModelCommitment::from_floats_full`] with the weights committed quantized ([`ModelCommitment::weight_exponents`]).
+    pub fn from_floats_quantized(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32) -> Result<Self, ProveError> {
+        Self::commit(dtype, layers, weights, biases, activation_bits, true, None)
+    }
+
+    /// A quantized commitment whose integers are given, whatever they are (also outside `-127 ..= 127`): for the tests of a
+    /// malicious committer (feature `forgery`). `weights` gives the exponents.
+    #[cfg(feature = "forgery")]
+    #[doc(hidden)]
+    pub fn from_integers_unchecked(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, q: &[Vec<i32>]) -> Result<Self, ProveError> {
+        Self::commit(dtype, layers, weights, biases, activation_bits, true, Some(q))
     }
 
     /// The exponent an all-zero input tensor of layer `l` counts as (`LayerSpec::zin`).
@@ -252,6 +303,11 @@ impl ModelCommitment {
     /// [`ModelCommitment::from_floats_with`] with the biases (as the device sees them): `biases[l]` for a layer with a bias, empty for
     /// the others (the slice may be shorter than the layers). The bias of a layer is committed right after its weights.
     pub fn from_floats_full(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32) -> Result<Self, ProveError> {
+        Self::commit(dtype, layers, weights, biases, activation_bits, false, None)
+    }
+
+    /// `forced`: the integers to commit instead of the quantization of the weights (the tests of the feature `forgery`).
+    fn commit(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, quantized: bool, forced: Option<&[Vec<i32>]>) -> Result<Self, ProveError> {
         let bad = |s: &str| Err(ProveError::Witness(s.to_string()));
         let bias_of = |l: usize| biases.get(l).map_or(&[][..], |b| b.as_slice());
         if layers.iter().enumerate().any(|(l, y)| bias_of(l).len() != if y.bias { y.out_features as usize } else { 0 }) || biases.len() > layers.len() {
@@ -271,7 +327,7 @@ impl ModelCommitment {
         }
         // A model that no proof can exist for is refused here, not at the first proof: the layers must chain and respect the limits, and every weight
         // tensor must be quantizable (not made of only tiny non-zero values, and with a quantization shift of at least 1 for every element).
-        spec::validate(&shape_specs(&layers, 1, activation_bits)).map_err(|e| ProveError::Witness(e.to_string()))?;
+        spec::validate(&shape_specs(&layers, 1, activation_bits, quantized)).map_err(|e| ProveError::Witness(e.to_string()))?;
         for (l, w) in weights.iter().enumerate() {
             if layers[l].weights() == 0 {
                 continue; // (a max pooling)
@@ -285,16 +341,26 @@ impl ModelCommitment {
                 return Err(ProveError::Witness(format!("the weights of layer {l} cannot be quantized by the circuit (only tiny non-zero values, or a range of values that is too wide)")));
             }
         }
-        let model_log = model_log_size(&layers);
+        let model_log = model_log_size(&layers, quantized);
         let twiddles = twiddles(model_log);
         let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(pcs_config(model_log, model_log), &twiddles);
         let mut tree = scheme.tree_builder();
         // per layer: the columns of its weights, then (a layer with a bias) the columns of its bias: the order in which the components of
         // the proofs read them (`Kind::model_ids` over `layout`)
         tree.extend_evals(layers.iter().zip(weights).enumerate().filter(|(_, (y, _))| y.weights() > 0).flat_map(|(l, (y, w))| {
-            let log = log_rows(y.in_features as usize * y.out_features as usize);
+            // (the floats of the weights, a row each; or their integers, `slots` to a row: what the witness of a proof has,
+            // `NetworkWitness::q_w`, in the columns of `Kind::QWeights`)
+            let slots = if quantized { crate::air::kind::qweight_slots(y.weights()) } else { 1 };
+            let log = log_rows(y.weights().div_ceil(slots));
             let domain = CanonicCoset::new(log).circle_domain();
-            let mut columns = model_columns(w, 1 << log).into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c)).collect_vec();
+            let own = if quantized {
+                let scaler = 2f32.powi(spec::pot_exponent(w.iter().fold(0.0f32, |a, v| a.max(v.abs()))));
+                let q: Vec<i32> = forced.map_or_else(|| w.iter().map(|&v| crate::witness::quantize(v, scaler, Dtype::F32)).collect(), |f| f[l].clone());
+                quantized_columns(&q, slots, 1 << log)
+            } else {
+                model_columns(w, 1 << log)
+            };
+            let mut columns = own.into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c)).collect_vec();
             if y.bias {
                 let log = log_rows(y.out_features as usize);
                 let domain = CanonicCoset::new(log).circle_domain();
@@ -308,7 +374,12 @@ impl ModelCommitment {
             .map(|l| if layers[l].weights() == 0 { activation_bits as i32 } else { spec::zero_input_exponent(bias_of(l), spec::pot_exponent(weights[l].iter().fold(0.0f32, |a, v| a.max(v.abs()))), activation_bits) })
             .collect();
         let zero_exponents = if zs.iter().all(|&z| z == activation_bits as i32) { Vec::new() } else { zs };
-        Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits, zero_exponents })
+        let weight_exponents = if quantized {
+            (0..layers.len()).map(|l| if layers[l].weights() == 0 { 0 } else { spec::pot_exponent(weights[l].iter().fold(0.0f32, |a, v| a.max(v.abs()))) }).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits, zero_exponents, weight_exponents })
     }
 }
 
@@ -325,13 +396,13 @@ pub struct VerifyingKey {
 }
 
 /// The statement's layers with placeholder exponents: the constants and the shapes of the columns do not depend on the exponents.
-fn shape_specs(layers: &[Layer], batch: usize, bits: u32) -> Vec<LayerSpec> {
+fn shape_specs(layers: &[Layer], batch: usize, bits: u32, wq: bool) -> Vec<LayerSpec> {
     layers
         .iter()
         .map(|l| {
             // (the placeholder of the exponent of the requantization; a max pooling has none: its `ko` is 0)
             let ko = if matches!(l.geo, spec::Geo::MaxPool { .. }) { 0 } else { -1 };
-            let s = LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, input_from: l.input_from, zin: bits as i32, geo: l.geo };
+            let s = LayerSpec { m: batch, k: l.in_features as usize, n: l.out_features as usize, act: l.activation, ko, kw: 0, kx: 0, bits, bias: l.bias, skip_from: l.skip_from, input_from: l.input_from, zin: bits as i32, geo: l.geo, wq };
             // (a convolution has a row for every output position of every image of the batch)
             let (oh, ow) = s.out_positions();
             LayerSpec { m: batch * oh * ow, ..s }
@@ -341,7 +412,7 @@ fn shape_specs(layers: &[Layer], batch: usize, bits: u32) -> Vec<LayerSpec> {
 
 impl VerifyingKey {
     pub fn new(model: &ModelCommitment, batch: usize) -> Result<Self, ProveError> {
-        let specs = shape_specs(&model.layers, batch, model.activation_bits);
+        let specs = shape_specs(&model.layers, batch, model.activation_bits, model.quantized());
         spec::validate(&specs).map_err(|e| ProveError::Verification(e.to_string()))?;
         let kinds = layout(&specs);
         check_lookup_budget(&kinds).map_err(ProveError::Verification)?;
@@ -349,7 +420,7 @@ impl VerifyingKey {
         let twiddles = twiddles(max_log);
         // The constants are not the first tree of a proof (that is the model), and only the first tree has its own lifting size: commit an empty
         // first tree (which must have lifting size 0), then the constants at the lifting size of the trace.
-        let config = PcsConfig { preprocessed_lifting_log_size: 0, ..pcs_config(max_log, model_log_size(&model.layers)) };
+        let config = PcsConfig { preprocessed_lifting_log_size: 0, ..pcs_config(max_log, model_log_size(&model.layers, model.quantized())) };
         let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
         let scratch = &mut Blake2sChannel::default();
         let mut tree = scheme.tree_builder();
@@ -375,7 +446,8 @@ fn components(kinds: &[Kind], lookups: &Lookups, claimed_sums: &[SecureField]) -
     // stwo's preprocessed columns (tree 0) are the columns of the committed model
     let ids = kinds.iter().flat_map(|k| k.model_ids()).map(|id| PreProcessedColumnId { id }).collect_vec();
     let mut allocator = TraceLocationAllocator::new_with_preprocessed_columns(&ids);
-    kinds.iter().zip(claimed_sums).map(|(k, &sum)| NetComponent::new(&mut allocator, NetEval { kind: k.clone(), lookups: lookups.clone() }, sum)).collect()
+    let starts = crate::air::kind::range_starts(kinds);
+    kinds.iter().zip(claimed_sums).zip(starts).map(|((k, &sum), range_start)| NetComponent::new(&mut allocator, NetEval { kind: k.clone(), lookups: lookups.clone(), range_start }, sum)).collect()
 }
 
 /// Binds the public statement to the Fiat-Shamir transcript before anything else: the layers (shapes, activation, all exponents), the output and the
@@ -401,6 +473,11 @@ fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[f3
         for s in specs {
             words.extend([s.bias as u32, s.skip_from.map_or(i32::MIN, |v| v) as u32]);
         }
+    }
+    // (and so has a statement whose weights are committed as floats)
+    if specs.iter().any(|s| s.wq) {
+        words.extend(b"quantized w v1  ".chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        words.extend(specs.iter().map(|s| s.wq as u32));
     }
     words.push(output.len() as u32);
     words.extend(output.iter().map(|&v| v.to_bits()));
@@ -460,6 +537,12 @@ pub fn prove(model: &ModelFile, input: &[f32], trace: &Trace) -> Result<Proof, P
     prove_witness(&witness)
 }
 
+/// [`prove`] against the commitment that holds the quantized weights ([`ModelCommitment::new_quantized`]): the proof reads the
+/// weights from the commitment and does not repeat their quantization.
+pub fn prove_quantized(model: &ModelFile, input: &[f32], trace: &Trace) -> Result<Proof, ProveError> {
+    prove_witness(&NetworkWitness::from_trace(model, input, trace)?.for_quantized_commitment())
+}
+
 /// Proves a witness: every constraint of the network.
 pub fn prove_witness(witness: &NetworkWitness) -> Result<Proof, ProveError> {
     prove_impl(witness, true)
@@ -471,6 +554,7 @@ pub fn prove_witness(witness: &NetworkWitness) -> Result<Proof, ProveError> {
 pub fn prove_unchecked(witness: &NetworkWitness) -> Result<Proof, ProveError> {
     prove_impl(witness, false)
 }
+
 
 /// `checked = false` skips the consistency checks of the witness: for the tests that a forged witness cannot be proven or verified.
 pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proof, ProveError> {
@@ -553,8 +637,12 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
         })
         || input.len() != first.input_dims().0 * first.input_dims().1
         || layers.iter().zip(&proof.specs).any(|(l, s)| {
-            l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act || l.bias != s.bias || l.skip_from != s.skip_from || l.geo != s.geo
+            l.in_features as usize != s.k || l.out_features as usize != s.n || l.activation != s.act || l.bias != s.bias || l.skip_from != s.skip_from || l.geo != s.geo || l.input_from != s.input_from
         })
+        // how the weights are committed is the commitment's; and where it holds the quantized weights, so is their exponent
+        // (nothing in the proof shows it: there is no float it could be the scaler of)
+        || proof.specs.iter().any(|s| s.wq != model.quantized())
+        || (model.quantized() && (model.weight_exponents.len() != layers.len() || proof.specs.iter().zip(&model.weight_exponents).zip(layers).any(|((s, &k), l)| l.weights() > 0 && s.kw != k)))
         // the exponent of an all-zero input tensor of every layer is the model's (a prover does not choose it)
         || proof.specs.iter().enumerate().any(|(l, s)| s.zin != model.zero_exponent(l))
         // the width of the activations is the model's (every layer states it; `validate` made them agree)
@@ -582,7 +670,7 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
         return Err(ProveError::Decode("a claimed sum is a field element that is not reduced (not below the modulus)".into()));
     }
     let max_log = max_log_size(&kinds);
-    let config = pcs_config(max_log, model_log_size(layers));
+    let config = pcs_config(max_log, model_log_size(layers, model.quantized()));
     let shape_comps = components(&kinds, &Lookups::dummy(), &proof.claimed_sums);
     let sizes = TreeVec::concat_cols(shape_comps.iter().map(|c| c.trace_log_degree_bounds()));
     // The size of a proof is bounded by its statement: nothing larger is parsed (the verifier's memory must not depend on the proof file).

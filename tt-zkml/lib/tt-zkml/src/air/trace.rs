@@ -37,6 +37,8 @@ pub struct BuiltComponent {
     pub model: Vec<BaseColumn>,
     /// Trace columns.
     pub base: Vec<BaseColumn>,
+    /// The range lookups of the components in front of this one (`kind::range_starts`).
+    pub range_start: u64,
 }
 
 /// All the components of a network, in the order of their columns in the commitment trees.
@@ -496,11 +498,18 @@ pub fn model_columns(floats: &[f32], rows: usize) -> Vec<BaseColumn> {
     ]
 }
 
+/// The columns of the committed model for a weight tensor that is committed quantized, `slots` weights per row
+/// ([`super::kind::qweight_slots`]): column `p` holds the integers of the weights `row * slots + p` (a negative one as the field
+/// element `p - |q|`), and 0 where there is no weight.
+pub fn quantized_columns(q: &[i32], slots: usize, rows: usize) -> Vec<BaseColumn> {
+    (0..slots).map(|p| column(rows, (0..rows).map(|r| BaseField::from((q.get(r * slots + p).copied().unwrap_or(0) as i64).rem_euclid((1i64 << 31) - 1) as u32)))).collect()
+}
+
 impl BuiltComponent {
     fn new(kind: Kind, base: Vec<BaseColumn>, model: Vec<BaseColumn>) -> Self {
         let rows = 1usize << kind.log_size();
         let pre = kind.pre_cols().into_iter().map(|p| column(rows, p.values.into_iter().map(BaseField::from))).collect();
-        Self { kind, pre, base, model }
+        Self { kind, pre, base, model, range_start: 0 }
     }
 
     pub fn model_evals(&self) -> Vec<Eval> {
@@ -526,8 +535,11 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
         w.check()?;
     }
     let kinds = layout(&w.specs);
+    let starts = super::kind::range_starts(&kinds);
+    let groups = kinds.iter().find_map(|k| if let Kind::Table { groups } = k { Some(*groups) } else { None }).expect("a layout has the range table");
     let mut components = Vec::with_capacity(kinds.len());
-    let mut mult = vec![0u32; TABLE_ROWS];
+    // (per copy of the range table: how often each of its values is looked up)
+    let mut mult = vec![0u32; groups as usize * TABLE_ROWS];
     let mut pow2_mult = vec![0u32; POW2_ROWS];
     // per activation table (its id): how often each of its rows is looked up
     // (the tables are the last components of the layout: their counters exist before the rows that use them are counted)
@@ -537,7 +549,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
         .filter_map(|k| if let Kind::ActTable { aid, act, bits } = k { Some((*aid, (table_len(*bits), vec![0u32; act.n_tables_bits(*bits) * table_len(*bits)]))) } else { None })
         .collect();
     let mut act_tables = Vec::new();
-    for kind in kinds {
+    for (kind, range_start) in kinds.into_iter().zip(starts) {
         if matches!(kind, Kind::ActTable { .. }) {
             act_tables.push(kind);
             continue;
@@ -759,21 +771,25 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
-            Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => unreachable!(),
+            Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
+            Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => unreachable!(),
         };
         let base = hooked(&kind, base);
         let model = match &kind {
+            Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
             Kind::Tensor { layer, which: Which::W, .. } => model_columns(&w.w_float[*layer], rows),
             Kind::Bias { layer, .. } => model_columns(&w.b_float[*layer], rows),
             _ => Vec::new(),
         };
-        let built = BuiltComponent::new(kind, base, model);
+        let mut built = BuiltComponent::new(kind, base, model);
+        built.range_start = range_start;
         count_range_uses(&built, &mut mult, &mut pow2_mult, &mut act_mult);
         components.push(built);
     }
     // The table: its multiplicity column (the value 254 occurs in two rows; all its uses are booked on the first).
-    let table_kind = Kind::Table;
-    let column_mult = column(TABLE_ROWS, (0..TABLE_ROWS).map(|i| BaseField::from(if i < TABLE_ROWS - 1 { mult[i] } else { 0 })));
+    let table_kind = Kind::Table { groups };
+    // (row g * 256 + v; the value 254 of every copy is in two rows, booked on the first)
+    let column_mult = column(1usize << table_kind.log_size(), (0..mult.len()).map(|i| BaseField::from(if i % TABLE_ROWS < TABLE_ROWS - 1 { mult[i] } else { 0 })));
     let columns = hooked(&table_kind, vec![column_mult]);
     components.push(BuiltComponent::new(table_kind, columns, Vec::new()));
     // The power-of-two table: shifts 1 ..= 25, the last one repeated; all its uses are booked on its first row.
@@ -807,13 +823,23 @@ fn hooked(kind: &Kind, mut base: Vec<BaseColumn>) -> Vec<BaseColumn> {
 /// Counts how often each table value is looked up by the component (padding rows included).
 fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32], act_mult: &mut std::collections::BTreeMap<u32, (usize, Vec<u32>)>) {
     let rows = 1usize << c.kind.log_size();
+    let mut slot = 0usize;
     for u in c.kind.uses() {
+        // (every range lookup is a slot, whatever its source: the copy of the table follows from its number)
+        let group = if matches!(u, Use::Range { .. }) {
+            slot += 1;
+            super::kind::range_group(c.range_start, slot - 1, c.kind.log_size()) as usize
+        } else {
+            0
+        };
         match u {
             Use::Range { value: Src::Col(i), offset } => {
                 for row in 0..rows {
                     let v = (c.base[i].at(row) + BaseField::from(offset)).0; // in M31: a negative value is p - |x|
                     if v <= TABLE_MAX {
-                        mult[v as usize] += 1;
+                        if let Some(m) = mult.get_mut(group * TABLE_ROWS + v as usize) {
+                            *m += 1;
+                        }
                     }
                 }
             }
@@ -869,18 +895,35 @@ pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups) -> (Vec<Eval>, Ve
     for c in &t.components {
         let log_size = c.kind.log_size();
         let uses = c.kind.uses();
+        // the copy of the range table of every range lookup (its slot: its number among the range lookups of a row)
+        let mut slot = 0usize;
+        let group_of: Vec<u32> = uses
+            .iter()
+            .map(|u| {
+                if matches!(u, Use::Range { .. }) {
+                    slot += 1;
+                    super::kind::range_group(c.range_start, slot - 1, log_size)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let tagged: Vec<(Use, u32)> = uses.iter().copied().zip(group_of).collect();
         let mut logup = LogupTraceGenerator::new(log_size);
-        for chunk in &uses.iter().chunks(2) {
+        for chunk in &tagged.iter().chunks(2) {
             let chunk = chunk.collect_vec();
             let mut col = logup.new_col();
             for vec_row in 0..(1usize << (log_size - LOG_N_LANES)) {
-                let frac = |u: &Use| -> (PackedSecureField, PackedSecureField) {
+                let frac = |tagged: &(Use, u32)| -> (PackedSecureField, PackedSecureField) {
+                    let (u, group) = tagged;
                     match *u {
                         Use::Range { value, offset } => {
                             let v = packed(c, value, vec_row) + PackedBaseField::broadcast(BaseField::from(offset));
-                            (numerator(c, Num::One, vec_row), lookups.range_elements().combine(&[v]))
+                            (numerator(c, Num::One, vec_row), lookups.range_elements().combine(&[PackedBaseField::broadcast(BaseField::from(*group)), v]))
                         }
-                        Use::RangeYield { value, num } => (numerator(c, num, vec_row), lookups.range_elements().combine(&[packed(c, value, vec_row)])),
+                        Use::RangeYield { group, value, num } => {
+                            (numerator(c, num, vec_row), lookups.range_elements().combine(&[packed(c, group, vec_row), packed(c, value, vec_row)]))
+                        }
                         Use::Tensor { tag, i, j, value, num } => {
                             let tag = PackedBaseField::broadcast(BaseField::from(tag));
                             let den = lookups.tensor_elements().combine(&[tag, packed(c, i, vec_row), packed(c, j, vec_row), packed(c, value, vec_row)]);

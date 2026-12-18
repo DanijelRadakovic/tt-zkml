@@ -198,7 +198,7 @@ impl CpuModel {
                 let bq: Vec<i32> = layer.bias.iter().map(|b| spec::quantize_float_bits(b.to_bits(), ke).expect("a bias in range")).collect();
                 acc.chunks_mut(n).for_each(|row| row.iter_mut().zip(&bq).for_each(|(a, b)| *a += b));
             }
-            let mut spec = LayerSpec { m, k, n, act: layer.act, ko: 0, kw: layer.kw, kx, bits, bias: !layer.bias.is_empty(), skip_from: None, input_from: Option::None, zin: layer.zin, geo: Default::default() };
+            let mut spec = LayerSpec { m, k, n, act: layer.act, ko: 0, kw: layer.kw, kx, bits, bias: !layer.bias.is_empty(), skip_from: None, input_from: Option::None, zin: layer.zin, geo: Default::default(), wq: false };
             spec.ko = choose_ko_for(&acc, bits);
             let e = spec::layer_exponent(e_in, spec.kw, spec.ko, bits);
             // the requantization (with ReLU) of every accumulator, and the softmax of every row where the layer has one: row by row

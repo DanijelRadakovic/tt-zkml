@@ -445,7 +445,8 @@ fn a_bias_that_rounds_to_2_pow_23_is_refused() {
 /// `MAX_SHIFT_WIDE` 20 now, and it is proven.
 #[test]
 fn a_saturated_layer_with_a_large_bias_is_proven() {
-    for (bits, k, plain_shift) in [(BITS_NARROW, MAX_K, 20i32), (BITS_WIDE, MAX_K_WIDE, 18)] {
+    // (8192 inputs: the limit of every 7-bit layer when this was found, and still the one of a layer with a skip connection)
+    for (bits, k, plain_shift) in [(BITS_NARROW, MAX_K_SKIP, 20i32), (BITS_WIDE, MAX_K_WIDE, 18)] {
         let run = |bias_units: i64| {
             // inputs of qmax and weights of 127 everywhere: both exponents are 0, q_x = qmax, q_w = 127, and a bias float is its own value
             let (x, w) = (vec![((1 << bits) - 1) as f32; k], vec![127.0f32; k]);

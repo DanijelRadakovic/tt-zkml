@@ -12,7 +12,7 @@ use super::act::table_len;
 use super::spec::{Geo, ACC_LIMBS, Activation, LIMB_BASE, LayerSpec, MAX_SKIP_ROUND, MAX_SKIP_SHIFT, Mode, acc_exponent, exponents, skip_shift};
 use crate::witness::float_parts;
 
-relation!(RangeLookup, 1);
+relation!(RangeLookup, 2);
 relation!(TensorLookup, 4);
 relation!(FloatLookup, 6);
 relation!(Pow2Lookup, 2);
@@ -40,7 +40,7 @@ impl Lookups {
         }
     }
 
-    pub(super) fn range_elements(&self) -> &stwo_constraint_framework::logup::LookupElements<1> {
+    pub(super) fn range_elements(&self) -> &stwo_constraint_framework::logup::LookupElements<2> {
         &self.range.0
     }
 
@@ -346,6 +346,14 @@ pub enum Kind {
     /// A float tensor and its quantization: `tid` is 0 for the input, `l + 1` for the weights of layer `l`; `kexp` the exponent of its scaler.
     /// `skips`: how many layers add this tensor through a skip connection (the input of the network only).
     Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32, skips: u32 },
+    /// The weights of a layer whose commitment holds them QUANTIZED (`LayerSpec::wq`): a row per weight, the committed integer
+    /// (one model column), checked to be in `-127 ..= 127` and handed to the matmul rows that read it. No float, no rounding:
+    /// the quantization was done when the model was committed, and the exponent `kw` is stated by the commitment.
+    ///
+    /// `slots`: the weights of one row ([`qweight_slots`]). A large tensor has many weights per row: the same number of cells
+    /// in a component that is short and wide, because the memory of a proof is not only its cells but also the hash trees and
+    /// the FRI layers, which follow the number of ROWS of the tallest component. Weight `r` is in row `r / slots`, slot `r % slots`.
+    QWeights { layer: usize, spec: LayerSpec, slots: usize },
     /// The bias of a layer, quantized at the exponent `kexp` of its accumulator ([`BCols`]): `n` rows, each read by the `m` matmul rows of
     /// its column.
     Bias { layer: usize, spec: LayerSpec, kexp: i32 },
@@ -354,7 +362,9 @@ pub enum Kind {
     /// `next`: the layers that read the output with a geometry (a convolution, a pooling, a layer on a feature map; at most
     /// two): every element then has its own number of reads by each ([`LayerSpec::reads`]), on top of `consumers`.
     Requant { layer: usize, spec: LayerSpec, consumers: u32, act: Option<ActUse>, next: [Option<LayerSpec>; 2] },
-    Table,
+    /// The range table: `groups` copies of the values `0 ..= 254`, a tuple `(group, value)` per row. A range lookup names the
+    /// copy it uses ([`range_starts`]): no copy is used `p` times, whatever the size of the statement.
+    Table { groups: u32 },
     /// The powers of two used by the quantization.
     Pow2Table,
     /// The tables of one table activation: a row `(exponent index, r, T[r])` for every exponent and every `r` in `-127 ..= 127` (`bits`: 10 for
@@ -442,6 +452,29 @@ pub struct PreCol {
     pub values: Vec<u32>,
 }
 
+/// The weights of one row of [`Kind::QWeights`] for a tensor of `weights` weights: 1 up to `2^16` weights, then the power of
+/// two that keeps the component at `2^16` rows, at most 1024 (every slot is 6 columns, and a column costs about 0.5 KB of proof).
+pub fn qweight_slots(weights: usize) -> usize {
+    #[allow(unused_mut)]
+    let mut rows_log = QWEIGHT_ROWS_LOG;
+    #[cfg(any(test, feature = "forgery"))]
+    QWEIGHT_ROWS_LOG_TEST.with(|t| {
+        if t.get() != 0 {
+            rows_log = t.get()
+        }
+    });
+    weights.div_ceil(1 << rows_log).next_power_of_two().min(QWEIGHT_MAX_SLOTS)
+}
+pub const QWEIGHT_ROWS_LOG: u32 = 16;
+pub const QWEIGHT_MAX_SLOTS: usize = 1024;
+
+#[cfg(any(test, feature = "forgery"))]
+thread_local! {
+    /// For the tests: a smaller number of rows (its logarithm; 0: [`QWEIGHT_ROWS_LOG`]) so that a small tensor has several weights
+    /// per row. Read where the components of a statement are listed, on the thread that asks for a commitment, a proof or its check.
+    pub static QWEIGHT_ROWS_LOG_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub fn table_pre_id() -> String {
     "tt_zkml_range_table".to_string()
 }
@@ -477,7 +510,12 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         // `validate_exponents` refuses a real statement outside the range)
         let skip = spec.skip_from.map(|s| (s, skip_shift(specs, l).unwrap_or(0).clamp(-MAX_SKIP_ROUND, MAX_SKIP_SHIFT) as i32));
         kinds.push(Kind::Matmul { layer: l, spec, skip });
-        kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0 });
+        if spec.wq {
+            // (the commitment holds the quantized weights: they are read as they are)
+            kinds.push(Kind::QWeights { layer: l, spec, slots: qweight_slots(spec.k * spec.n) });
+        } else {
+            kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0 });
+        }
         if spec.bias {
             // (right after the weights of its layer: the order of the columns of the committed model)
             kinds.push(Kind::Bias { layer: l, spec, kexp: acc_exponent(specs, l).clamp(-1000, 1000) as i32 });
@@ -499,7 +537,7 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     if let Some(last) = specs.last() {
         kinds.push(Kind::Output { spec: *last, eout: exps[specs.len() - 1].1.clamp(-1000, 1000) as i32, tag: tag_fout(specs.len()) });
     }
-    kinds.push(Kind::Table);
+    kinds.push(Kind::Table { groups: range_groups(&kinds) });
     kinds.push(Kind::Pow2Table);
     // The activation tables: they depend on the activations of the layers only (not on the exponents of a proof: a table component holds the tables of
     // every exponent), so the constants of a statement follow from the architecture.
@@ -515,8 +553,8 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
 }
 
 /// The number of lookups into the range table of all components (each row of each component, padding included). LogUp proves equality of counts
-/// modulo p only, per tuple: if one value outside the range table could be used p times, it would cancel. Statements must stay below the modulus
-/// (checked by `check_lookup_budget`). The other relations need no budget, for another reason than their total number of uses (the tensor relation
+/// modulo p only, per tuple: if one value outside the range table could be used p times, it would cancel. So no tuple may be used p times: the
+/// range lookups are spread over copies of the table ([`range_starts`]; `check_lookup_budget` checks every copy). The other relations need no budget, for another reason than their total number of uses (the tensor relation
 /// is used more often than the range relation): the index part of each of their tuples is a preprocessed constant, so a wrong VALUE at one index can
 /// be used at most as often as that index occurs (n, m or once; the hit counters at most once per row), far below p. Power-of-two tuples are used once
 /// per tensor row, fewer than the range lookups. The lookups into the activation tables are counted here too (their tuples `(table, exponent index,
@@ -529,11 +567,90 @@ pub fn range_lookups(kinds: &[Kind]) -> u128 {
         .sum()
 }
 
+/// A copy of the range table takes the range lookups that start within `2^RANGE_GROUP_LOG` lookups of the statement.
+///
+/// The lookups of a statement are counted in the order of its components, and within a component in the order of its lookups
+/// ("slots": one per row each); a slot goes to the copy `count >> RANGE_GROUP_LOG`, `count` the lookups in front of it. A copy
+/// then has fewer than `2^30` lookups plus one slot, and a slot has the rows of one component, at most `2^MAX_SLOT_LOG`: below
+/// `p`, which is what LogUp needs of the uses of a tuple. (One table for everything bounded a whole statement by `p`: 82 million
+/// weights. Until 2026-12-18.) A statement of fewer than `2^30` range lookups has one copy, as it always had.
+pub const RANGE_GROUP_LOG: u32 = 30;
+/// The largest number of rows of a component (`check_lookup_budget`).
+pub const MAX_SLOT_LOG: u32 = 28;
+const _: () = assert!((1u64 << RANGE_GROUP_LOG) + (1u64 << MAX_SLOT_LOG) < (1u64 << 31) - 1);
+
+fn range_slots(kind: &Kind) -> u64 {
+    if kind.is_table() { 0 } else { kind.uses().iter().filter(|u| matches!(u, Use::Range { .. })).count() as u64 }
+}
+
+/// For every component, the number of range lookups of the components in front of it: its slot `s` (the `s`-th range lookup of
+/// a row) uses the copy `(start + s * rows) >> RANGE_GROUP_LOG` of the range table.
+pub fn range_starts(kinds: &[Kind]) -> Vec<u64> {
+    let mut at = 0u64;
+    kinds
+        .iter()
+        .map(|k| {
+            let start = at;
+            at += range_slots(k) << k.log_size();
+            start
+        })
+        .collect()
+}
+
+/// The copies of the range table a statement of these components (the tables not among them) needs.
+pub fn range_groups(kinds: &[Kind]) -> u32 {
+    let total: u64 = kinds.iter().map(|k| range_slots(k) << k.log_size()).sum();
+    (total.saturating_sub(1) >> group_log()) as u32 + 1
+}
+
+/// For the tests: a smaller size of a copy of the range table (its logarithm; 0: [`RANGE_GROUP_LOG`]), so that a small statement
+/// has many copies. One value for the whole process: a test that sets it is a test program of its own.
+#[cfg(any(test, feature = "forgery"))]
+pub static RANGE_GROUP_LOG_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn group_log() -> u32 {
+    #[cfg(any(test, feature = "forgery"))]
+    {
+        let v = RANGE_GROUP_LOG_TEST.load(std::sync::atomic::Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+    }
+    RANGE_GROUP_LOG
+}
+
+/// The copy of the range table that slot `slot` of a component of `2^log_size` rows uses.
+pub(super) fn range_group(start: u64, slot: usize, log_size: u32) -> u32 {
+    ((start + ((slot as u64) << log_size)) >> group_log()) as u32
+}
+
 /// Refuses statements whose range lookups could reach the field size.
 pub fn check_lookup_budget(kinds: &[Kind]) -> Result<(), String> {
-    let total = range_lookups(kinds);
-    if total >= (1u128 << 31) - 1 {
-        return Err(format!("the statement needs {total} range lookups, at least the field size: LogUp counts would wrap"));
+    let p = (1u128 << 31) - 1;
+    // a copy of the range table: fewer than 2^30 lookups and one slot (the rows of one component)
+    if let Some(k) = kinds.iter().find(|k| !k.is_table() && k.log_size() > MAX_SLOT_LOG) {
+        return Err(format!("a component of the statement has 2^{} rows, more than 2^{MAX_SLOT_LOG}: the lookups of one of its columns could reach the field size", k.log_size()));
+    }
+    let starts = range_starts(kinds);
+    let groups = kinds.iter().find_map(|k| if let Kind::Table { groups } = k { Some(*groups) } else { None }).unwrap_or(1);
+    let mut per_group = vec![0u128; groups as usize];
+    for (k, start) in kinds.iter().zip(&starts) {
+        for slot in 0..range_slots(k) as usize {
+            let g = range_group(*start, slot, k.log_size()) as usize;
+            if g >= per_group.len() {
+                return Err("the statement has range lookups for a copy of the range table that it does not have".into());
+            }
+            per_group[g] += 1u128 << k.log_size();
+        }
+    }
+    if let Some(n) = per_group.iter().find(|n| **n >= p) {
+        return Err(format!("a copy of the range table has {n} lookups, at least the field size: LogUp counts would wrap"));
+    }
+    // the tables of the activations and of the powers of two have one copy each: all their lookups together
+    let other = |f: &dyn Fn(&Use) -> bool| -> u128 { kinds.iter().filter(|k| !k.is_table()).map(|k| (k.uses().iter().filter(|u| f(u)).count() as u128) << k.log_size()).sum() };
+    let (act, pow2) = (other(&|u| matches!(u, Use::Act { .. })), other(&|u| matches!(u, Use::Pow2 { .. })));
+    if act >= p || pow2 >= p {
+        return Err(format!("the statement needs {act} lookups into the activation tables and {pow2} into the table of powers of two, at least the field size: LogUp counts would wrap"));
     }
     Ok(())
 }
@@ -579,7 +696,7 @@ pub(super) enum Use {
     /// `value + offset` is looked up in the range table.
     Range { value: Src, offset: u32 },
     /// The table's own row: yields its value `-mult` times.
-    RangeYield { value: Src, num: Num },
+    RangeYield { group: Src, value: Src, num: Num },
     /// A tuple of the tensor relation.
     Tensor { tag: u32, i: Src, j: Src, value: Src, num: Num },
     /// A tuple of the public float relation.
@@ -853,8 +970,9 @@ impl Kind {
             Kind::Bias { spec, .. } => log_rows(spec.n),
             Kind::Tensor { spec, which: Which::X, .. } => log_rows(spec.input_dims().0 * spec.input_dims().1),
             Kind::Tensor { spec, which: Which::W, .. } => log_rows(spec.k * spec.n),
+            Kind::QWeights { spec, slots, .. } => log_rows((spec.k * spec.n).div_ceil(*slots)),
             Kind::Requant { spec, .. } => log_rows(spec.matmul_rows()),
-            Kind::Table => TABLE_LOG_SIZE,
+            Kind::Table { groups } => log_rows(*groups as usize * TABLE_ROWS).max(TABLE_LOG_SIZE),
             Kind::Pow2Table => POW2_LOG_SIZE,
             Kind::ActTable { act, bits, .. } => log_rows(act.n_tables_bits(*bits) * table_len(*bits)),
             Kind::Softmax { spec, .. } => log_rows(spec.m),
@@ -864,7 +982,7 @@ impl Kind {
 
     /// The tables of the lookups (their only trace column is a multiplicity).
     pub fn is_table(&self) -> bool {
-        matches!(self, Kind::Table | Kind::Pow2Table | Kind::ActTable { .. })
+        matches!(self, Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. })
     }
 
     fn prefix(&self) -> String {
@@ -872,9 +990,10 @@ impl Kind {
             Kind::Matmul { layer, .. } => format!("tt_zkml_l{layer}_matmul"),
             Kind::Tensor { layer, which: Which::X, .. } => format!("tt_zkml_l{layer}_x"),
             Kind::Tensor { layer, which: Which::W, .. } => format!("tt_zkml_l{layer}_w"),
+            Kind::QWeights { layer, .. } => format!("tt_zkml_l{layer}_qw"),
             Kind::Bias { layer, .. } => format!("tt_zkml_l{layer}_bias"),
             Kind::Requant { layer, .. } => format!("tt_zkml_l{layer}_requant"),
-            Kind::Table => "tt_zkml_range".to_string(),
+            Kind::Table { .. } => "tt_zkml_range".to_string(),
             Kind::Pow2Table => "tt_zkml_pow2".to_string(),
             Kind::ActTable { aid, .. } => format!("tt_zkml_act{aid}"),
             Kind::Softmax { layer, .. } => format!("tt_zkml_l{layer}_softmax"),
@@ -897,9 +1016,12 @@ impl Kind {
             Kind::Matmul { spec, .. } if spec.geo != Geo::Dense => &["m", "n", "real", "base"],
             Kind::Matmul { .. } => &["m", "n", "real"],
             Kind::Tensor { .. } => &["i", "j", "mult", "real"],
+            // (`idx`: the place `i * n + j` in its tensor of the first weight of the row; how often a weight of the row is read,
+            // 0 where there is none: `mult` for the slots the last row still has, `mult_full` for the others)
+            Kind::QWeights { .. } => &["idx", "mult", "mult_full"],
             Kind::Bias { .. } => &["j", "real", "mult"],
             Kind::Requant { .. } => &["i", "j", "real", "mult"],
-            Kind::Table => return vec![table_pre_id()],
+            Kind::Table { .. } => return vec![table_pre_id(), "tt_zkml_range_group".to_string()],
             Kind::Pow2Table => &["sh", "p2"],
             Kind::ActTable { .. } => &["e", "r", "out"],
             Kind::Softmax { .. } => &["i", "real", "mult"],
@@ -914,6 +1036,7 @@ impl Kind {
     pub fn model_ids(&self) -> Vec<String> {
         match self {
             Kind::Tensor { layer, which: Which::W, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_w{layer}_{n}")).collect(),
+            Kind::QWeights { layer, slots, .. } => (0..*slots).map(|p| format!("tt_zkml_model_w{layer}_q{p}")).collect(),
             Kind::Bias { layer, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_b{layer}_{n}")).collect(),
             _ => Vec::new(),
         }
@@ -964,6 +1087,15 @@ impl Kind {
                     build(&|r| (r < real) as u32),
                 ]
             }
+            Kind::QWeights { spec, slots, .. } => {
+                // every weight is read by the m matmul rows of its column; the last row with weights may have fewer than `slots`
+                let real = (spec.k * spec.n).div_ceil(*slots);
+                vec![
+                    build(&|r| if r < real { (r * slots) as u32 } else { 0 }),
+                    build(&|r| if r < real { spec.m as u32 } else { 0 }),
+                    build(&|r| if r + 1 < real { spec.m as u32 } else { 0 }),
+                ]
+            }
             Kind::Requant { spec, consumers, next, .. } => {
                 let real = spec.matmul_rows();
                 vec![
@@ -973,7 +1105,14 @@ impl Kind {
                     build(&|r| if r < real { *consumers + next.iter().flatten().map(|n| n.reads(r / spec.n, r % spec.n)).sum::<u32>() } else { 0 }),
                 ]
             }
-            Kind::Table => vec![build(&|r| r.min(TABLE_MAX as usize) as u32)],
+            Kind::Table { groups } => {
+                // row g * 256 + v is (g, min(v, 254)); the rows after the last copy repeat its last tuple (and are never booked)
+                let real = *groups as usize * TABLE_ROWS;
+                vec![
+                    build(&|r| if r < real { (r % TABLE_ROWS).min(TABLE_MAX as usize) as u32 } else { TABLE_MAX }),
+                    build(&|r| (r / TABLE_ROWS).min(*groups as usize - 1) as u32),
+                ]
+            }
             Kind::Pow2Table => vec![build(&|r| (r as u32 + 1).min(POW2_MAX_SHIFT)), build(&|r| 1u32 << (r as u32 + 1).min(POW2_MAX_SHIFT))],
             Kind::ActTable { act, bits, .. } => {
                 // row e * 255 + (r + 127) is (e, r, T_e[r]) (10 bits: e * 2047 + (r + 1023)); the rows after the last one repeat it (a valid
@@ -1014,8 +1153,9 @@ impl Kind {
             Kind::Matmul { spec, skip, .. } => 2 * spec.k + 1 + spec.bias as usize + skip.is_some() as usize + if skip.is_some_and(|(_, d)| d < 0) { SrCols::EXTRA } else { 0 },
             Kind::Bias { .. } => BCols::new().total,
             Kind::Tensor { kexp, .. } => self.qcols(*kexp).total,
+            Kind::QWeights { slots, .. } => *slots,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
-            Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => 1,
+            Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => 1,
             Kind::Softmax { spec, .. } => SmCols::of(spec).total,
             Kind::Output { spec, .. } => OutCols::of(spec.bits).total,
             Kind::MaxPool { .. } => MpCols::TOTAL,
@@ -1037,7 +1177,9 @@ impl Kind {
                     // (with padding: read only where the position of the window is inside the image; the value is 0 elsewhere)
                     let num = if spec.padded() { Num::Pre(4 + kk % spec.taps()) } else { Num::Pre(2) };
                     uses.push(Use::Tensor { tag: tag_x(spec.input_from.map_or(*layer, |s| s as usize + 1)), i, j, value: Src::Col(kk), num });
-                    uses.push(Use::Tensor { tag: tag_w(*layer), i: Src::Const(kk as u32), j: Src::Pre(1), value: Src::Col(k + kk), num: Num::Pre(2) });
+                    // weight (kk, n): by its row and column, or (weights committed quantized) by its place `kk * n + j` alone
+                    let (wi, wj) = if spec.wq { (Src::Const(0), Src::PreAdd(1, (kk * spec.n) as u32)) } else { (Src::Const(kk as u32), Src::Pre(1)) };
+                    uses.push(Use::Tensor { tag: tag_w(*layer), i: wi, j: wj, value: Src::Col(k + kk), num: Num::Pre(2) });
                 }
                 uses.push(Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(2 * k), num: Num::NegPre(2) });
                 // a real row reads the bias of its column, and the activation its skip connection adds: element (i, j) of the output of
@@ -1069,6 +1211,16 @@ impl Kind {
                 ];
                 uses.extend(b.ml.iter().chain(&b.qal).chain(&b.half).chain(&b.v1).chain(&b.v2).chain(&b.nowrap).chain(&b.top).map(|&i| range0(i)));
                 uses
+            }
+            Kind::QWeights { layer, spec, slots } => {
+                // every weight of the row at its place, as often as the matmul rows read it; and it is a weight: -127 ..= 127
+                let in_last = spec.k * spec.n - ((spec.k * spec.n).div_ceil(*slots) - 1) * slots; // the weights of the last row
+                (0..*slots)
+                    .flat_map(|p| {
+                        let num = Num::NegPre(if p < in_last { 1 } else { 2 });
+                        [Use::Tensor { tag: tag_w(*layer), i: Src::Const(0), j: Src::PreAdd(0, p as u32), value: Src::Col(p), num }, Use::Range { value: Src::Col(p), offset: OFFSET }]
+                    })
+                    .collect()
             }
             Kind::Tensor { layer, which, kexp, tid, .. } => {
                 let tag = match which {
@@ -1168,7 +1320,7 @@ impl Kind {
                 }
                 uses
             }
-            Kind::Table => vec![Use::RangeYield { value: Src::Pre(0), num: Num::NegCol(0) }],
+            Kind::Table { .. } => vec![Use::RangeYield { group: Src::Pre(1), value: Src::Pre(0), num: Num::NegCol(0) }],
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
             Kind::ActTable { aid, .. } => vec![Use::ActYield { aid: *aid, e: Src::Pre(0), r: Src::Pre(1), out: Src::Pre(2), num: Num::NegCol(0) }],
             Kind::MaxPool { layer, spec, .. } => {
@@ -1233,8 +1385,10 @@ impl Kind {
         };
         match self {
             Kind::Matmul { spec, skip, .. } => {
-                // acc = x @ w + b + a * 2^d. No wrap: the dot product is below 2^28, the bias below 2^29 (its limbs; an honest one below
-                // 2^23) and |a| * 2^d <= 1023 * 2^20 < 2^30 (a is an activation, range checked where it is made; d <= MAX_SKIP_SHIFT).
+                // acc = x @ w + b + a * 2^d. No wrap: |x @ w| <= 127 * 127 * MAX_K < 2^29 (1023 * 127 * MAX_K_WIDE < 2^28 with wide
+                // activations), |b| < 2^23 (the bias row), |a| * 2^d <= 1023 * 2^20 < 2^30 only for a layer of at most MAX_K_SKIP inputs
+                // (a is an activation, range checked where it is made; d <= MAX_SKIP_SHIFT), and the accumulator itself is bounded by the
+                // requantization that reads it, 127 * 2^MAX_SHIFT: the sum of the four stays below p (the assertions at `MAX_K`).
                 let k = spec.k;
                 let dot = (0..k).map(|kk| cols[kk].clone() * cols[k + kk].clone()).reduce(|a, b| a + b).expect("K >= 1");
                 let mut sum = dot;
@@ -1322,7 +1476,7 @@ impl Kind {
                 eval.add_constraint(not_e.clone() * (limb_sum(&b.v1) - (half_p2.clone() - one.clone() + r.clone())));
                 eval.add_constraint(not_e * (limb_sum(&b.v2) - (half_p2 - one - r)));
             }
-            Kind::Table | Kind::Pow2Table | Kind::ActTable { .. } => {}
+            Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => {}
             Kind::MaxPool { .. } => {
                 // The maximum of four inputs: see `MpCols`.
                 let one = E::F::one();
@@ -1423,6 +1577,12 @@ impl Kind {
                 // S3: exactly one element is marked as the largest; S4: S is the sum of the E_j (at least 4096: the marked element has d = 0)
                 eval.add_constraint(z_sum - one);
                 eval.add_constraint(s - e_sum);
+            }
+            Kind::QWeights { .. } => {
+                // every weight is the committed one (tree 0), slot by slot; where the commitment has no weight it holds 0
+                for (q, committed) in cols.iter().zip(model) {
+                    eval.add_constraint(q.clone() - committed.clone());
+                }
             }
             Kind::Tensor { kexp, .. } => {
                 let qc = self.qcols(*kexp);
@@ -1610,6 +1770,9 @@ impl Kind {
 pub struct NetEval {
     pub kind: Kind,
     pub lookups: Lookups,
+    /// The range lookups of the components in front of this one ([`range_starts`]): it decides the copies of the range table
+    /// the component uses.
+    pub range_start: u64,
 }
 
 impl FrameworkEval for NetEval {
@@ -1650,14 +1813,18 @@ impl FrameworkEval for NetEval {
                 Num::Sum(i, j) => (cols[i].clone() + cols[j].clone()).into(),
             }
         };
+        let mut slot = 0usize;
         for u in self.kind.uses() {
             match u {
                 Use::Range { value: v, offset } => {
+                    // the copy of the range table of this slot: a constant of the statement
+                    let group = E::F::from(BaseField::from(range_group(self.range_start, slot, self.kind.log_size())));
+                    slot += 1;
                     let shifted = value(v) + E::F::from(BaseField::from(offset));
-                    eval.add_to_relation(RelationEntry::new(&self.lookups.range, E::EF::one(), &[shifted]));
+                    eval.add_to_relation(RelationEntry::new(&self.lookups.range, E::EF::one(), &[group, shifted]));
                 }
-                Use::RangeYield { value: v, num: n } => {
-                    eval.add_to_relation(RelationEntry::new(&self.lookups.range, num(n), &[value(v)]));
+                Use::RangeYield { group: g, value: v, num: n } => {
+                    eval.add_to_relation(RelationEntry::new(&self.lookups.range, num(n), &[value(g), value(v)]));
                 }
                 Use::Tensor { tag, i, j, value: v, num: n } => {
                     eval.add_to_relation(RelationEntry::new(&self.lookups.tensor, num(n), &[E::F::from(BaseField::from(tag)), value(i), value(j), value(v)]));
@@ -1725,8 +1892,8 @@ pub fn public_sum(specs: &[LayerSpec], output: &[f32], input: &[f32], lookups: &
         sum -= tensor(tag_fhit(0), 0, 0, BaseField::zero());
     }
     for (l, spec) in specs.iter().enumerate() {
-        // (nor weights)
-        if spec.kw < 127 && !spec.is_max_pool() {
+        // (nor weights; nor is there a float to be the largest where the commitment holds the quantized weights)
+        if spec.kw < 127 && !spec.is_max_pool() && !spec.wq {
             sum -= tensor(tag_fhit(l as u32 + 1), 0, 0, BaseField::zero());
         }
     }

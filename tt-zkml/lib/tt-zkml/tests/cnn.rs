@@ -221,7 +221,7 @@ fn float_net(m: &ModelFile, batch: usize, x: &[f32]) -> Vec<f64> {
         let w = &m.weights[l];
         let n = layer.out_features as usize;
         let b = |j: usize| if layer.bias { m.biases[l][j] as f64 } else { 0.0 };
-        let spec = LayerSpec { m: batch, k: layer.in_features as usize, n, act: layer.activation, ko: 0, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo };
+        let spec = LayerSpec { m: batch, k: layer.in_features as usize, n, act: layer.activation, ko: 0, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo, wq: false };
         let (oh, ow) = spec.out_positions();
         let spec = LayerSpec { m: batch * oh * ow, ..spec };
         let mut y = Vec::with_capacity(spec.m * n);
@@ -338,7 +338,7 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
     ] {
         // (a max pooling has no scale of its own: ko = 0)
         let ko = if matches!(layer.geo, Geo::MaxPool { .. }) { 0 } else { -1 };
-        let s = LayerSpec { m: batch, k: layer.in_features as usize, n: layer.out_features as usize, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo };
+        let s = LayerSpec { m: batch, k: layer.in_features as usize, n: layer.out_features as usize, act: Activation::None, ko, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo, wq: false };
         let (oh, ow) = s.out_positions();
         let s = LayerSpec { m: batch * oh * ow, ..s };
         validate(&[s]).unwrap();
@@ -371,7 +371,7 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
         }
     }
     // an odd side: the last row and column of a 2 x 2 pooling are read by nothing
-    let s = LayerSpec { m: 2 * 3, k: 4, n: 2, act: Activation::None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: Geo::Conv { h: 5, w: 7, c: 2, kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0 } };
+    let s = LayerSpec { m: 2 * 3, k: 4, n: 2, act: Activation::None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: None, input_from: Option::None, zin: 7, geo: Geo::Conv { h: 5, w: 7, c: 2, kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0 }, wq: false };
     assert_eq!((s.reads(4 * 7, 0), s.reads(6, 1), s.reads(0, 0)), (0, 0, 1));
 }
 
@@ -743,7 +743,7 @@ fn vgg11_and_vgg16_at_full_size() {
         let m = model(layers, 77, true);
         let params: usize = m.weights.iter().chain(&m.biases).map(|w| w.len()).sum();
         let macs: u64 = m.layers.iter().filter(|l| l.weights() > 0).map(|l| {
-            let s = LayerSpec { m: 1, k: l.in_features as usize, n: l.out_features as usize, act: None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: l.geo };
+            let s = LayerSpec { m: 1, k: l.in_features as usize, n: l.out_features as usize, act: None, ko: -1, kw: 0, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: l.geo, wq: false };
             let (oh, ow) = s.out_positions();
             (oh * ow * s.k * s.n) as u64
         }).sum();

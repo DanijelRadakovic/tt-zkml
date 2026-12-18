@@ -119,6 +119,11 @@ constexpr uint32_t layers_arg_save_x(uint32_t w) { return w >> 30; }
 /// (With 7-bit activations every d up to 20 runs and has a proof; with 10 bits every d up to 19, and d = 20 while the accumulators
 /// stay within `1023 * 2^20`, `max_requant_shift`: README.md, "Notes".)
 constexpr int32_t max_skip_shift = 20;
+/// With 10-bit activations the largest d is 19 (2026-12-18): with d = 20 the added activations alone reach 2^30 - 2^20, an accumulator
+/// can pass 2^30, and the proof system, whose field has 31 bits, cannot tell such an accumulator from a negative one. The device
+/// would compute such a run; the host refuses it, as the prover and the verifier do (tt-zkml, spec.rs, MAX_SKIP_SHIFT_WIDE).
+constexpr int32_t max_skip_shift_wide = 19;
+constexpr int32_t max_skip_shift_of(uint32_t activation_bits) { return activation_bits == 10 ? max_skip_shift_wide : max_skip_shift; }
 /// A source that is FINER than the accumulator (d < 0) is rounded to it: the added value is `RNE(a / 2^s)`, round half to even, with
 /// `s = min(-d, max_skip_round)`. Beyond 11 bits every activation (at most 1023) rounds to 0, so any negative d is supported. The same
 /// integer code on the device (the vector unit, `acc_init_round_body`), in the reference of the tests and in the proofs (`skip_round`

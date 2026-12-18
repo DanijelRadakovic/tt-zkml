@@ -566,14 +566,18 @@ fn edge_cases(device: &Device, st: &mut Stats) {
         net.input = (0..32 * 64).map(|i| if (i / 64) % 2 == 0 { 1023.0 / 512.0 } else { -1023.0 / 512.0 }).collect();
         net.model.weights[0] = identity(64);
         net.model.weights[1] = vec![2f32.powi(-14); 64 * 64]; // kw = 20, every q_w = 64
-        let w = net.simulate_raw().unwrap();
-        assert_eq!((w.specs[1].kw, spec::skip_shift(&w.specs, 1), w.specs[1].ko), (20, Some(20), -21));
-        assert!(w.acc[1].iter().any(|a| *a < -(1023 << 20)) && w.acc[1].iter().any(|a| *a > 1023 << 20));
-        let out = case(device, st, &net, &["1x1"], Expect::Simulation);
-        // (since round 12 the host refuses such a run itself, with a message: R11-D1 is fixed. Before, it returned the trace, whose
-        // values were the defined ones, and only the prover refused.)
-        assert!(matches!(&out[0], Outcome::HostRefused(m) if m.contains("requantization shift of 21")), "{out:?}");
-        assert!(st.beyond.is_empty(), "the device's values at the exponent -21 are not the defined ones: {:?}", st.beyond);
+        // (2026-12-18: the shift 20 of a skip connection is refused with 10 bits, by the simulation and by the host, before the
+        // requantization is looked at: an accumulator beyond 2^30 is also a negative number in the field of the proofs, and a
+        // prover could present it so. The run below does not reach the device's requantizer any more.)
+        let e = net.simulate_raw().expect_err("the shift 20 of a 10-bit skip connection is simulated");
+        assert!(e.contains("at most 19"), "{e}");
+        st.runs += 1;
+        match run_on(device, &net, "1x1", true) {
+            Outcome::HostRefused(m) if m.contains("skip connection") && m.contains("at most 19") => {
+                *st.refused.entry(format!("host (the shift of a skip connection): {}", category(&m))).or_default() += 1
+            }
+            o => st.findings.push(format!("10 bits, skip shift 20: {o:?}")),
+        }
     }
     // ---- (7) the limits of the operation are refused with a message
     let mut net = Net::new("three saved sources", Dtype::F32, 7, 32, vec![layer(32, 32, Relu), layer(32, 32, Relu), layer(32, 32, Relu), layer(32, 32, Relu).with_skip(-1), layer(32, 32, Relu).with_skip(0), layer(32, 32, None).with_skip(1)]);

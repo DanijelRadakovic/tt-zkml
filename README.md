@@ -73,14 +73,14 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
     | Activations | `d` that always works | `d` that can be refused | Refused always |
     |---|---|---|---|
     | 7 bits | up to 20 | - | above 20 |
-    | 10 bits | up to 19 | 20, when the added values are so near +-1023 that an accumulator passes `1023 * 2^20` | above 20 |
+    | 10 bits | up to 19 | - | above 19 |
 
-    "Always" is for every input and every layer the operation runs (up to 8192 inputs per layer with 7 bits, 2048 with 10, with a
+    "Always" is for every input and every layer the operation runs (up to 8192 inputs per layer with 7 bits, which is the limit of a layer with a skip connection, 2048 with 10, with a
     bias). The accumulator of such a layer is brought back to the width of an activation by a right shift, which the proof supports
-    up to 22 bits with 7-bit activations and up to 20 with 10 bits: that is what the largest accumulator needs. The one case that
-    is left, 10 bits at `d = 20`, would need 21: the bound of an accumulator would then be above the modulus of the proof's field
-    (31 bits), so it cannot be supported by a parameter. Such a run is refused with a message that names the layer; nothing wrong is
-    proven.
+    up to 22 bits with 7-bit activations and up to 20 with 10 bits: that is what the largest accumulator needs. With 10 bits
+    `d = 20` is refused for every input (since 2026-12-18): its accumulators can pass what the proof's field of 31 bits tells apart
+    from negative numbers. Until then such a run was accepted while its accumulators stayed small, and that left room for a false
+    proof (audit, section 32). A refused run names the layer in its message.
   - How likely the largest shifts are: `d` near 19 means that the source of the skip connection is about a million times coarser
     than the layer it is added to (2^19 to 2^20). That is unusual for a residual network, whose skip connection joins tensors of
     similar size: there `d` is a few bits.

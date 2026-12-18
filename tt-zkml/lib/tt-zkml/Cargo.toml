@@ -83,6 +83,21 @@ path = "tests/r9_wide.rs"
 required-features = ["forgery"]
 
 [[test]]
+name = "r19_range"
+path = "tests/r19_range.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r20_qweights"
+path = "tests/r20_qweights.rs"
+required-features = ["forgery"]
+
+[[test]]
+name = "r18_inputs"
+path = "tests/r18_inputs.rs"
+required-features = ["forgery"]
+
+[[test]]
 name = "cnn"
 path = "tests/cnn.rs"
 required-features = ["forgery"]

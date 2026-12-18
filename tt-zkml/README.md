@@ -63,6 +63,15 @@ commitment), the trace, the lookup trace, the constants of the statement (index 
 from the shapes alone; a `VerifyingKey` caches it per model and batch size) and the composition polynomial. Verification then costs nothing proportional
 to the model: about 0.04 s for a 256-512-256-64 network at batch 64, with a 2.2 MB proof and a 591-byte commitment.
 
+**A second commitment for large models: the quantized weights.** `tt-zkml commit --quantized-weights` and
+`tt-zkml prove --quantized-weights` (`ModelCommitment::new_quantized`, `proof::prove_quantized`) commit to the integers the device computes with
+(`q = RNE(w * 2^kw)`, in `[-127, 127]`) and to the exponent `kw` of every weight tensor, instead of the floats. A proof then reads the weights from the
+commitment and does not repeat their quantization, which is nearly all the memory of a proof of a large layer: one layer of 16,384 x 4096 weights takes
+29 s and 18 GiB instead of 321 s and 261 GiB, and the 25,088 x 4096 layer of VGG16 on ImageNet (refused with the float commitment) 51 s and 31 GiB. The
+outputs are the same. What is given up: this commitment does not bind the floats the integers were rounded from, and it shows the power of two above the
+largest weight of every tensor. The two commitments of a model have different ids, and a proof verifies against the one it was made for only. Weights per
+layer: `2^26` with the float commitment, `2^28` with the quantized one.
+
 **Not hidden in the cryptographic sense.** The proof is not zero knowledge (stwo does not blind the trace). The verifier is never given the weights, but
 every proof opens the committed columns at about 64 positions and one random point; these are evaluations of fixed polynomials, so a number of proofs of
 the order of (number of weights of the largest layer) / 65 determines them. Treat the commitment as "the verifier does not need the model", not as
@@ -97,7 +106,7 @@ Soundness: the constraints were audited (a manual review, an independent adversa
 those tests); see `docs/audit.md` for the findings (3 critical in the first version, all fixed), the argument for each component and the limits.
 The table activations were added later and audited in a fifth round (sections 10 and 11 of the audit document: one medium finding in the reading
 of old commitment files, several low ones, all fixed). The softmax was added after that round and audited in a sixth (sections 12 and 13: no soundness bug; test gaps and a prover-side panic, fixed).
-Supported ranges: scaler exponents in [-122, 127] (every finite f32), `K <= 8192`, at most 64 layers; the verifier takes the layers and activations from its own model.
+Supported ranges: scaler exponents in [-122, 127] (every finite f32), `K <= 32768` input features per layer (8192 with a skip connection, 2048 with 10-bit activations), at most 64 layers; the verifier takes the layers and activations from its own model.
 
 The circuits are documented in full (every column, constraint and lookup, with worked examples) in `lib/tt-zkml/docs/zk-circuits.pdf`
 (source `zk-circuits.typ`, build `typst compile docs/zk-circuits.typ docs/zk-circuits.pdf` from `lib/tt-zkml/`; the numbers of the examples come from
