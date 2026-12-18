@@ -527,6 +527,18 @@ impl LayerSpec {
         self.m * self.n
     }
 
+    /// Whether the products of the layer are proven by the randomized check (`Kind::Dot`): every layer with weights but a
+    /// depthwise convolution, whose rows multiply a handful of values each and keep the component with a row per output element.
+    pub fn randomized(&self) -> bool {
+        !self.is_max_pool() && !matches!(self.geo, Geo::Conv { depthwise: true, .. })
+    }
+
+    /// How often a weight (and a bias) of the layer is read through the tensor relation: by the `m` matmul rows of its column, or
+    /// once, by the row that holds the weights of its input feature (`Kind::WRows`) when the products are checked at random.
+    pub fn weight_reads(&self) -> u32 {
+        if self.randomized() { 1 } else { self.m as u32 }
+    }
+
     /// Whether the layer is a max pooling: it has no weights and no accumulator of its own.
     pub fn is_max_pool(&self) -> bool {
         matches!(self.geo, Geo::MaxPool { .. })
@@ -639,12 +651,14 @@ impl LayerSpec {
         Some((self.base(mi) + offset as i64) as usize * self.input_dims().1 + column.unwrap_or(ni))
     }
 
-    /// How many matmul rows of this layer read element `(i, j)` of its input tensor: what whoever yields that element (the
-    /// quantized input, or the layer in front) has as its multiplicity.
+    /// How many rows of this layer read element `(i, j)` of its input tensor: what whoever yields that element (the
+    /// quantized input, or the layer in front) has as its multiplicity. A row of the randomized product check is an output
+    /// POSITION, which reads each of its inputs once (a matmul row per output element read them once per output feature;
+    /// the rows of a depthwise convolution, one per output element, read the element of their own channel).
     pub fn reads(&self, i: usize, j: usize) -> u32 {
         let _ = j;
         match self.geo {
-            Geo::Dense | Geo::Flat { .. } => self.n as u32,
+            Geo::Dense | Geo::Flat { .. } => 1,
             Geo::Conv { h, w, kh, kw, stride, depthwise, pad, .. } => {
                 let (oh, ow) = self.out_positions();
                 let p = i % (h * w) as usize;
@@ -653,7 +667,8 @@ impl LayerSpec {
                 let cover = |v: usize, size: u32, outs: usize| {
                     (0..outs).filter(|o| o * stride as usize <= v + pad as usize && v + (pad as usize) < o * stride as usize + size as usize).count() as u32
                 };
-                cover(p / w as usize, kh, oh) * cover(p % w as usize, kw, ow) * if depthwise { 1 } else { self.n as u32 }
+                let _ = depthwise;
+                cover(p / w as usize, kh, oh) * cover(p % w as usize, kw, ow)
             }
             Geo::MaxPool { h, w, .. } => {
                 // once, by the window it is in (the last row and column of an odd side: by none)

@@ -33,7 +33,8 @@ use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use crate::air::spec::{self, LayerSpec};
 use crate::air::kind::{CONSTANTS_TREE, log_rows};
 use crate::air::trace::{model_columns, quantized_columns};
-use crate::air::{Kind, Lookups, NetEval, build, check_lookup_budget, interaction_traces, layout, public_sum};
+use crate::air::trace::product_claims;
+use crate::air::{Kind, Lookups, NetEval, Rand, build, check_lookup_budget, interaction_traces, layout, public_sum};
 use crate::device::{Dtype, Layer};
 use crate::device::Trace;
 use crate::modelfile::ModelFile;
@@ -52,6 +53,10 @@ pub struct Proof {
     pub output: Vec<f32>,
     /// The LogUp claimed sums, one per component of [`layout`].
     pub claimed_sums: Vec<SecureField>,
+    /// The claimed values of the randomized product check ([`Rand`]): per layer, `u_t = sum_j c_j w[t][j]` for every input
+    /// feature and, for a layer with a bias, `beta = sum_j c_j b_j`; empty for a layer without the check (a max pooling, a
+    /// depthwise convolution). Sent after the coefficients `c_j` are drawn; tied to the committed weights by the lookups.
+    pub product_claims: Vec<Vec<SecureField>>,
     /// The stwo proof in its compact binary encoding (bincode); it has exactly one valid encoding.
     pub bytes: Vec<u8>,
 }
@@ -118,6 +123,12 @@ fn pcs_config(max_log_size: u32, model_log_size: u32) -> PcsConfig {
     }
 }
 
+/// The weights of one row of the committed quantized weights of a layer (`kind::qweight_row`: the columns of `Kind::QWeights`).
+fn quantized_row(l: &Layer) -> usize {
+    let randomized = !matches!(l.geo, spec::Geo::Conv { depthwise: true, .. } | spec::Geo::MaxPool { .. });
+    crate::air::kind::qweight_row(l.in_features as usize, l.out_features as usize, randomized)
+}
+
 /// log2 of the rows of the largest weight tensor of `layers`.
 fn model_log_size(layers: &[Layer], quantized: bool) -> u32 {
     // (the weights, a row each, and never fewer than the bias of the layer has; committed quantized they share rows
@@ -126,7 +137,7 @@ fn model_log_size(layers: &[Layer], quantized: bool) -> u32 {
         .iter()
         .filter(|l| l.weights() > 0)
         .map(|l| {
-            let slots = if quantized { crate::air::kind::qweight_slots(l.weights()) } else { 1 };
+            let slots = if quantized { quantized_row(l) } else { 1 };
             log_rows(l.weights().div_ceil(slots)).max(if l.bias { log_rows(l.out_features as usize) } else { 0 })
         })
         .max()
@@ -350,7 +361,7 @@ impl ModelCommitment {
         tree.extend_evals(layers.iter().zip(weights).enumerate().filter(|(_, (y, _))| y.weights() > 0).flat_map(|(l, (y, w))| {
             // (the floats of the weights, a row each; or their integers, `slots` to a row: what the witness of a proof has,
             // `NetworkWitness::q_w`, in the columns of `Kind::QWeights`)
-            let slots = if quantized { crate::air::kind::qweight_slots(y.weights()) } else { 1 };
+            let slots = if quantized { quantized_row(y) } else { 1 };
             let log = log_rows(y.weights().div_ceil(slots));
             let domain = CanonicCoset::new(log).circle_domain();
             let own = if quantized {
@@ -442,12 +453,12 @@ fn max_log_size(kinds: &[Kind]) -> u32 {
 }
 
 /// The stwo components of `kinds`; their columns follow the order of `kinds` in every tree.
-fn components(kinds: &[Kind], lookups: &Lookups, claimed_sums: &[SecureField]) -> Vec<NetComponent> {
+fn components(kinds: &[Kind], lookups: &Lookups, rand: &Rand, claimed_sums: &[SecureField]) -> Vec<NetComponent> {
     // stwo's preprocessed columns (tree 0) are the columns of the committed model
     let ids = kinds.iter().flat_map(|k| k.model_ids()).map(|id| PreProcessedColumnId { id }).collect_vec();
     let mut allocator = TraceLocationAllocator::new_with_preprocessed_columns(&ids);
     let starts = crate::air::kind::range_starts(kinds);
-    kinds.iter().zip(claimed_sums).zip(starts).map(|((k, &sum), range_start)| NetComponent::new(&mut allocator, NetEval { kind: k.clone(), lookups: lookups.clone(), range_start }, sum)).collect()
+    kinds.iter().zip(claimed_sums).zip(starts).map(|((k, &sum), range_start)| NetComponent::new(&mut allocator, NetEval { kind: k.clone(), lookups: lookups.clone(), range_start, rand: rand.clone() }, sum)).collect()
 }
 
 /// Binds the public statement to the Fiat-Shamir transcript before anything else: the layers (shapes, activation, all exponents), the output and the
@@ -581,9 +592,23 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     tree.extend_evals(trace.components.iter().flat_map(|c| c.base_evals()).collect_vec());
     tree.commit(channel);
 
+    // the randomized product check: the coefficients after the trace, then the claimed combinations of the weights and biases,
+    // and only then the elements of the lookups that tie the claims to the trace
+    let rand = Rand::draw(channel, &witness.specs);
+    #[allow(unused_mut)]
+    let mut product_claims = product_claims(&trace, &witness.specs, &rand);
+    #[cfg(any(test, feature = "forgery"))]
+    crate::air::trace::CLAIMS_HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(&trace, &rand, &mut product_claims)
+        }
+    });
+    channel.mix_felts(&product_claims.iter().flatten().copied().collect_vec());
+    let rand = rand.with_claims(product_claims.clone());
+
     // tree 2: the LogUp interaction trace
     let lookups = Lookups::draw(channel);
-    let (interaction, claimed_sums) = interaction_traces(&trace, &lookups);
+    let (interaction, claimed_sums) = interaction_traces(&trace, &lookups, &rand);
     channel.mix_felts(&claimed_sums);
     let mut tree = scheme.tree_builder();
     tree.extend_evals(interaction);
@@ -594,11 +619,11 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     tree.extend_evals(constants_evals(&kinds));
     tree.commit(channel);
 
-    let comps = components(&kinds, &lookups, &claimed_sums);
+    let comps = components(&kinds, &lookups, &rand, &claimed_sums);
     let refs = comps.iter().map(|c| c as &dyn ComponentProver<SimdBackend>).collect_vec();
     let proof = stwo_prove::<SimdBackend, Blake2sMerkleChannel>(&refs, channel, scheme).map_err(|e| ProveError::Prover(format!("{e:?}")))?;
     let bytes = bincode::serialize(&proof).map_err(|e| ProveError::Prover(e.to_string()))?;
-    Ok(Proof { specs: witness.specs.clone(), output, claimed_sums, bytes })
+    Ok(Proof { specs: witness.specs.clone(), output, claimed_sums, product_claims, bytes })
 }
 
 /// Verifies a proof that the committed model `inputs.model`, on the float input `inputs.input`, gives `proof.output`. Builds the [`VerifyingKey`] for
@@ -671,7 +696,14 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     }
     let max_log = max_log_size(&kinds);
     let config = pcs_config(max_log, model_log_size(layers, model.quantized()));
-    let shape_comps = components(&kinds, &Lookups::dummy(), &proof.claimed_sums);
+    // the claims of the randomized product check: the number of values of every layer, each a reduced field element
+    if proof.product_claims.len() != proof.specs.len() || proof.product_claims.iter().zip(&proof.specs).any(|(c, s)| c.len() != Rand::claims_of(s)) {
+        return Err(ProveError::Decode("the claimed values of the product check do not have the sizes of the layers".into()));
+    }
+    if !proof.product_claims.iter().flatten().all(canonical) {
+        return Err(ProveError::Decode("a claimed value of the product check is a field element that is not reduced (not below the modulus)".into()));
+    }
+    let shape_comps = components(&kinds, &Lookups::dummy(), &Rand::dummy(&proof.specs), &proof.claimed_sums);
     let sizes = TreeVec::concat_cols(shape_comps.iter().map(|c| c.trace_log_degree_bounds()));
     // The size of a proof is bounded by its statement: nothing larger is parsed (the verifier's memory must not depend on the proof file).
     let limit = max_proof_bytes(sizes.iter().map(|t| t.len()).sum(), max_log);
@@ -705,9 +737,12 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     let scheme = &mut CommitmentSchemeVerifier::<Blake2sMerkleChannel>::new(config);
     scheme.commit(stark.commitments[0], &sizes[0], channel);
     scheme.commit(stark.commitments[1], &sizes[1], channel);
+    // (the coefficients of the product check, then the claims, then the elements of the lookups: the order of the prover)
+    let rand = Rand::draw(channel, &proof.specs).with_claims(proof.product_claims.clone());
+    channel.mix_felts(&proof.product_claims.iter().flatten().copied().collect_vec());
     let lookups = Lookups::draw(channel);
     // Every lookup is answered: the LogUp sums of all components and of the public part (the input, the output, the largest rows) cancel.
-    let total: SecureField = proof.claimed_sums.iter().copied().sum::<SecureField>() + public_sum(&proof.specs, &proof.output, &eff_input, &lookups);
+    let total: SecureField = proof.claimed_sums.iter().copied().sum::<SecureField>() + public_sum(&proof.specs, &proof.output, &eff_input, &lookups, &rand);
     if total != SecureField::zero() {
         return fail("the lookups do not cancel: the tensors do not match the matmuls, the requantizations, the quantization of the public input or the public output");
     }
@@ -715,7 +750,7 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     scheme.commit(stark.commitments[2], &sizes[2], channel);
     scheme.commit(stark.commitments[CONSTANTS_TREE], &sizes[CONSTANTS_TREE], channel);
 
-    let comps = components(&kinds, &lookups, &proof.claimed_sums);
+    let comps = components(&kinds, &lookups, &rand, &proof.claimed_sums);
     let refs = comps.iter().map(|c| c as &dyn Component).collect_vec();
     // The number of values per queried column must be the number of distinct query positions, which only the transcript gives: replay it on a copy.
     let (pre_positions, positions) = query_positions(&stark, &sizes, config, max_log, channel.clone()).map_err(ProveError::Verification)?;

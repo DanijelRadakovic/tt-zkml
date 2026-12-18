@@ -344,8 +344,10 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
         validate(&[s]).unwrap();
         let (rows, cols) = s.input_dims();
         let mut count = vec![0u32; rows * cols];
+        // (the rows that read: an output position reads each of its inputs once, with the randomized product check; a depthwise
+        // convolution has a row per output element, which reads the inputs of its own channel)
         for mi in 0..s.m {
-            for ni in 0..s.n {
+            for ni in 0..if s.randomized() { 1 } else { s.n } {
                 for kk in 0..s.k {
                     // (a position of the window in the padding reads nothing)
                     if let Some(e) = s.read_at(mi, ni, kk) {
@@ -728,7 +730,11 @@ fn vgg11_and_vgg16_at_full_size() {
         if only.as_ref().is_some_and(|o| !name.ends_with(o.as_str())) {
             continue;
         }
-        let (mut side, mut c) = (32u32, 3u32);
+        // (VGG_SIDE=224: the networks on ImageNet, 224 x 224 with 4096 - 4096 - 1000 behind the convolutions; their first fully
+        // connected layer has 25,088 x 4096 weights, which only the commitment of the quantized weights takes: QUANTIZED=1)
+        let imagenet = std::env::var("VGG_SIDE").ok().as_deref() == Some("224");
+        let quantized = std::env::var("QUANTIZED").is_ok();
+        let (mut side, mut c) = (if imagenet { 224u32 } else { 32 }, 3u32);
         let mut layers = Vec::new();
         for &ch in config {
             if ch == 0 {
@@ -739,7 +745,8 @@ fn vgg11_and_vgg16_at_full_size() {
                 c = ch;
             }
         }
-        layers.extend([Layer::flat(side, side, c, 512, Relu), Layer::new(512, 512, Relu), Layer::new(512, 10, None)]);
+        let (hidden, classes) = if imagenet { (4096, 1000) } else { (512, 10) };
+        layers.extend([Layer::flat(side, side, c, hidden, Relu), Layer::new(hidden, hidden, Relu), Layer::new(hidden, classes, None)]);
         let m = model(layers, 77, true);
         let params: usize = m.weights.iter().chain(&m.biases).map(|w| w.len()).sum();
         let macs: u64 = m.layers.iter().filter(|l| l.weights() > 0).map(|l| {
@@ -752,6 +759,7 @@ fn vgg11_and_vgg16_at_full_size() {
         println!("{name}: {} layers, {params} parameters, {:.0} M multiply-adds for one image", m.layers.len(), macs as f64 / 1e6);
         let t = std::time::Instant::now();
         let wit = NetworkWitness::simulate_model(&m, 1, &x).unwrap();
+        let wit = if quantized { wit.for_quantized_commitment() } else { wit };
         let execute_s = t.elapsed().as_secs_f64();
         let want = float_net(&m, 1, &x);
         let e = exponents(&wit.specs).last().unwrap().1;
@@ -770,7 +778,9 @@ fn vgg11_and_vgg16_at_full_size() {
         let prove_s = t.elapsed().as_secs_f64();
         let bytes = proof.to_bytes().len();
         println!("{name}: proven in {prove_s:.1} s, {:.1} MiB, peak memory {:.1} GiB", bytes as f64 / 1048576.0, rss());
-        let public = PublicInputs::new(&m, &x).unwrap();
+        let t = std::time::Instant::now();
+        let public = if quantized { PublicInputs::new_quantized(&m, &x) } else { PublicInputs::new(&m, &x) }.unwrap();
+        println!("{name}: model committed in {:.1} s", t.elapsed().as_secs_f64());
         let t = std::time::Instant::now();
         proof::verify(&proof, &public).unwrap();
         println!("{name}: verified in {:.1} s (with the key of the model built for it)", t.elapsed().as_secs_f64());

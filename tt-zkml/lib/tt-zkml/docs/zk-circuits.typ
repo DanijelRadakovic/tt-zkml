@@ -338,7 +338,52 @@ The largest is $2.0$: $2 dot 2^5 = 64 <= 127 < 128 = 2 dot 2^6$, so $k_x = 5$.
 Here $2.0$ is the element with $h = 1$ ($2m = 16 thin 777 thin 216 > 127 dot 2^(17) = 16 thin 646 thin 144$), and $0.02$ has raw $= 24$, the largest
 shift without clamping ($q_a = 1$ since $0.64 > 1 slash 2$).
 
+= The products of a layer: the randomized check <dot>
+
+Since 2026-12-19 the products $x_k w_k$ of a layer are *not* in the trace. Writing them out costs a row per output element with $2K + 1$ columns,
+$M dot N dot (2K + 1)$ cells, which is what kept a network like VGG16 out of reach. A layer $A = X W + b$ is checked at random instead (Freivalds' check):
+for coefficients $c_0, ..., c_(N-1)$ that the prover does not know when it commits the trace,
+
+$ sum_j c_j A_(m j) = sum_t X_(m t) u_t + beta, quad u_t = sum_j c_j W_(t j), quad beta = sum_j c_j b_j $
+
+holds for every output position $m$ if $A = X W + b$, and if some $A_(m j)$ is wrong it holds only with probability about $N slash 2^(124)$. The equality is in $FF_p$,
+so it gives $A_(m j) equiv (X W + b)_(m j)$ modulo $p$; that the integers are equal follows from the bounds of the values, exactly as for the constraint M1 below.
+
+*Order of the transcript.* (1) the trace is committed; (2) the verifier draws $zeta$, and $c_j = 1 slash (j - zeta)$ (a sum $sum_j d_j slash (j - zeta)$ of
+fractions with distinct poles is zero for a random $zeta$ only if every $d_j = 0$; the form is chosen so that a component with a row per $j$ can add up
+$beta$ as a LogUp sum); (3) the prover sends the *claims* of every layer, $u_0, ..., u_(K-1)$ and, with a bias, $beta$ (`Proof::product_claims`); they are
+mixed into the transcript; (4) the elements of the lookups are drawn, and the claims are tied to the committed values with them.
+
+#ctable((auto, 1fr, 1fr),
+  [Component], [Rows and columns], [Constraints and lookups],
+  [`Dot`], [a row per output position $m$ (row of the batch, or position of a convolution); columns $x_0 dots x_(K-1)$, $d_0 dots d_(N-1)$ with
+    $d_j = (X W + b)_(m j)$; constants `m`, `real` (and `base`, the padding flags of a convolution)],
+    [D1: $sum_t x_t u_t + "real" dot beta - sum_j c_j d_j = 0$ with the claims and the $c_j$ as constants. L1 (as in `Matmul`): each $x_t$ is read from the input
+    tensor. L3: each $d_j$ is yielded as the accumulator $(a_l, m, j, d_j)$; in a layer with a skip connection as $("dot"_l, m, j, d_j)$],
+  [`WRows`], [a row per input feature $t$ with its $N$ weights $w_(t 0) dots w_(t, N-1)$; constants `t` (the row, also where there are no weights), `tn`, `real`],
+    [each weight is read from the tensor relation, where the quantization of the weights yields it once. U: the fraction $(sum_j c_j w_(t j)) slash "u"(2l, t)$],
+  [`QWeights` (quantized commitment)], [the same rows: the committed integers of feature $t$ (@qweights); no `WRows`],
+    [Q1, Q2 and the fraction U; the weights are not yielded to anyone],
+  [`Bias`], [unchanged rows], [instead of yielding its value to matmul rows: the fraction $gamma_l dot "real" dot b_j slash (j - zeta)$, $gamma_l = 1 slash "u"(2l + 1, 0)$],
+  [`SkipAdd`], [a layer with a skip connection: a row per output element, columns `dot`, `acc`, the added value (and its rounding for a negative shift)],
+    [$"acc" = "dot" + a dot 2^d$; reads $("dot"_l, m, n, "dot")$ and the activation of the source, yields the accumulator],
+)
+
+*The public part.* The verifier adds $- sum_t u_t slash "u"(2l, t) - gamma_l beta$ for every layer with the check, from the claims of the proof. The rows of the
+weights hand over $u_t$ at the tuple $(2l, t)$, the statement takes the claimed value: since the elements of the relation `u` are drawn after the claims, the
+sums cancel only if every claim is the combination of the committed weights (and $beta$ that of the committed biases). A padding row of `WRows` has its own
+index $t >= K$, for which the statement has no claim: nothing can be hidden there.
+
+*Which layers.* Every layer with weights except a depthwise convolution (the average pooling): its rows multiply 4 values each, and it keeps the component
+`Matmul` of the next section, with a row per output element.
+
+*Cost.* $M (K + N)$ cells for the rows and $K N$ for the weights, instead of $M N (2K + 1)$. One layer of $16384 times 4096$ weights (quantized commitment): 9 s and
+6 GiB (29 s and 18 GiB with `Matmul`); VGG16 on CIFAR-10, one image, 314 M products: 13 s and 3.2 GiB with the quantized commitment, 84 s and 63 GiB with
+the float commitment (its proof did not fit 31 GiB before). The proof grows by the claims, 16 bytes per input feature.
+
 = Component `Matmul`
+
+(Since 2026-12-19: the component of the depthwise convolutions only; see @dot for the other layers. The reading of the inputs, L1, and the bounds are those of `Dot` too.)
 
 One row per output element $(m, n)$ of $[M, K] dot [K, N]$; row index $m N + n$. *Preprocessed*: `m`, `n`, `real`. *Trace*: $x_0 dots x_(K-1)$, $w_0 dots w_(K-1)$, $a$
 ($2K + 1$ columns).

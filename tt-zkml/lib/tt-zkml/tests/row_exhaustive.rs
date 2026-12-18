@@ -130,7 +130,7 @@ impl Oracle {
     /// in a table; otherwise the numerators of the interface tuples, in the order of `interface`.
     fn accept(&self, kind: &Kind, pre: &[BaseField], model: &[BaseField], cols: &[BaseField], interface: &[SecureField]) -> Option<Vec<SecureField>> {
         let eval = RowEval { pre, model, cols, next_model: 0, next_pre: 0, next_col: 0, constraints_hold: true, fractions: Vec::new() };
-        let eval = NetEval { kind: kind.clone(), lookups: self.lookups.clone(), range_start: 0 }.evaluate(eval);
+        let eval = NetEval { kind: kind.clone(), lookups: self.lookups.clone(), range_start: 0, rand: tt_zkml::air::Rand::dummy(&[]) }.evaluate(eval);
         assert_eq!((eval.next_col, eval.next_pre, eval.next_model), (cols.len(), pre.len(), model.len()), "the row must have exactly the columns of the component");
         if !eval.constraints_hold {
             return None;
@@ -1177,7 +1177,10 @@ fn bias_rows_exhaustive() {
         Option::None => put(cols, idx, v),
     };
     let kexp = 9i32;
-    let spec = LayerSpec { m: 3, k: 2, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 7, bias: true, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
+    // (a depthwise convolution: the layers whose bias the matmul rows read through the tensor relation. In the other layers
+    // the same row hands its value to the randomized product check instead; the arithmetic of the row is the same.)
+    let geo = tt_zkml::air::spec::Geo::Conv { h: 2, w: 2, c: 4, kh: 1, kw: 2, stride: 1, depthwise: true, pad: 0 };
+    let spec = LayerSpec { m: 3, k: 2, n: 4, act: Activation::None, ko: -5, kw: 0, kx: 0, bits: 7, bias: true, skip_from: Option::None, input_from: Option::None, zin: 7, geo, wq: false };
     let kind = Kind::Bias { layer: 1, spec, kexp };
     let j = 2u32;
     let raws: Vec<i64> = if full() { vec![-3, 0, 1, 2, 3, 7, 12, 20, 23, 24, 25, 26, 40, 200, 279, 280] } else { vec![0, 1, 2, 7, 23, 24, 25, 26, 279, 280] };

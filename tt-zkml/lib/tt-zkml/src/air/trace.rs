@@ -26,6 +26,67 @@ thread_local! {
     pub static HOOK: std::cell::RefCell<Option<Box<dyn Fn(&Kind, &mut Vec<BaseColumn>)>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(any(test, feature = "forgery"))]
+thread_local! {
+    /// Test hook: a malicious prover rewrites the values it claims for the randomized product check (the honest ones are given).
+    pub static CLAIMS_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&NetworkTrace, &super::kind::Rand, &mut Vec<Vec<SecureField>>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For the tests of a malicious prover: claims for `layer` that satisfy the product check of EVERY row of its `Dot` component as
+/// the trace holds it (whatever its accumulators are), found by solving the rows' equations for the claims; `None` if there are
+/// none. An attacker's best claims: they make the proof go through, and only the lookups that tie them to the weights can refuse it.
+#[cfg(any(test, feature = "forgery"))]
+pub fn fit_claims(t: &NetworkTrace, rand: &super::kind::Rand, layer: usize, honest: &[SecureField]) -> Option<Vec<SecureField>> {
+    use num_traits::{One, Zero};
+    use stwo::core::fields::FieldExpOps;
+    let c = t.components.iter().find(|c| matches!(&c.kind, Kind::Dot { layer: l, .. } if *l == layer))?;
+    let Kind::Dot { spec, .. } = &c.kind else { unreachable!() };
+    let (k, n) = (spec.k, spec.n);
+    let unknowns = k + spec.bias as usize;
+    // row r: sum_t x[r][t] * delta_t (+ delta_beta) = sum_j c_j d[r][j] - (sum_t x[r][t] u_t + beta)
+    let mut rows: Vec<Vec<SecureField>> = (0..spec.m)
+        .map(|r| {
+            let mut row: Vec<SecureField> = (0..k).map(|t| c.base[t].at(r).into()).collect();
+            if spec.bias {
+                row.push(SecureField::one());
+            }
+            let lhs: SecureField = row.iter().zip(honest).map(|(a, u)| *a * *u).sum();
+            let rhs: SecureField = (0..n).map(|j| rand.c[j] * c.base[k + j].at(r)).sum();
+            row.push(rhs - lhs);
+            row
+        })
+        .collect();
+    let mut pivot_of = Vec::new();
+    let mut at = 0;
+    // (the bias first: a change that is the same in every row is then put on `beta` alone, the claim with the fewest ties)
+    for col in (k..unknowns).chain(0..k) {
+        let Some(p) = (at..rows.len()).find(|&r| !rows[r][col].is_zero()) else { continue };
+        rows.swap(at, p);
+        let inv = rows[at][col].inverse();
+        rows[at].iter_mut().for_each(|v| *v *= inv);
+        for r in 0..rows.len() {
+            if r != at && !rows[r][col].is_zero() {
+                let f = rows[r][col];
+                let pivot = rows[at].clone();
+                rows[r].iter_mut().zip(&pivot).for_each(|(v, p)| *v -= f * *p);
+            }
+        }
+        pivot_of.push(col);
+        at += 1;
+        if at == rows.len() {
+            break;
+        }
+    }
+    if rows[at..].iter().any(|r| !r[unknowns].is_zero()) {
+        return None; // (a row that no claims satisfy)
+    }
+    let mut claims = honest.to_vec();
+    for (r, &col) in pivot_of.iter().enumerate() {
+        claims[col] += rows[r][unknowns];
+    }
+    Some(claims)
+}
+
 type Eval = CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>;
 
 /// One component with its columns materialized.
@@ -505,6 +566,50 @@ pub fn quantized_columns(q: &[i32], slots: usize, rows: usize) -> Vec<BaseColumn
     (0..slots).map(|p| column(rows, (0..rows).map(|r| BaseField::from((q.get(r * slots + p).copied().unwrap_or(0) as i64).rem_euclid((1i64 << 31) - 1) as u32)))).collect()
 }
 
+/// The columns of the value a skip connection adds to the rows of layer `spec` (`skip`: the source and the shift `d`): the
+/// activation of the source, or, for `d < 0`, its rounding and the columns that prove it ([`super::kind::SrCols`], `sc.ar` first).
+fn skip_columns(w: &NetworkWitness, spec: &LayerSpec, sc: &super::kind::SrCols, skip: (i32, i32), rows: usize, checked: bool) -> Result<Vec<BaseColumn>, WitnessError> {
+    let (src, d) = skip;
+    let mut out = Vec::new();
+    let a: &[i32] = if src < 0 { &w.q_x0 } else { w.out.get(src as usize).map_or(&[], |o| o.as_slice()) };
+    if d >= 0 {
+        out.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(a.get(r).copied().unwrap_or(0)))));
+    } else {
+        // a negative shift: the row adds the rounded activation and proves the rounding (`SrCols`). Every row has
+        // these columns, also a padding row (the rounding of 0: its limbs are not zero).
+        let mut table = vec![Vec::with_capacity(rows); 1 + super::kind::SrCols::EXTRA];
+        for r in 0..rows {
+            let v = if r < spec.matmul_rows() { a.get(r).copied().unwrap_or(0) } else { 0 };
+            let row = match skip_round_row(spec, sc, (-d) as u32, r, v) {
+                Ok(row) => row,
+                Err(e) if checked => return Err(e),
+                // unchecked: the activation and its rounding as they are, the witness of the rounding left zero
+                Err(_) => {
+                    let mut row = vec![BaseField::from(0u32); 1 + super::kind::SrCols::EXTRA];
+                    (row[0], row[sc.a - sc.ar]) = (BaseField::from(super::spec::skip_round(v, (-d) as u32)), BaseField::from(v));
+                    row
+                }
+            };
+            row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v));
+        }
+        out.extend(table.into_iter().map(|col| column(rows, col)));
+    }
+    Ok(out)
+}
+
+/// The value the skip connection of a layer adds to accumulator `r`: `a * 2^d`, or the rounded `RNE(a / 2^-d)` for `d < 0`.
+fn skip_term(w: &NetworkWitness, skip: (i32, i32), r: usize) -> i64 {
+    let (src, d) = skip;
+    let a: &[i32] = if src < 0 { &w.q_x0 } else { w.out.get(src as usize).map_or(&[], |o| o.as_slice()) };
+    let v = a.get(r).copied().unwrap_or(0);
+    if d >= 0 { (v as i64) << d } else { super::spec::skip_round(v, (-d) as u32) as i64 }
+}
+
+/// A value as a field element (a negative one is `p - |v|`).
+fn felt(v: i64) -> BaseField {
+    BaseField::from(v.rem_euclid((1i64 << 31) - 1) as u32)
+}
+
 impl BuiltComponent {
     fn new(kind: Kind, base: Vec<BaseColumn>, model: Vec<BaseColumn>) -> Self {
         let rows = 1usize << kind.log_size();
@@ -577,32 +682,39 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
                     let bq = &w.b_q[*layer];
                     cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(bq.get(r % n).copied().unwrap_or(0)))));
                 }
-                if let Some((src, d)) = skip {
-                    let a: &[i32] = if *src < 0 { &w.q_x0 } else { w.out.get(*src as usize).map_or(&[], |o| o.as_slice()) };
-                    if *d >= 0 {
-                        cols.push(column(rows, (0..spec.matmul_rows()).map(|r| BaseField::from(a.get(r).copied().unwrap_or(0)))));
-                    } else {
-                        // a negative shift: the row adds the rounded activation and proves the rounding (`SrCols`). Every row has
-                        // these columns, also a padding row (the rounding of 0: its limbs are not zero).
-                        let sc = super::kind::SrCols::of(spec);
-                        let mut table = vec![Vec::with_capacity(rows); 1 + super::kind::SrCols::EXTRA];
-                        for r in 0..rows {
-                            let v = if r < spec.matmul_rows() { a.get(r).copied().unwrap_or(0) } else { 0 };
-                            let row = match skip_round_row(spec, &sc, (-*d) as u32, r, v) {
-                                Ok(row) => row,
-                                Err(e) if checked => return Err(e),
-                                // unchecked: the activation and its rounding as they are, the witness of the rounding left zero
-                                Err(_) => {
-                                    let mut row = vec![BaseField::from(0u32); 1 + super::kind::SrCols::EXTRA];
-                                    (row[0], row[sc.a - sc.ar]) = (BaseField::from(super::spec::skip_round(v, (-*d) as u32)), BaseField::from(v));
-                                    row
-                                }
-                            };
-                            row.into_iter().enumerate().for_each(|(k, v)| table[k].push(v));
-                        }
-                        cols.extend(table.into_iter().map(|col| column(rows, col)));
-                    }
+                if let Some(skip) = skip {
+                    cols.extend(skip_columns(w, spec, &super::kind::SrCols::of(spec), *skip, rows, checked)?);
                 }
+                cols
+            }
+            Kind::Dot { layer, spec, skip } => {
+                // a row per output position: its k inputs, then its n dot products (with the bias; without the value a skip
+                // connection adds, which `SkipAdd` adds)
+                let (k, n) = (spec.k, spec.n);
+                let (qx, acc) = (w.x(*layer), &w.acc[*layer]);
+                let mut cols = Vec::with_capacity(k + n);
+                for kk in 0..k {
+                    cols.push(column(rows, (0..spec.m).map(|pos| BaseField::from(qx.get(spec.read_index(pos, 0, kk)).copied().unwrap_or(0)))));
+                }
+                for j in 0..n {
+                    cols.push(column(rows, (0..spec.m).map(|pos| {
+                        let r = pos * n + j;
+                        felt(acc.get(r).copied().unwrap_or(0) as i64 - skip.map_or(0, |s| skip_term(w, s, r)))
+                    })));
+                }
+                cols
+            }
+            Kind::WRows { layer, spec } => {
+                let qw = &w.q_w[*layer];
+                (0..spec.n).map(|j| column(rows, (0..spec.k).map(|t| BaseField::from(qw.get(t * spec.n + j).copied().unwrap_or(0))))).collect()
+            }
+            Kind::SkipAdd { layer, spec, skip } => {
+                let acc = &w.acc[*layer];
+                let mut cols = vec![
+                    column(rows, (0..spec.matmul_rows()).map(|r| felt(acc.get(r).copied().unwrap_or(0) as i64 - skip_term(w, *skip, r)))),
+                    column(rows, acc.iter().map(|&a| BaseField::from(a))),
+                ];
+                cols.extend(skip_columns(w, spec, &super::kind::SrCols::at(2), *skip, rows, checked)?);
                 cols
             }
             Kind::Bias { layer, spec, kexp } => {
@@ -888,8 +1000,47 @@ fn numerator(c: &BuiltComponent, n: Num, vec_row: usize) -> PackedSecureField {
     }
 }
 
+/// `sum_j c_j col_j` over the first `cols` trace columns of a component, for 16 rows at once.
+fn combination(c: &BuiltComponent, coef: &[SecureField], cols: usize, vec_row: usize) -> PackedSecureField {
+    let mut sum = PackedSecureField::broadcast(SecureField::from(BaseField::from(0u32)));
+    for j in 0..cols {
+        sum += PackedSecureField::broadcast(coef[j]) * c.base[j].data[vec_row];
+    }
+    sum
+}
+
+/// The values the prover claims for the randomized product check ([`super::kind::Rand`]), from the committed columns: per layer
+/// with the check, `u_t = sum_j c_j w[t][j]` of every row of its weights, then `beta = sum_j c_j b_j` of its bias.
+pub fn product_claims(t: &NetworkTrace, specs: &[LayerSpec], rand: &super::kind::Rand) -> Vec<Vec<SecureField>> {
+    let mut claims: Vec<Vec<SecureField>> = specs.iter().map(|_| Vec::new()).collect();
+    for c in &t.components {
+        // (the rows of weights of the check: `WRows`, or the committed quantized weights themselves)
+        if let Kind::WRows { layer, spec } | Kind::QWeights { layer, spec, .. } = &c.kind {
+            if !spec.randomized() {
+                continue;
+            }
+            let mut u = Vec::with_capacity(spec.k + 1);
+            for vec_row in 0..spec.k.div_ceil(1 << LOG_N_LANES) {
+                u.extend(combination(c, &rand.c, spec.n, vec_row).to_array());
+            }
+            u.truncate(spec.k);
+            claims[*layer] = u;
+        }
+    }
+    // (the bias of a layer is listed after its weights)
+    for c in &t.components {
+        if let Kind::Bias { layer, spec, .. } = &c.kind {
+            if spec.randomized() {
+                let q = &c.base[super::kind::BCols::new().q];
+                claims[*layer].push((0..spec.n).map(|j| rand.c[j] * q.at(j)).sum());
+            }
+        }
+    }
+    claims
+}
+
 /// The LogUp interaction columns of every component and their claimed sums, in the order of the components.
-pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups) -> (Vec<Eval>, Vec<SecureField>) {
+pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups, rand: &super::kind::Rand) -> (Vec<Eval>, Vec<SecureField>) {
     let mut all = Vec::new();
     let mut sums = Vec::new();
     for c in &t.components {
@@ -943,6 +1094,14 @@ pub fn interaction_traces(t: &NetworkTrace, lookups: &Lookups) -> (Vec<Eval>, Ve
                         Use::ActYield { aid, e, r, out, num } => {
                             let aid = PackedBaseField::broadcast(BaseField::from(aid));
                             (numerator(c, num, vec_row), lookups.act_elements().combine(&[aid, packed(c, e, vec_row), packed(c, r, vec_row), packed(c, out, vec_row)]))
+                        }
+                        Use::U { layer, cols } => {
+                            let tag = PackedBaseField::broadcast(BaseField::from(2 * layer));
+                            (combination(c, &rand.c, cols, vec_row), lookups.u_elements().combine(&[tag, c.pre[0].data[vec_row]]))
+                        }
+                        Use::BiasCoef { layer, col, real, j } => {
+                            let term = PackedSecureField::from(c.base[col].data[vec_row] * c.pre[real].data[vec_row]) * super::kind::bias_gamma(lookups, layer);
+                            (term, rand.coef_elements().combine(&[packed(c, j, vec_row)]))
                         }
                     }
                 };

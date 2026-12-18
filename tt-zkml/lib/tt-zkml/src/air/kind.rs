@@ -17,6 +17,10 @@ relation!(TensorLookup, 4);
 relation!(FloatLookup, 6);
 relation!(Pow2Lookup, 2);
 relation!(ActLookup, 4);
+// the randomized product check: the handed-over combinations `(2 * layer, t)` (the bias: `(2 * layer + 1, 0)`), and the
+// coefficients `1 / (j - zeta)` of the output columns
+relation!(ULookup, 2);
+relation!(CoefLookup, 1);
 
 /// The LogUp relations: the range table, the quantized tensors `(tag, i, j, value)`, the public float tensors `(tag, i, j, s, m, e')` and the table of
 /// powers of two `(shift, 2^shift)`, and the tables of the table activations `(table, exponent index, r, T[r])`.
@@ -27,6 +31,62 @@ pub struct Lookups {
     pub float: FloatLookup,
     pub pow2: Pow2Lookup,
     pub act: ActLookup,
+    pub u: ULookup,
+}
+
+/// The random values of the randomized product check ([`Kind::Dot`]), drawn after the trace is committed and before the
+/// elements of the lookups.
+///
+/// The check of a layer `acc = x @ w + b`: with coefficients `c_j` for the output columns, `u_t = sum_j c_j w[t][j]` and
+/// `beta = sum_j c_j b_j`, every row (output position) shows `sum_t x_t u_t + beta = sum_j c_j acc_j`. If that holds for random
+/// `c_j`, every `acc_j` is the dot product modulo p (and the bounds of the integers make it the integer, as before).
+/// `c_j = 1 / (j - zeta)` for one random `zeta` (a sum `sum_j d_j / (j - zeta)` with distinct poles vanishes for a random
+/// `zeta` only if every `d_j` is 0); the form lets the bias rows, one per `j`, add up `beta` as a sum of fractions.
+/// The prover sends the `u_t` and `beta` of every layer (`claims`) after `zeta`; they are tied to the committed weights and
+/// biases by fractions whose random elements are drawn after the claims (`Use::U`, `Use::BiasCoef`, [`public_sum`]).
+#[derive(Clone)]
+pub struct Rand {
+    pub coef: CoefLookup,
+    /// `c_j` for every output column of the widest layer.
+    pub c: std::sync::Arc<Vec<SecureField>>,
+    /// Per layer: `u_0 .. u_{k-1}`, then `beta` if the layer has a bias; empty for a layer without the check.
+    pub claims: std::sync::Arc<Vec<Vec<SecureField>>>,
+}
+
+impl Rand {
+    /// The number of claimed values of a layer.
+    pub fn claims_of(spec: &LayerSpec) -> usize {
+        if spec.randomized() { spec.k + spec.bias as usize } else { 0 }
+    }
+
+    fn with(coef: CoefLookup, specs: &[LayerSpec]) -> Self {
+        let n = specs.iter().filter(|s| s.randomized()).map(|s| s.n).max().unwrap_or(0);
+        // c_j = 1 / (j - zeta): the inverse of the relation's combination of the tuple (j)
+        let mut c: Vec<SecureField> = (0..n).map(|j| coef.0.combine::<BaseField, SecureField>(&[BaseField::from(j as u32)])).collect();
+        // (a dummy relation, or a zeta that is one of the indices: no inverse; the placeholder 0 then, which is a valid, weak, coefficient)
+        c.iter_mut().for_each(|v| *v = if v.is_zero() { SecureField::zero() } else { v.inverse() });
+        let claims = specs.iter().map(|s| vec![SecureField::zero(); Self::claims_of(s)]).collect();
+        Self { coef, c: std::sync::Arc::new(c), claims: std::sync::Arc::new(claims) }
+    }
+
+    /// Draws `zeta`. The claims are zero until [`Rand::with_claims`].
+    pub fn draw(channel: &mut impl stwo::core::channel::Channel, specs: &[LayerSpec]) -> Self {
+        Self::with(CoefLookup::draw(channel), specs)
+    }
+
+    /// Placeholder values: the structure of the components does not depend on them.
+    pub fn dummy(specs: &[LayerSpec]) -> Self {
+        Self::with(CoefLookup::dummy(), specs)
+    }
+
+    pub(super) fn coef_elements(&self) -> &stwo_constraint_framework::logup::LookupElements<1> {
+        &self.coef.0
+    }
+
+    pub fn with_claims(mut self, claims: Vec<Vec<SecureField>>) -> Self {
+        self.claims = std::sync::Arc::new(claims);
+        self
+    }
 }
 
 impl Lookups {
@@ -37,6 +97,7 @@ impl Lookups {
             float: FloatLookup::draw(channel),
             pow2: Pow2Lookup::draw(channel),
             act: ActLookup::draw(channel),
+            u: ULookup::draw(channel),
         }
     }
 
@@ -60,9 +121,13 @@ impl Lookups {
         &self.act.0
     }
 
+    pub(super) fn u_elements(&self) -> &stwo_constraint_framework::logup::LookupElements<2> {
+        &self.u.0
+    }
+
     /// Placeholder elements: the structure of the components does not depend on them.
     pub fn dummy() -> Self {
-        Self { range: RangeLookup::dummy(), tensor: TensorLookup::dummy(), float: FloatLookup::dummy(), pow2: Pow2Lookup::dummy(), act: ActLookup::dummy() }
+        Self { range: RangeLookup::dummy(), tensor: TensorLookup::dummy(), float: FloatLookup::dummy(), pow2: Pow2Lookup::dummy(), act: ActLookup::dummy(), u: ULookup::dummy() }
     }
 }
 
@@ -119,6 +184,11 @@ pub fn tag_pre(layer: usize) -> u32 {
 /// The tag (in the tensor relation) of the quantized bias of a layer, on its way from its `Bias` component to the rows of its matmul.
 pub fn tag_b(layer: usize) -> u32 {
     (1 << 22) + layer as u32
+}
+/// The dot products (with the bias) of a layer that adds a skip connection: what `Kind::Dot` yields and `Kind::SkipAdd` turns
+/// into the accumulators.
+pub fn tag_dot(layer: usize) -> u32 {
+    (1 << 23) + layer as u32
 }
 
 /// Extra columns of a matmul row whose skip connection has a NEGATIVE shift (the source is finer than the accumulator): the row then
@@ -342,7 +412,23 @@ pub enum Kind {
     /// accumulator: `acc = x @ w + b + a * 2^d` (a column `b` if the layer has a bias, a column `a` if it has a skip connection).
     /// A negative `d`: the source is finer than the accumulator; the column is then the ROUNDED activation `RNE(a / 2^-d)`, added
     /// as it is, and the row has the columns that prove the rounding ([`SrCols`]).
+    ///
+    /// Since 2026-12-19 this component, with a row per output ELEMENT and every product in the trace, is that of the depthwise
+    /// convolutions only (`LayerSpec::randomized`); the other layers have `Dot`, `WRows` and, with a skip connection, `SkipAdd`.
     Matmul { layer: usize, spec: LayerSpec, skip: Option<(i32, i32)> },
+    /// The products of a layer by the randomized check ([`Rand`]): a row per output POSITION (row of the batch, or position of
+    /// a convolution) with its `k` inputs `x_t` (each read from the input tensor, like a matmul row reads them) and its `n`
+    /// values `d_j = (x @ w)_j + b_j`, and the one constraint `sum_t x_t u_t + beta = sum_j c_j d_j`. The `d_j` are yielded as
+    /// the accumulators of the layer, or (a layer with a skip connection, `skip` as in `Matmul`) as its dot products, to which
+    /// `SkipAdd` adds the skip connection.
+    Dot { layer: usize, spec: LayerSpec, skip: Option<(i32, i32)> },
+    /// The weights of a layer with `Dot`, a row per input feature `t` with its `n` weights: each is read from the tensor
+    /// relation (where the quantization of the weights, or the committed integers, yield it once), and the row hands over
+    /// `u_t = sum_j c_j w[t][j]` as a fraction at `(2 * layer, t)`.
+    WRows { layer: usize, spec: LayerSpec },
+    /// `acc = dot + a * 2^d` for a layer with `Dot` and a skip connection, a row per output element: the columns `dot, acc`,
+    /// the added value and, for `d < 0`, the columns of its rounding ([`SrCols`]), as in a matmul row.
+    SkipAdd { layer: usize, spec: LayerSpec, skip: (i32, i32) },
     /// A float tensor and its quantization: `tid` is 0 for the input, `l + 1` for the weights of layer `l`; `kexp` the exponent of its scaler.
     /// `skips`: how many layers add this tensor through a skip connection (the input of the network only).
     Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32, skips: u32 },
@@ -465,6 +551,12 @@ pub fn qweight_slots(weights: usize) -> usize {
     });
     weights.div_ceil(1 << rows_log).next_power_of_two().min(QWEIGHT_MAX_SLOTS)
 }
+/// The weights of one row of [`Kind::QWeights`] of a layer of `k` inputs and `n` outputs. With the randomized product check
+/// (`randomized`: `LayerSpec::randomized`) a row is the `n` weights of one input feature: the row itself hands their
+/// combination to the check, and nothing reads the weights one by one. Otherwise [`qweight_slots`].
+pub fn qweight_row(k: usize, n: usize, randomized: bool) -> usize {
+    if randomized { n } else { qweight_slots(k * n) }
+}
 pub const QWEIGHT_ROWS_LOG: u32 = 16;
 pub const QWEIGHT_MAX_SLOTS: usize = 1024;
 
@@ -490,7 +582,8 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
     // and up to two layers that read it with a geometry, whose reads differ from element to element.
     let readers_of = |l: usize| {
         let readers: Vec<&LayerSpec> = (l + 1..specs.len()).filter(|&r| super::spec::source(specs, r) == l as i32).map(|r| &specs[r]).collect();
-        let dense: u32 = readers.iter().filter(|r| r.geo == Geo::Dense).map(|r| r.n as u32).sum();
+        // (a fully connected layer reads every element once: by the row of its position, `Kind::Dot`)
+        let dense: u32 = readers.iter().filter(|r| r.geo == Geo::Dense).count() as u32;
         let mut geo = readers.iter().filter(|r| r.geo != Geo::Dense).map(|r| **r);
         let consumers = if l + 1 == specs.len() { 1 } else { dense + skips_of(l as i32) };
         (consumers, [geo.next(), geo.next()])
@@ -509,10 +602,21 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         // (the shift is clamped for a statement whose exponents are placeholders: the constants of a component do not depend on it, and
         // `validate_exponents` refuses a real statement outside the range)
         let skip = spec.skip_from.map(|s| (s, skip_shift(specs, l).unwrap_or(0).clamp(-MAX_SKIP_ROUND, MAX_SKIP_SHIFT) as i32));
-        kinds.push(Kind::Matmul { layer: l, spec, skip });
+        if spec.randomized() {
+            kinds.push(Kind::Dot { layer: l, spec, skip });
+            if !spec.wq {
+                // (the committed quantized weights are rows of this shape themselves: `Kind::QWeights`)
+                kinds.push(Kind::WRows { layer: l, spec });
+            }
+            if let Some(skip) = skip {
+                kinds.push(Kind::SkipAdd { layer: l, spec, skip });
+            }
+        } else {
+            kinds.push(Kind::Matmul { layer: l, spec, skip });
+        }
         if spec.wq {
             // (the commitment holds the quantized weights: they are read as they are)
-            kinds.push(Kind::QWeights { layer: l, spec, slots: qweight_slots(spec.k * spec.n) });
+            kinds.push(Kind::QWeights { layer: l, spec, slots: qweight_row(spec.k, spec.n, spec.randomized()) });
         } else {
             kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0 });
         }
@@ -710,6 +814,12 @@ pub(super) enum Use {
     Act { aid: u32, eidx: u32, r: Src, out: Src, offset: u32 },
     /// An activation table's own row.
     ActYield { aid: u32, e: Src, r: Src, out: Src, num: Num },
+    /// The randomized product check: the row `t` (constant column 0) of the weights of `layer` hands over
+    /// `u_t = sum_j c_j col_j` over its first `cols` columns: the fraction `u_t / (2 * layer, t)` of the relation `u`.
+    U { layer: u32, cols: usize },
+    /// The randomized product check: row `j` of the bias of `layer` adds `gamma * c_j * b_j` (`b` the column `col`, on a real
+    /// row: constant column `real`), with `gamma = 1 / (2 * layer + 1, 0)` of the relation `u`: over the rows, `gamma * beta`.
+    BiasCoef { layer: u32, col: usize, real: usize, j: Src },
 }
 
 /// Column indices of a requantization component.
@@ -958,6 +1068,31 @@ impl RqCols {
     }
 }
 
+/// The constraints of the rounding of an added activation, `ar = RNE(a / 2^s)` for a skip connection with the shift `d = -s < 0`
+/// ([`SrCols`]): of a matmul row and of a row of `SkipAdd`.
+fn skip_round_constraints<E: EvalAtRow>(eval: &mut E, cols: &[E::F], sc: &SrCols, d: i32, spec: &LayerSpec) {
+    let c = |v: u64| E::F::from(BaseField::from((v % ((1u64 << 31) - 1)) as u32));
+    let d = &d;
+    let one = E::F::one();
+    let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * c(LIMB_BASE as u64);
+    let (a, ar, e, hf) = (cols[sc.a].clone(), cols[sc.ar].clone(), cols[sc.e].clone(), cols[sc.hf].clone());
+    let s = ((-d) as u32).clamp(1, MAX_SKIP_ROUND as u32);
+    let (h, q) = (c(1u64 << (s - 1)), c(spec.qmax() as u64));
+    // R0: ar in [-Q, Q] by its limb pairs (so ar * 2^s cannot wrap, and rem is an integer)
+    eval.add_constraint(pair(&sc.lo) - (ar.clone() + q.clone()));
+    eval.add_constraint(pair(&sc.hi) - (q.clone() - ar.clone()));
+    let rem = a - ar.clone() * c(1u64 << s);
+    // R1: a tie (e = 1): rem = +-2^(s-1) and ar = 2 hf is even (hf + Q by its limb pair)
+    // (no constraint "e is a bit": as in the bias row, a flag that is neither 0 nor 1 makes one of v1, v2 the limbs of -1)
+    eval.add_constraint(e.clone() * (rem.clone() - h.clone()) * (rem.clone() + h.clone()));
+    eval.add_constraint(e.clone() * (ar - hf.clone() * c(2)));
+    eval.add_constraint(pair(&sc.hp) - (hf + q));
+    // R2: otherwise |rem| <= 2^(s-1) - 1
+    let not_e = one.clone() - e;
+    eval.add_constraint(not_e.clone() * (pair(&sc.v1) - (h.clone() - one.clone() + rem.clone())));
+    eval.add_constraint(not_e * (pair(&sc.v2) - (h - one - rem)));
+}
+
 impl Kind {
     /// The columns of a float tensor component: the input of a network with wide activations has the wide ones.
     pub fn qcols(&self, kexp: i32) -> QCols {
@@ -966,7 +1101,9 @@ impl Kind {
 
     pub fn log_size(&self) -> u32 {
         match self {
-            Kind::Matmul { spec, .. } => log_rows(spec.matmul_rows()),
+            Kind::Matmul { spec, .. } | Kind::SkipAdd { spec, .. } => log_rows(spec.matmul_rows()),
+            Kind::Dot { spec, .. } => log_rows(spec.m),
+            Kind::WRows { spec, .. } => log_rows(spec.k),
             Kind::Bias { spec, .. } => log_rows(spec.n),
             Kind::Tensor { spec, which: Which::X, .. } => log_rows(spec.input_dims().0 * spec.input_dims().1),
             Kind::Tensor { spec, which: Which::W, .. } => log_rows(spec.k * spec.n),
@@ -988,6 +1125,9 @@ impl Kind {
     fn prefix(&self) -> String {
         match self {
             Kind::Matmul { layer, .. } => format!("tt_zkml_l{layer}_matmul"),
+            Kind::Dot { layer, .. } => format!("tt_zkml_l{layer}_dot"),
+            Kind::WRows { layer, .. } => format!("tt_zkml_l{layer}_wrows"),
+            Kind::SkipAdd { layer, .. } => format!("tt_zkml_l{layer}_skipadd"),
             Kind::Tensor { layer, which: Which::X, .. } => format!("tt_zkml_l{layer}_x"),
             Kind::Tensor { layer, which: Which::W, .. } => format!("tt_zkml_l{layer}_w"),
             Kind::QWeights { layer, .. } => format!("tt_zkml_l{layer}_qw"),
@@ -1011,13 +1151,31 @@ impl Kind {
                 return names.iter().map(|n| format!("{}_{n}", self.prefix())).collect();
             }
         }
+        if let Kind::Dot { spec, .. } = self {
+            // (`base`: the row of the input tensor the reads of a convolution start from; a flag per position of the window of
+            // a convolution with padding, "the row is real and this position is inside the image")
+            let mut names = vec!["m".to_string(), "real".into()];
+            if spec.geo != Geo::Dense {
+                names.push("base".into());
+            }
+            if spec.padded() {
+                names.extend((0..spec.taps()).map(|t| format!("in{t}")));
+            }
+            return names.iter().map(|n| format!("{}_{n}", self.prefix())).collect();
+        }
         let names: &[&str] = match self {
+            Kind::Dot { .. } => unreachable!(),
+            // (`t`: the row, also where it has no weights; `tn = t * n`: the place of its first weight in the tensor)
+            Kind::WRows { .. } => &["t", "tn", "real"],
+            Kind::SkipAdd { .. } => &["m", "n", "real"],
             // (`base`: the row of the input tensor the reads of a convolution start from; a fully connected layer reads row `m`)
             Kind::Matmul { spec, .. } if spec.geo != Geo::Dense => &["m", "n", "real", "base"],
             Kind::Matmul { .. } => &["m", "n", "real"],
             Kind::Tensor { .. } => &["i", "j", "mult", "real"],
             // (`idx`: the place `i * n + j` in its tensor of the first weight of the row; how often a weight of the row is read,
             // 0 where there is none: `mult` for the slots the last row still has, `mult_full` for the others)
+            // (with the randomized product check: the row, which is the input feature of its weights)
+            Kind::QWeights { spec, .. } if spec.randomized() => &["t"],
             Kind::QWeights { .. } => &["idx", "mult", "mult_full"],
             Kind::Bias { .. } => &["j", "real", "mult"],
             Kind::Requant { .. } => &["i", "j", "real", "mult"],
@@ -1064,6 +1222,24 @@ impl Kind {
                 }
                 cols
             }
+            Kind::Dot { spec, .. } => {
+                let real = spec.m;
+                let mut cols = vec![build(&|r| if r < real { r as u32 } else { 0 }), build(&|r| (r < real) as u32)];
+                if spec.geo != Geo::Dense {
+                    cols.push(build(&|r| if r < real { spec.base(r).rem_euclid((1i64 << 31) - 1) as u32 } else { 0 }));
+                }
+                if spec.padded() {
+                    for t in 0..spec.taps() {
+                        cols.push(build(&|r| (r < real && spec.tap_inside(r, t)) as u32));
+                    }
+                }
+                cols
+            }
+            Kind::WRows { spec, .. } => vec![build(&|r| r as u32), build(&|r| if r < spec.k { (r * spec.n) as u32 } else { 0 }), build(&|r| (r < spec.k) as u32)],
+            Kind::SkipAdd { spec, .. } => {
+                let real = spec.matmul_rows();
+                vec![build(&|r| if r < real { (r / spec.n) as u32 } else { 0 }), build(&|r| if r < real { (r % spec.n) as u32 } else { 0 }), build(&|r| (r < real) as u32)]
+            }
             Kind::Bias { spec, .. } => {
                 // every bias is read by the m matmul rows of its column
                 vec![build(&|r| if r < spec.n { r as u32 } else { 0 }), build(&|r| (r < spec.n) as u32), build(&|r| if r < spec.n { spec.m as u32 } else { 0 })]
@@ -1078,7 +1254,7 @@ impl Kind {
                 // once by every layer that adds it; a weight: by the `m` matmul rows of its column)
                 let mult = |r: usize| match which {
                     Which::X => spec.reads(r / cols_t, r % cols_t) + skips,
-                    Which::W => spec.m as u32,
+                    Which::W => spec.weight_reads(),
                 };
                 vec![
                     build(&|r| if r < real { (r / cols_t) as u32 } else { 0 }),
@@ -1087,13 +1263,14 @@ impl Kind {
                     build(&|r| (r < real) as u32),
                 ]
             }
+            Kind::QWeights { spec, .. } if spec.randomized() => vec![build(&|r| r as u32)],
             Kind::QWeights { spec, slots, .. } => {
                 // every weight is read by the m matmul rows of its column; the last row with weights may have fewer than `slots`
                 let real = (spec.k * spec.n).div_ceil(*slots);
                 vec![
                     build(&|r| if r < real { (r * slots) as u32 } else { 0 }),
-                    build(&|r| if r < real { spec.m as u32 } else { 0 }),
-                    build(&|r| if r + 1 < real { spec.m as u32 } else { 0 }),
+                    build(&|r| if r < real { spec.weight_reads() } else { 0 }),
+                    build(&|r| if r + 1 < real { spec.weight_reads() } else { 0 }),
                 ]
             }
             Kind::Requant { spec, consumers, next, .. } => {
@@ -1151,6 +1328,9 @@ impl Kind {
     pub fn n_cols(&self) -> usize {
         match self {
             Kind::Matmul { spec, skip, .. } => 2 * spec.k + 1 + spec.bias as usize + skip.is_some() as usize + if skip.is_some_and(|(_, d)| d < 0) { SrCols::EXTRA } else { 0 },
+            Kind::Dot { spec, .. } => spec.k + spec.n,
+            Kind::WRows { spec, .. } => spec.n,
+            Kind::SkipAdd { skip, .. } => 3 + if skip.1 < 0 { SrCols::EXTRA } else { 0 },
             Kind::Bias { .. } => BCols::new().total,
             Kind::Tensor { kexp, .. } => self.qcols(*kexp).total,
             Kind::QWeights { slots, .. } => *slots,
@@ -1200,16 +1380,69 @@ impl Kind {
                 }
                 uses
             }
-            Kind::Bias { layer, .. } => {
+            Kind::Dot { layer, spec, skip } => {
+                let (k, n) = (spec.k, spec.n);
+                let mut uses = Vec::with_capacity(k + n);
+                for kk in 0..k {
+                    // input feature kk, as a matmul row reads it: element (m, kk) of the input, or the element at `base + offset`
+                    // in the column of its channel; with padding only where the position of the window is inside the image
+                    let (offset, column) = spec.read(kk);
+                    let i = if spec.geo == Geo::Dense { Src::Pre(0) } else { Src::PreAdd(2, offset as u32) };
+                    let j = Src::Const(column.expect("a depthwise convolution has no Dot") as u32);
+                    let num = if spec.padded() { Num::Pre(3 + kk % spec.taps()) } else { Num::Pre(1) };
+                    uses.push(Use::Tensor { tag: tag_x(spec.input_from.map_or(*layer, |s| s as usize + 1)), i, j, value: Src::Col(kk), num });
+                }
+                let tag = if skip.is_some() { tag_dot(*layer) } else { tag_acc(*layer) };
+                uses.extend((0..n).map(|j| Use::Tensor { tag, i: Src::Pre(0), j: Src::Const(j as u32), value: Src::Col(k + j), num: Num::NegPre(1) }));
+                uses
+            }
+            Kind::WRows { layer, spec } => {
+                // weight (t, j): by its row and column, or (weights committed quantized) by its place `t * n + j`
+                let mut uses = (0..spec.n)
+                    .map(|j| {
+                        let (wi, wj) = if spec.wq { (Src::Const(0), Src::PreAdd(1, j as u32)) } else { (Src::Pre(0), Src::Const(j as u32)) };
+                        Use::Tensor { tag: tag_w(*layer), i: wi, j: wj, value: Src::Col(j), num: Num::Pre(2) }
+                    })
+                    .collect_vec();
+                uses.push(Use::U { layer: *layer as u32, cols: spec.n });
+                uses
+            }
+            Kind::SkipAdd { layer, skip: (src, d), .. } => {
+                // columns: dot, acc, the added value (and its rounding)
+                let sc = SrCols::at(2);
+                let read = if *d < 0 { sc.a } else { 2 };
+                let mut uses = vec![
+                    Use::Tensor { tag: tag_dot(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(0), num: Num::Pre(2) },
+                    Use::Tensor { tag: tag_acc(*layer), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(1), num: Num::NegPre(2) },
+                    Use::Tensor { tag: tag_x((*src + 1) as usize), i: Src::Pre(0), j: Src::Pre(1), value: Src::Col(read), num: Num::Pre(2) },
+                ];
+                if *d < 0 {
+                    uses.extend(sc.v1.iter().chain(&sc.v2).chain(&sc.lo).chain(&sc.hi).chain(&sc.hp).map(|&i| Use::Range { value: Src::Col(i), offset: 0 }));
+                }
+                uses
+            }
+            Kind::Bias { layer, spec, .. } => {
                 let b = BCols::new();
                 let range0 = |i: usize| Use::Range { value: Src::Col(i), offset: 0 };
                 let mut uses = vec![
-                    Use::Tensor { tag: tag_b(*layer), i: Src::Const(0), j: Src::Pre(0), value: Src::Col(b.q), num: Num::NegPre(2) },
+                    // the bias is read by the matmul rows of its column; or, with the randomized check, it is a term of `beta`
+                    if spec.randomized() {
+                        Use::BiasCoef { layer: *layer as u32, col: b.q, real: 1, j: Src::Pre(0) }
+                    } else {
+                        Use::Tensor { tag: tag_b(*layer), i: Src::Const(0), j: Src::Pre(0), value: Src::Col(b.q), num: Num::NegPre(2) }
+                    },
                     Use::Pow2 { sh: Src::Col(b.sh), p2: Src::Col(b.p2) },
                     Use::Pow2 { sh: Src::Col(b.sh2), p2: Src::Col(b.n2) },
                     range0(b.diff),
                 ];
                 uses.extend(b.ml.iter().chain(&b.qal).chain(&b.half).chain(&b.v1).chain(&b.v2).chain(&b.nowrap).chain(&b.top).map(|&i| range0(i)));
+                uses
+            }
+            Kind::QWeights { layer, spec, slots } if spec.randomized() => {
+                // every weight of the row is a weight, -127 ..= 127; the row hands their combination u_t to the product check
+                // (a row without weights holds zeros: the committed column, by the constraint)
+                let mut uses = (0..*slots).map(|p| Use::Range { value: Src::Col(p), offset: OFFSET }).collect_vec();
+                uses.push(Use::U { layer: *layer as u32, cols: *slots });
                 uses
             }
             Kind::QWeights { layer, spec, slots } => {
@@ -1410,25 +1643,25 @@ impl Kind {
                 if let Some((_, d)) = skip.filter(|(_, d)| *d < 0) {
                     // ar = RNE(a / 2^s), see `SrCols`. Every constraint also holds on a padding row (a = ar = 0: the rounding of 0), where
                     // nothing is read.
-                    let sc = SrCols::of(spec);
-                    let one = E::F::one();
-                    let pair = |l: &[usize; 2]| cols[l[0]].clone() + cols[l[1]].clone() * c(LIMB_BASE as u64);
-                    let (a, ar, e, hf) = (cols[sc.a].clone(), cols[sc.ar].clone(), cols[sc.e].clone(), cols[sc.hf].clone());
-                    let s = ((-d) as u32).clamp(1, MAX_SKIP_ROUND as u32);
-                    let (h, q) = (c(1u64 << (s - 1)), c(spec.qmax() as u64));
-                    // R0: ar in [-Q, Q] by its limb pairs (so ar * 2^s cannot wrap, and rem is an integer)
-                    eval.add_constraint(pair(&sc.lo) - (ar.clone() + q.clone()));
-                    eval.add_constraint(pair(&sc.hi) - (q.clone() - ar.clone()));
-                    let rem = a - ar.clone() * c(1u64 << s);
-                    // R1: a tie (e = 1): rem = +-2^(s-1) and ar = 2 hf is even (hf + Q by its limb pair)
-                    // (no constraint "e is a bit": as in the bias row, a flag that is neither 0 nor 1 makes one of v1, v2 the limbs of -1)
-                    eval.add_constraint(e.clone() * (rem.clone() - h.clone()) * (rem.clone() + h.clone()));
-                    eval.add_constraint(e.clone() * (ar - hf.clone() * c(2)));
-                    eval.add_constraint(pair(&sc.hp) - (hf + q));
-                    // R2: otherwise |rem| <= 2^(s-1) - 1
-                    let not_e = one.clone() - e;
-                    eval.add_constraint(not_e.clone() * (pair(&sc.v1) - (h.clone() - one.clone() + rem.clone())));
-                    eval.add_constraint(not_e * (pair(&sc.v2) - (h - one - rem)));
+                    skip_round_constraints(eval, cols, &SrCols::of(spec), d, spec);
+                }
+            }
+            Kind::Dot { spec, .. } => {
+                // (the product check itself needs the random values: `NetEval::evaluate`)
+                if spec.padded() {
+                    // a position of the window in the padding contributes nothing: its x is 0, also on a padding row
+                    for kk in 0..spec.k {
+                        eval.add_constraint(cols[kk].clone() * (E::F::one() - pre[3 + kk % spec.taps()].clone()));
+                    }
+                }
+            }
+            Kind::WRows { .. } => {}
+            Kind::SkipAdd { spec, skip: (_, d), .. } => {
+                // acc = dot + a * 2^d (d < 0: the column is the rounded activation, added as it is). No wrap: the bounds of a
+                // matmul row, whose sum this is in two steps (`dot` is the field element of `x @ w + b`, by the product check).
+                eval.add_constraint(cols[1].clone() - (cols[0].clone() + cols[2].clone() * c(1u64 << (*d).clamp(0, MAX_SKIP_SHIFT as i32))));
+                if *d < 0 {
+                    skip_round_constraints(eval, cols, &SrCols::at(2), *d, spec);
                 }
             }
             Kind::Bias { kexp, .. } => {
@@ -1773,6 +2006,8 @@ pub struct NetEval {
     /// The range lookups of the components in front of this one ([`range_starts`]): it decides the copies of the range table
     /// the component uses.
     pub range_start: u64,
+    /// The random values of the randomized product check.
+    pub rand: Rand,
 }
 
 impl FrameworkEval for NetEval {
@@ -1794,6 +2029,23 @@ impl FrameworkEval for NetEval {
         let model = self.kind.model_ids().into_iter().map(|id| eval.get_preprocessed_column(PreProcessedColumnId { id })).collect_vec();
         let cols = (0..self.kind.n_cols()).map(|_| eval.next_trace_mask()).collect_vec();
         self.kind.constraints(&mut eval, &pre, &model, &cols);
+        if let Kind::Dot { layer, spec, .. } = &self.kind {
+            // The randomized product check: sum_t x_t u_t + beta = sum_j c_j d_j, with the claimed u_t and beta of the layer and
+            // the coefficients c_j as constants (`Rand`). On a padding row (no bias: `real` is 0) every honest value is 0.
+            let (k, claims) = (spec.k, &self.rand.claims[*layer]);
+            let mut sum = E::EF::zero();
+            for t in 0..k {
+                sum += cols[t].clone() * claims[t];
+            }
+            if spec.bias {
+                sum += pre[1].clone() * claims[k];
+            }
+            let mut out = E::EF::zero();
+            for j in 0..spec.n {
+                out += cols[k + j].clone() * self.rand.c[j];
+            }
+            eval.add_constraint(sum - out);
+        }
 
         let value = |s: Src| -> E::F {
             match s {
@@ -1845,11 +2097,27 @@ impl FrameworkEval for NetEval {
                 Use::ActYield { aid, e, r, out, num: n } => {
                     eval.add_to_relation(RelationEntry::new(&self.lookups.act, num(n), &[E::F::from(BaseField::from(aid)), value(e), value(r), value(out)]));
                 }
+                Use::U { layer, cols: n } => {
+                    let mut sum = E::EF::zero();
+                    for j in 0..n {
+                        sum += cols[j].clone() * self.rand.c[j];
+                    }
+                    eval.add_to_relation(RelationEntry::new(&self.lookups.u, sum, &[E::F::from(BaseField::from(2 * layer)), pre[0].clone()]));
+                }
+                Use::BiasCoef { layer, col, real, j } => {
+                    let term: E::EF = (cols[col].clone() * pre[real].clone()) * bias_gamma(&self.lookups, layer);
+                    eval.add_to_relation(RelationEntry::new(&self.rand.coef, term, &[value(j)]));
+                }
             }
         }
         eval.finalize_logup_in_pairs();
         eval
     }
+}
+
+/// `gamma` of the bias of a layer in the randomized product check: `1 / (2 * layer + 1, 0)` of the relation `u`.
+pub(super) fn bias_gamma(lookups: &Lookups, layer: u32) -> SecureField {
+    lookups.u.0.combine::<BaseField, SecureField>(&[BaseField::from(2 * layer + 1), BaseField::zero()]).inverse()
 }
 
 /// The part of the LogUp sum the verifier computes itself, from what it knows:
@@ -1859,7 +2127,7 @@ impl FrameworkEval for NetEval {
 /// * the public float input (`input`: as the device sees it): the quantization of the input consumes the float tuple `(tag, i, j, s, m, e')` of its
 ///   element and the public side yields it. The weights are not here: they are the committed model (tree 0), which the constraints read directly,
 /// * the "largest float" rows of every non-zero float tensor.
-pub fn public_sum(specs: &[LayerSpec], output: &[f32], input: &[f32], lookups: &Lookups) -> SecureField {
+pub fn public_sum(specs: &[LayerSpec], output: &[f32], input: &[f32], lookups: &Lookups, rand: &Rand) -> SecureField {
     let tensor = |tag: u32, i: u32, j: u32, v: BaseField| -> SecureField {
         lookups.tensor_elements().combine::<BaseField, SecureField>(&[BaseField::from(tag), BaseField::from(i), BaseField::from(j), v]).inverse()
     };
@@ -1890,6 +2158,17 @@ pub fn public_sum(specs: &[LayerSpec], output: &[f32], input: &[f32], lookups: &
     }
     if specs[0].kx < 127 {
         sum -= tensor(tag_fhit(0), 0, 0, BaseField::zero());
+    }
+    // the randomized product check: the rows of the weights hand over u_t at (2l, t), the rows of the bias gamma * beta; the
+    // statement takes the claimed values (`Rand::claims`: the constants of the constraint of `Kind::Dot`)
+    for (l, spec) in specs.iter().enumerate().filter(|(_, s)| s.randomized()) {
+        let Some(claims) = rand.claims.get(l).filter(|c| c.len() == Rand::claims_of(spec)) else { continue };
+        for (t, &u) in claims[..spec.k].iter().enumerate() {
+            sum -= u * lookups.u.0.combine::<BaseField, SecureField>(&[BaseField::from(2 * l as u32), BaseField::from(t as u32)]).inverse();
+        }
+        if spec.bias {
+            sum -= claims[spec.k] * bias_gamma(lookups, l as u32);
+        }
     }
     for (l, spec) in specs.iter().enumerate() {
         // (nor weights; nor is there a float to be the largest where the commitment holds the quantized weights)

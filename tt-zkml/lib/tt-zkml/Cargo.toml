@@ -88,6 +88,11 @@ path = "tests/r19_range.rs"
 required-features = ["forgery"]
 
 [[test]]
+name = "r21_randomized"
+path = "tests/r21_randomized.rs"
+required-features = ["forgery"]
+
+[[test]]
 name = "r20_qweights"
 path = "tests/r20_qweights.rs"
 required-features = ["forgery"]

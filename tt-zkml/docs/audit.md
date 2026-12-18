@@ -1876,3 +1876,75 @@ empty last row):
 **Not done.** The same packing of rows for the float commitment and for the other tall components (the quantization of a
 large input, the requantization of a large feature map). The device differential suite (`r11_device`) proves against the float
 commitment only. A whole VGG16: its matmul rows (15.5 G multiplications) are the next cost, not its weights.
+
+## 36. The products of a layer are checked at random (Freivalds), not written out
+
+2026-12-19. No independent review.
+
+**What it removes.** The matmul component had a row per output element with the `k` inputs and the `k` weights it multiplies:
+`positions * n * (2k + 1)` cells, about 15.5 billion products for VGG16 on ImageNet. That, not the weights, was what kept
+large networks out of reach after section 35.
+
+**The check** (`kind.rs`: `Rand`, `Kind::Dot`, `Kind::WRows`, `Kind::SkipAdd`, `Use::U`, `Use::BiasCoef`; `zk-circuits.typ`,
+"The products of a layer"). For `A = X W + b` and coefficients `c_j` unknown to the prover when the trace is committed:
+`sum_j c_j A[m][j] = sum_t X[m][t] u_t + beta` for every output position `m`, with `u_t = sum_j c_j W[t][j]` and
+`beta = sum_j c_j b_j`. A row per position holds its `k` inputs (read from the input tensor exactly as a matmul row read them) and
+its `n` values, and has this one constraint. The transcript: trace committed; `zeta` drawn, `c_j = 1 / (j - zeta)`; the prover sends
+`u_0 .. u_{k-1}` and `beta` of every layer (`Proof::product_claims`), mixed into the transcript; the elements of the lookups drawn.
+
+* The claims are tied to the committed weights: a row per input feature `t` holds the `n` weights of the feature (`WRows`, each
+  read from the tensor relation where the quantization of the weights yields it; with the quantized commitment the committed rows
+  themselves, `QWeights`) and adds the fraction `(sum_j c_j w[t][j]) / u(2l, t)`. The verifier adds `-u_t / u(2l, t)` with the
+  claimed value. The elements of `u` are drawn after the claims.
+* The bias: row `j` of the bias component adds `gamma * real * b_j / (j - zeta)`, `gamma = 1 / u(2l + 1, 0)`: over the rows
+  `gamma * beta`, against `-gamma * beta_claimed` of the verifier.
+* A skip connection: the row of the check yields `dot = x @ w + b`; `SkipAdd`, a row per output element, shows
+  `acc = dot + a * 2^d` with the columns and the rounding a matmul row had.
+* A depthwise convolution (the average pooling) keeps the old component: its rows multiply 4 values each.
+
+**Why it is sound.** (1) The trace (inputs, outputs, weights, biases) is committed before `zeta`. If some output of a real row is
+not the dot product modulo p, the row's equation with the TRUE `u_t`, `beta` is a non-zero sum `sum_j d_j / (j - zeta)`, zero for at
+most `n` values of `zeta`: error at most `n / 2^124` per row. (2) The claims are the true values: they are fixed before the
+elements of `u`, and the LogUp sum cancels only if the fraction of every weight row equals the claimed one (the tuples `(2l, t)`
+are distinct; a padding row of the weights has its own index, for which there is no claim; relations have independent elements).
+(3) Modulo p is enough: the integer bounds are those of section 31 and 32, unchanged: `dot` is the field element of `x @ w + b`,
+and what reads it (the requantization, or `SkipAdd` and then the requantization) bounds the accumulator as before.
+(4) Inputs are read by position rows with the multiplicities of the yielding tensors (`LayerSpec::reads`: once per position now,
+not once per output feature).
+
+**Measured** (2026-12-19, 32 threads, 503 GiB):
+
+| statement | before | with the check |
+|---|---|---|
+| one layer 16,384 x 4096, quantized commitment | 29 s, 18 GiB, 51 MiB | 9 s, 6 GiB, 38 MiB |
+| one layer 25,088 x 4096, quantized commitment | 51 s, 31 GiB | 16 s, 11 GiB, 51 MiB |
+| one layer 32,768 x 8192, quantized commitment | 118 s, 67 GiB | 34 s, 23 GiB, 76 MiB |
+| one layer 16,384 x 4096, float commitment | 321 s, 261 GiB | 284 s, 259 GiB (the quantization of the weights is the cost) |
+| VGG11, CIFAR-10 size, one image (153 M products), float / quantized | did not fit 31 GiB | 56 s, 43 GiB / 7.5 s, 1.9 GiB (46 MiB) |
+| VGG16, CIFAR-10 size, one image (314 M products), float / quantized | did not fit 31 GiB | 84 s, 63 GiB / 13 s, 3.2 GiB (71 MiB) |
+| VGG16, ImageNet size, one image (138 M parameters, 15.5 G products), quantized | out of reach | 554 s, 63.5 GiB, 145 MiB; verified in 5.5 s |
+
+(Random weights of the right shapes; the forward pass is the CPU simulation of the device. Of the 554 s most is the prover's own
+check of the witness, a single-threaded re-execution of the network: see the profile below the table when it is recorded.)
+A standalone prototype of the two designs with the same surroundings is `benchmarks/randomized_matmul`.
+
+**Tests.**
+
+* `r21_randomized.rs`: which layers have the check and what a proof carries; **a wrong accumulator** in a witness that is
+  consistent otherwise: no proof with the honest claims, and with the claims FITTED to the rows (`trace::fit_claims`: the
+  attacker's best claims, found by solving the rows' equations; the hook `CLAIMS_HOOK`) a proof that the verifier refuses (7 and
+  10 bits, with and without a bias, both commitments, a convolution with padding); two accumulators of a row moved against
+  each other; **other weights** in the rows the check reads, with consistent accumulators and claims; a term in a padding row
+  of the weights; claims changed, exchanged within a layer and between layers, missing, extra; more rows than inputs.
+* Adapted to the new rows: `r9_bias.rs` (a bias that is not the committed one, with fitted claims: `beta` is the claim with the
+  fewest ties, and the fit puts a change that is the same in every row on it), `r9_skip.rs` (the added activation, forged
+  consistently in `Dot` and `SkipAdd`), `r20_qweights.rs`, `cnn.rs` (the count of the reads), `row_exhaustive.rs`.
+* Mutations: without the tie of the claims to the weights (the fraction and its public term), without the constraint of the
+  row, without the tie of `beta`: each makes a test fail. NOT caught by a test: the factor `real` in the fraction of a bias row
+  (a padding row of the bias has `q = 0` by its own constraints; the factor is a second guard).
+* The whole suite: 26 programs, no failure; the device differential suite as before (694 runs, 657 proved and verified, 37 refused).
+
+**Not done.** The same check for a depthwise convolution. The components with a row per output element that remain
+(requantization, `SkipAdd`, the quantization of a large input) are not packed. A check that the transcript binds the claims
+before the lookup elements has no adversarial test (it would need an adaptive prover). Proof size follows the number of columns
+(a row of the check has `k + n` of them): a wide layer costs tens of MiB.

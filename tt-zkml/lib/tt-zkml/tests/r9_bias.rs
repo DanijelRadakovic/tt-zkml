@@ -16,7 +16,7 @@ use stwo::prover::backend::simd::column::BaseColumn;
 use tt_zkml::air::Kind;
 use tt_zkml::air::kind::BCols;
 use tt_zkml::air::spec::*;
-use tt_zkml::air::trace::{HOOK, bias_row};
+use tt_zkml::air::trace::{CLAIMS_HOOK, HOOK, bias_row, fit_claims};
 use tt_zkml::device::{Dtype, Layer};
 use tt_zkml::proof::{self, ModelCommitment, Proof, ProveError, prove_unchecked, prove_witness};
 use tt_zkml::witness::*;
@@ -84,17 +84,18 @@ fn prove_with_matmul_bias(honest: &NetworkWitness, layer: usize, newb: Vec<i32>)
     let mut w = honest.clone();
     let nb = newb.clone();
     recompute(&mut w, layer, &|l, w, acc| if l == layer { acc.iter().enumerate().map(|(r, a)| a - w.b_q[l][r % n] + nb[r]).collect() } else { acc });
-    set_hook(move |kind, cols| {
-        if let Kind::Matmul { layer: l, spec, .. } = kind {
-            if *l == layer {
-                for (r, &v) in newb.iter().enumerate() {
-                    cols[2 * spec.k + 1].set(r, BaseField::from(v));
-                }
+    // The rows of the product check hold the forged accumulators. The attacker claims the values that make the check of every
+    // row hold (`fit_claims`: the claimed combinations of the weights and `beta` are its to choose), so that the proof is built.
+    let _ = newb;
+    CLAIMS_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |trace, rand, claims| {
+            if let Some(fitted) = fit_claims(trace, rand, layer, &claims[layer]) {
+                claims[layer] = fitted;
             }
-        }
+        }))
     });
     let proof = prove_unchecked(&w);
-    clear_hook();
+    CLAIMS_HOOK.with(|h| *h.borrow_mut() = None);
     (w, proof)
 }
 
@@ -267,12 +268,8 @@ fn a_padding_row_of_the_bias_is_not_a_source() {
     let nb = newb.clone();
     recompute(&mut w, 0, &|l, w, acc| if l == 0 { acc.iter().enumerate().map(|(r, a)| a - w.b_q[l][r % n] + nb[r]).collect() } else { acc });
     assert_ne!(w.output(), honest.output());
+    let _ = newb;
     set_hook(move |kind, cols| match kind {
-        Kind::Matmul { layer: 0, spec, .. } => {
-            for (r, &v) in newb.iter().enumerate() {
-                cols[2 * spec.k + 1].set(r, BaseField::from(v));
-            }
-        }
         // rows n .. 15 of the bias component: q = the forged value (the only column a consumer would read)
         Kind::Bias { layer: 0, spec, .. } => {
             for r in spec.n..16 {

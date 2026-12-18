@@ -99,19 +99,25 @@ fn consistent(honest: &NetworkWitness, target: usize, term: &[i64]) -> NetworkWi
     w
 }
 
-/// Proves `w` with the column `a` of the matmul of layer `target` rewritten to `a_col` (the real rows).
+/// Proves `w` with the column of the added activations of layer `target` rewritten to `a_col` (the real rows), consistently:
+/// the dot products of the layer (what its `Dot` rows hold and `SkipAdd` reads) are the accumulators of `w` minus `a_col * 2^d`,
+/// so that every row constraint holds and only the lookup of the added activation can refuse the proof.
 fn prove_with_a(w: &NetworkWitness, target: usize, a_col: Vec<BaseField>) -> Result<Proof, ProveError> {
-    set_hook(move |kind, cols| {
-        if let Kind::Matmul { layer, spec, skip } = kind {
-            if *layer == target {
-                assert!(skip.is_some());
-                let c = 2 * spec.k + 1 + spec.bias as usize;
-                assert_eq!(cols.len(), c + 1, "the column of the added activations is the last one");
-                for (r, v) in a_col.iter().enumerate() {
-                    cols[c].set(r, *v);
-                }
+    let acc: Vec<BaseField> = w.acc[target].iter().map(|&a| fe(a as i64)).collect();
+    set_hook(move |kind, cols| match kind {
+        Kind::Dot { layer, spec, skip: Some((_, d)) } if *layer == target => {
+            for (r, v) in a_col.iter().enumerate() {
+                cols[spec.k + r % spec.n].set(r / spec.n, acc[r] - *v * fe(1i64 << (*d).max(0)));
             }
         }
+        Kind::SkipAdd { layer, skip: (_, d), .. } if *layer == target => {
+            assert_eq!(cols.len(), 3, "the columns of a shift that is not negative: dot, acc, the added activation");
+            for (r, v) in a_col.iter().enumerate() {
+                cols[0].set(r, acc[r] - *v * fe(1i64 << (*d).max(0)));
+                cols[2].set(r, *v);
+            }
+        }
+        _ => {}
     });
     let proof = prove_unchecked(w);
     clear_hook();

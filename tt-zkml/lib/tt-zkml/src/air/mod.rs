@@ -41,6 +41,6 @@ pub mod trace;
 #[cfg(not(feature = "forgery"))]
 pub(crate) mod trace;
 
-pub use kind::{SmCols, Kind, Lookups, NetEval, PreCol, Which, check_lookup_budget, layout, public_sum, range_lookups, table_pre_id, TABLE_LOG_SIZE};
+pub use kind::{SmCols, Kind, Lookups, NetEval, Rand, PreCol, Which, check_lookup_budget, layout, public_sum, range_lookups, table_pre_id, TABLE_LOG_SIZE};
 pub use spec::{ACC_LIMBS, Activation, LayerSpec, Mode, SpecError};
 pub use trace::{BuiltComponent, NetworkTrace, build, interaction_traces};

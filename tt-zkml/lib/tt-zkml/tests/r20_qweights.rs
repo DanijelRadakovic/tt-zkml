@@ -61,8 +61,8 @@ fn mlp(bits: u32) -> Net {
     Net::new(vec![dense(24, 16, Activation::Relu, true), dense(16, 15, Activation::Sigmoid, false), dense(15, 5, Activation::None, true)], bits, 7)
 }
 
-/// Runs a test with a weight per row (what small tensors have) and with components of 16 rows: 32, 16 and 8 weights per row
-/// for the tensors of [`mlp`], whose last rows have 32, 16 and 3 weights.
+/// Runs a test with the packed rows of a small tensor (a weight per row) and with packed components of 16 rows. (Packed: the
+/// weights of a depthwise convolution. The other layers have a row per input feature, whatever this says.)
 fn in_both_layouts(test: impl Fn()) {
     for rows_log in [0, 4] {
         QWEIGHT_ROWS_LOG_TEST.with(|t| t.set(rows_log));
@@ -127,7 +127,25 @@ fn a_convolution_network_proves_with_quantized_weights() {
         assert_eq!(float.output, quant.output);
         let cq = net.quantized_commitment();
         assert_eq!(cq.weight_exponents[1], 0, "a max pooling has no weights");
-        verify(&quant, &PublicInputs { model: cq, input }).expect("verifies");
+        verify(&quant, &PublicInputs { model: cq, input: input.clone() }).expect("verifies");
+        // an average pooling (a depthwise convolution): the layer whose weights are read one by one by the rows of its matmul,
+        // and are packed into rows; with a forged weight of the pooling in the trace there is no proof
+        let layers = vec![Layer::conv(8, 8, 2, 3, 4, Activation::Relu).with_padding(1), Layer::pool2(8, 8, 4), Layer::flat(4, 4, 4, 10, Activation::None)];
+        let mut net = Net::new(layers, 7, 23);
+        net.weights[1] = Layer::avg_pool_weights(4);
+        let (float, quant) = both(&net, &input, 2);
+        assert_eq!(float.output, quant.output);
+        let kinds = tt_zkml::air::kind::layout(&quant.specs);
+        assert!(kinds.iter().any(|k| matches!(k, Kind::Matmul { layer: 1, .. })));
+        let pooling = kinds.iter().find(|k| matches!(k, Kind::QWeights { layer: 1, .. })).unwrap();
+        assert_eq!(pooling.n_cols(), qweight_slots(16), "the weights of the pooling: packed, 16 of them");
+        let cq = net.quantized_commitment();
+        verify(&quant, &PublicInputs { model: cq.clone(), input: input.clone() }).expect("verifies");
+        assert!(verify(&float, &PublicInputs { model: cq.clone(), input: input.clone() }).is_err());
+        let mut other = Net { weights: net.weights.clone(), layers: net.layers.clone(), biases: net.biases.clone(), bits: 7 };
+        other.weights[1][5] = 0.5;
+        let cheat = prove_witness(&other.witness(&input, 2).for_quantized_commitment()).unwrap();
+        assert!(verify(&cheat, &PublicInputs { model: cq, input: input.clone() }).is_err(), "a pooling with another weight is another model");
     });
 }
 
@@ -231,7 +249,8 @@ fn the_weight_quantization_is_gone() {
     let (n_q, c_q, x_q) = cols(&w.clone().for_quantized_commitment().specs);
     assert_eq!((n_f, x_f), (3, 1));
     assert_eq!((n_q, x_q), (3, 1));
-    assert_eq!(c_q, 3 * 5, "a trace column, three constants and a committed column per weight tensor");
+    // (a row per input feature with the n weights of the feature: a trace column and a committed column per output, one constant)
+    assert_eq!(c_q, 2 * (16 + 15 + 5) + 3);
     assert!(c_f >= 3 * 40, "{c_f}");
 }
 
@@ -284,7 +303,7 @@ fn a_commitment_with_a_value_outside_the_range_has_no_proof() {
 }
 
 /// A prover that uses another integer than the committed one for a weight that no accumulator depends on, consistently in
-/// every place of the trace that holds it (the weights component and the matmul rows): the lookups all agree, and only the
+/// every place of the trace that holds it (the weights component and the row of weights the product check reads): the lookups all agree, and only the
 /// equality with the committed column stands in the way.
 #[test]
 fn a_consistent_trace_with_another_weight_is_refused() {
@@ -310,19 +329,12 @@ fn a_consistent_trace_with_another_weight_is_refused() {
                     columns[column].set(row, BaseField::from(other as u32));
                     flag.set(flag.get() + 1);
                 }
-                Kind::Matmul { layer: 0, spec, .. } => {
-                    // the weight column of feature 2, in the rows of output column 3
-                    for m in 0..spec.m {
-                        columns[spec.k + 2].set(m * spec.n + 3, BaseField::from(other as u32));
-                    }
-                    flag.set(flag.get() + 1);
-                }
                 _ => {}
             }))
         });
         let result = prove_unchecked(&honest);
         HOOK.with(|h| *h.borrow_mut() = Option::None);
-        assert_eq!(touched.get(), 2);
+        assert_eq!(touched.get(), 1);
         let verdict = result.and_then(|p| verify(&p, &PublicInputs { model: net.quantized_commitment(), input: input.clone() }));
         assert!(verdict.is_err(), "the trace left the commitment");
     });
