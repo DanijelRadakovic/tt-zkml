@@ -146,22 +146,23 @@ impl Layer {
         Self { in_features, out_features, activation, bias: false, skip_from: Option::None, geo: Geo::Dense, input_from: Option::None }
     }
 
-    /// A convolution of a feature map `h x w` with `c` channels: `out_channels` filters of `kernel x kernel`, stride 1, no padding
+    /// A 2-D convolution (PyTorch `Conv2d`) of a feature map `h x w` with `c` channels: `out_channels` filters of `kernel x kernel`, stride 1, no padding
     /// (the output is `(h - kernel + 1) x (w - kernel + 1)` with `out_channels` channels). The weights are `[c * kernel * kernel,
     /// out_channels]`, row `(ci * kernel + ky) * kernel + kx`: a PyTorch `Conv2d` weight `[out][c][ky][kx]`, transposed.
-    pub fn conv(h: u32, w: u32, c: u32, kernel: u32, out_channels: u32, activation: Activation) -> Self {
+    pub fn conv2d(h: u32, w: u32, c: u32, kernel: u32, out_channels: u32, activation: Activation) -> Self {
         Self { geo: Geo::Conv { h, w, c, kh: kernel, kw: kernel, stride: 1, depthwise: false, pad: 0 }, ..Self::new(c * kernel * kernel, out_channels, activation) }
     }
 
-    /// A 2 x 2 pooling with stride 2 of a feature map `h x w` with `c` channels, as a depthwise convolution: the weights are
+    /// A 2-D average pooling (PyTorch `AvgPool2d(2)`): a 2 x 2 pooling with stride 2 of a feature map `h x w` with `c` channels, as a
+    /// depthwise convolution (the only window it has): the weights are
     /// `[4, c]`. With every weight 0.25 it is the average pooling ([`Layer::avg_pool_weights`]).
-    pub fn pool2(h: u32, w: u32, c: u32) -> Self {
+    pub fn avg_pool2d(h: u32, w: u32, c: u32) -> Self {
         Self { geo: Geo::Conv { h, w, c, kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0 }, ..Self::new(4, c, Activation::None) }
     }
 
-    /// A 2 x 2 max pooling with stride 2 of a feature map `h x w` with `c` channels. It has no weights (an empty tensor in the
+    /// A 2-D max pooling (PyTorch `MaxPool2d(2)`): 2 x 2 with stride 2, the only window it has, of a feature map `h x w` with `c` channels. It has no weights (an empty tensor in the
     /// model), and its output has the scale of its input.
-    pub fn max_pool2(h: u32, w: u32, c: u32) -> Self {
+    pub fn max_pool2d(h: u32, w: u32, c: u32) -> Self {
         Self { geo: Geo::MaxPool { h, w, c }, ..Self::new(4, c, Activation::None) }
     }
 
@@ -170,7 +171,7 @@ impl Layer {
         if matches!(self.geo, Geo::MaxPool { .. }) { 0 } else { self.in_features as usize * self.out_features as usize }
     }
 
-    /// The weights with which [`Layer::pool2`] is the average pooling.
+    /// The weights with which [`Layer::avg_pool2d`] is the average pooling.
     pub fn avg_pool_weights(c: u32) -> Vec<f32> {
         vec![0.25; 4 * c as usize]
     }
@@ -190,7 +191,7 @@ impl Layer {
         }
     }
 
-    /// The same convolution with `pad` rows and columns of zeros around its feature map (`Layer::conv(..).with_padding(1)` for a
+    /// The same convolution with `pad` rows and columns of zeros around its feature map (`Layer::conv2d(..).with_padding(1)` for a
     /// 3 x 3 window keeps the size of the map; 2 for 5 x 5). Smaller than the window. No effect on a layer that is not a convolution.
     pub fn with_padding(mut self, pad: u32) -> Self {
         if let Geo::Conv { pad: p, .. } = &mut self.geo {

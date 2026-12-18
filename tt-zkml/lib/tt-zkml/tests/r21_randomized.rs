@@ -106,7 +106,7 @@ fn the_layers_with_the_check_and_their_claims() {
     // a pooling as a depthwise convolution keeps the component with a row per output element, and has no claims
     let model = ModelFile {
         dtype: Dtype::F32,
-        layers: vec![Layer::conv(6, 6, 1, 3, 2, Activation::Relu), Layer::pool2(4, 4, 2), Layer::flat(2, 2, 2, 3, Activation::None)],
+        layers: vec![Layer::conv2d(6, 6, 1, 3, 2, Activation::Relu), Layer::avg_pool2d(4, 4, 2), Layer::flat(2, 2, 2, 3, Activation::None)],
         weights: vec![floats(18, 5, -0.5, 0.5), Layer::avg_pool_weights(2), floats(24, 6, -0.5, 0.5)],
         activation_bits: 7,
         biases: Vec::new(),
@@ -164,7 +164,7 @@ fn a_wrong_accumulator_is_refused_whatever_the_claims() {
 fn a_wrong_accumulator_of_a_convolution_is_refused() {
     let model = ModelFile {
         dtype: Dtype::F32,
-        layers: vec![Layer::conv(5, 5, 2, 3, 4, Activation::Relu).with_padding(1), Layer::flat(5, 5, 4, 6, Activation::None)],
+        layers: vec![Layer::conv2d(5, 5, 2, 3, 4, Activation::Relu).with_padding(1), Layer::flat(5, 5, 4, 6, Activation::None)],
         weights: vec![floats(18 * 4, 21, -0.5, 0.5), floats(100 * 6, 22, -0.5, 0.5)],
         activation_bits: 7,
         biases: Vec::new(),
@@ -305,9 +305,9 @@ fn the_check_of_a_witness_finds_every_wrong_accumulator() {
     let conv = ModelFile {
         dtype: Dtype::F32,
         layers: vec![
-            Layer::conv(6, 6, 2, 3, 4, Activation::Relu).with_padding(1).with_bias(),
-            Layer::pool2(6, 6, 4),
-            Layer::conv(3, 3, 4, 3, 4, Activation::Relu).with_padding(1),
+            Layer::conv2d(6, 6, 2, 3, 4, Activation::Relu).with_padding(1).with_bias(),
+            Layer::avg_pool2d(6, 6, 4),
+            Layer::conv2d(3, 3, 4, 3, 4, Activation::Relu).with_padding(1),
             Layer::flat(3, 3, 4, 5, Activation::None).with_bias(),
         ],
         weights: vec![floats(18 * 4, 71, -0.5, 0.5), Layer::avg_pool_weights(4), floats(36 * 4, 72, -0.5, 0.5), floats(36 * 5, 73, -0.5, 0.5)],

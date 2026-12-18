@@ -1556,7 +1556,7 @@ compares the Rust tables with the C++ headers entry for entry, now compares two 
 **What is new.** A layer has a geometry (`spec::Geo`, in `LayerSpec::geo` and `Layer::geo`): `Dense` (what every layer was), `Conv`
 (a window of `kh x kw` over a feature map `h x w x c`, a stride, no padding; `depthwise` or not) and `Flat` (a fully connected layer
 on a feature map). A feature map is the tensor `[images * h * w, c]`. The 2 x 2 average pooling is the depthwise convolution with
-stride 2 and the weights 1/4 (`Layer::pool2`, `Layer::avg_pool_weights`).
+stride 2 and the weights 1/4 (`Layer::avg_pool2d`, `Layer::avg_pool_weights`).
 
 **The circuit** (`zk-circuits.typ`, "Convolutions"). No new component. The matmul component of such a layer has one more preprocessed
 column, `base`, and reads input feature `k` at `(base + offset_k, channel_k)` (`Src::PreAdd`; the row's own channel for a depthwise
@@ -1591,7 +1591,7 @@ change do not parse (a layer of a statement has one more field).
 
 2026-12-17. No independent review. No device.
 
-**What is new.** `Geo::MaxPool { h, w, c }` (`Layer::max_pool2`): a 2 x 2 max pooling with stride 2. The layer has no weights (an empty
+**What is new.** `Geo::MaxPool { h, w, c }` (`Layer::max_pool2d`): a 2 x 2 max pooling with stride 2. The layer has no weights (an empty
 tensor in the model, nothing in the commitment's tree), no bias, no activation, and no scale of its own: `validate` requires
 `k = 4`, `n = c`, `kw = ko = 0`. Its output has the exponent of its input.
 
@@ -1625,7 +1625,7 @@ the prover (a constraint of their own row fails), so it is the row test that spe
 
 2026-12-17. No independent review. No device.
 
-**What is new.** `Geo::Conv` has `pad`: that many rows and columns of zeros around the feature map (`Layer::conv(..).with_padding(p)`;
+**What is new.** `Geo::Conv` has `pad`: that many rows and columns of zeros around the feature map (`Layer::conv2d(..).with_padding(p)`;
 smaller than the window, so every window has a position inside the image). `oh = (h + 2 pad - kh) / stride + 1`.
 
 **The circuit** (`zk-circuits.typ`, "Padding"). The matmul component of such a layer has a preprocessed flag per position of the

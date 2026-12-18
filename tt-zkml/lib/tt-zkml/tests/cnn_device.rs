@@ -117,11 +117,11 @@ fn main() {
 
     // the shape of a VGG: 3 x 3 convolutions with the padding 1, max pooling, fully connected layers behind them
     let vgg = vec![
-        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1),
-        Layer::max_pool2(8, 8, 8),
-        Layer::conv(4, 4, 8, 3, 16, Relu).with_padding(1),
-        Layer::max_pool2(4, 4, 16),
+        Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2d(8, 8, 8),
+        Layer::conv2d(4, 4, 8, 3, 16, Relu).with_padding(1),
+        Layer::max_pool2d(4, 4, 16),
         Layer::flat(2, 2, 16, 32, Relu),
         Layer::new(32, 10, None),
     ];
@@ -133,15 +133,15 @@ fn main() {
     run(&dev, "a small VGG in bf16", &model(vgg, 13, Dtype::Bf16), 3, 23);
 
     // three layers of 64, 96 and 40 channels: three cores, which agree on the scalers and send each other their columns
-    let wide_conv = vec![Layer::conv(8, 8, 3, 3, 64, Relu).with_padding(1), Layer::conv(8, 8, 64, 3, 96, Relu).with_padding(1), Layer::conv(8, 8, 96, 3, 40, None).with_padding(1)];
+    let wide_conv = vec![Layer::conv2d(8, 8, 3, 3, 64, Relu).with_padding(1), Layer::conv2d(8, 8, 64, 3, 96, Relu).with_padding(1), Layer::conv2d(8, 8, 96, 3, 40, None).with_padding(1)];
     run(&dev, "three convolutions on three cores", &model(wide_conv, 18, Dtype::F32), 2, 28);
     // 32 x 32 maps: 1024 output positions (32 tile rows), windows in the padding for whole tiles, a pooling across tiles
     let big = vec![
-        Layer::conv(32, 32, 3, 3, 64, Relu).with_padding(1),
-        Layer::conv(32, 32, 64, 3, 64, Relu).with_padding(1),
-        Layer::max_pool2(32, 32, 64),
-        Layer::conv(16, 16, 64, 3, 128, Relu).with_padding(1),
-        Layer::max_pool2(16, 16, 128),
+        Layer::conv2d(32, 32, 3, 3, 64, Relu).with_padding(1),
+        Layer::conv2d(32, 32, 64, 3, 64, Relu).with_padding(1),
+        Layer::max_pool2d(32, 32, 64),
+        Layer::conv2d(16, 16, 64, 3, 128, Relu).with_padding(1),
+        Layer::max_pool2d(16, 16, 128),
         Layer::flat(8, 8, 128, 10, None),
     ];
     run(&dev, "32 x 32 maps", &model(big, 19, Dtype::F32), 1, 29);
@@ -149,7 +149,7 @@ fn main() {
     let odd = vec![
         Layer { geo: Geo::Conv { h: 14, w: 14, c: 3, kh: 5, kw: 5, stride: 1, depthwise: false, pad: 0 }, ..Layer::new(75, 12, Relu) },
         Layer { geo: Geo::Conv { h: 10, w: 10, c: 12, kh: 3, kw: 3, stride: 2, depthwise: false, pad: 1 }, ..Layer::new(108, 40, Relu) },
-        Layer::max_pool2(5, 5, 40),
+        Layer::max_pool2d(5, 5, 40),
         Layer::flat(2, 2, 40, 16, Relu),
         Layer::new(16, 10, None),
     ];
@@ -158,38 +158,38 @@ fn main() {
     // Skip connections: residual blocks `relu(conv(conv(x)) + x)`, a layer that adds the layer in front of it, two saved outputs
     // at a time, and blocks behind a pooling. (The output of a pooling as the source runs layer by layer only.)
     let residual = vec![
-        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 2
-        Layer::conv(8, 8, 8, 3, 8, None).with_padding(1).with_skip(2), // 3: adds the layer in front
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 4: layer 0 again, while layer 3 ... is not kept: one slot
-        Layer::max_pool2(8, 8, 8),
-        Layer::conv(4, 4, 8, 3, 40, Relu).with_padding(1),             // 6
-        Layer::conv(4, 4, 40, 3, 40, Relu).with_padding(1),            // 7
-        Layer::conv(4, 4, 40, 3, 40, Relu).with_padding(1).with_skip(6),
+        Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 2
+        Layer::conv2d(8, 8, 8, 3, 8, None).with_padding(1).with_skip(2), // 3: adds the layer in front
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 4: layer 0 again, while layer 3 ... is not kept: one slot
+        Layer::max_pool2d(8, 8, 8),
+        Layer::conv2d(4, 4, 8, 3, 40, Relu).with_padding(1),             // 6
+        Layer::conv2d(4, 4, 40, 3, 40, Relu).with_padding(1),            // 7
+        Layer::conv2d(4, 4, 40, 3, 40, Relu).with_padding(1).with_skip(6),
         Layer::flat(4, 4, 40, 32, Relu),
         Layer::new(32, 32, Relu).with_skip(9),
         Layer::new(32, 10, None),
     ];
     run(&dev, "residual blocks", &model(residual, 50, Dtype::F32), 2, 51);
     let two_kept = vec![
-        Layer::conv(8, 8, 3, 3, 64, Relu).with_padding(1),              // 0: kept until layer 3
-        Layer::conv(8, 8, 64, 3, 64, Relu).with_padding(1),             // 1: kept until layer 2
-        Layer::conv(8, 8, 64, 3, 64, Relu).with_padding(1).with_skip(1),
-        Layer::conv(8, 8, 64, 3, 64, Relu).with_padding(1).with_skip(0),
+        Layer::conv2d(8, 8, 3, 3, 64, Relu).with_padding(1),              // 0: kept until layer 3
+        Layer::conv2d(8, 8, 64, 3, 64, Relu).with_padding(1),             // 1: kept until layer 2
+        Layer::conv2d(8, 8, 64, 3, 64, Relu).with_padding(1).with_skip(1),
+        Layer::conv2d(8, 8, 64, 3, 64, Relu).with_padding(1).with_skip(0),
         Layer::flat(8, 8, 64, 10, None),
     ];
     run(&dev, "two outputs kept for skip connections, two cores", &model(two_kept, 52, Dtype::F32), 1, 53);
     let behind_pool = vec![
-        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),
-        Layer::max_pool2(8, 8, 8),                                      // 1
-        Layer::conv(4, 4, 8, 3, 8, Relu).with_padding(1).with_skip(1), // adds the output of the pooling
+        Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2d(8, 8, 8),                                      // 1
+        Layer::conv2d(4, 4, 8, 3, 8, Relu).with_padding(1).with_skip(1), // adds the output of the pooling
         Layer::flat(4, 4, 8, 10, None),
     ];
     run(&dev, "the output of a pooling added", &model(behind_pool, 54, Dtype::F32), 2, 55);
     // ResNet-20's shape at a small size: three groups of residual blocks of 16, 32 and 64 channels on 32 x 32, 16 x 16 and
     // 8 x 8 maps, a convolution with the stride 2 between the groups (no skip connection across it)
-    let mut resnet = vec![Layer::conv(32, 32, 3, 3, 16, Relu).with_padding(1)];
+    let mut resnet = vec![Layer::conv2d(32, 32, 3, 3, 16, Relu).with_padding(1)];
     let (mut side, mut ch) = (32u32, 16u32);
     for group in 0..3 {
         if group > 0 {
@@ -199,8 +199,8 @@ fn main() {
         }
         for _ in 0..3 {
             let x = resnet.len() as i32 - 1;
-            resnet.push(Layer::conv(side, side, ch, 3, ch, Relu).with_padding(1));
-            resnet.push(Layer::conv(side, side, ch, 3, ch, Relu).with_padding(1).with_skip(x));
+            resnet.push(Layer::conv2d(side, side, ch, 3, ch, Relu).with_padding(1));
+            resnet.push(Layer::conv2d(side, side, ch, 3, ch, Relu).with_padding(1).with_skip(x));
         }
     }
     resnet.push(Layer::flat(side, side, ch, 10, None));
@@ -223,11 +223,11 @@ fn main() {
     // LeNet-5 on 28 x 28 with the padding 2 and max pooling (zkCNN's); three images are 2352 rows of the first convolution:
     // the layer is run in slices of its rows, and the host requantizes it
     let lenet = |max: bool| {
-        let pool = |h: u32, c: u32| if max { Layer::max_pool2(h, h, c) } else { Layer::pool2(h, h, c) };
+        let pool = |h: u32, c: u32| if max { Layer::max_pool2d(h, h, c) } else { Layer::avg_pool2d(h, h, c) };
         vec![
-            Layer::conv(28, 28, 1, 5, 6, Relu).with_padding(2),
+            Layer::conv2d(28, 28, 1, 5, 6, Relu).with_padding(2),
             pool(28, 6),
-            Layer::conv(14, 14, 6, 5, 16, Relu),
+            Layer::conv2d(14, 14, 6, 5, 16, Relu),
             pool(10, 16),
             Layer::flat(5, 5, 16, 120, Relu),
             Layer::new(120, 84, Relu),
@@ -240,9 +240,9 @@ fn main() {
 
     // a convolution with 1152 input features: run in two parts of them, the host adds the accumulators
     let wide = vec![
-        Layer::conv(4, 4, 16, 3, 128, Relu).with_padding(1),
-        Layer::conv(4, 4, 128, 3, 32, Relu).with_padding(1),
-        Layer::max_pool2(4, 4, 32),
+        Layer::conv2d(4, 4, 16, 3, 128, Relu).with_padding(1),
+        Layer::conv2d(4, 4, 128, 3, 32, Relu).with_padding(1),
+        Layer::max_pool2d(4, 4, 32),
         Layer::flat(2, 2, 32, 10, None),
     ];
     run(&dev, "a convolution of 1152 input features", &model(wide, 16, Dtype::F32), 2, 26);
@@ -263,7 +263,7 @@ fn main() {
     // The quantized weights of a model that runs as one program stay in the memory of the device: loading the same parameters
     // again quantizes and copies nothing, other parameters replace them.
     {
-        let m = model(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::max_pool2(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 40, Dtype::F32);
+        let m = model(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::max_pool2d(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 40, Dtype::F32);
         let x = lcg(41, m.layers[0].input_per_image(), 0.0, 1.0);
         let mut on = Model::new(&dev, &m.layers, m.dtype).unwrap();
         assert_eq!(on.parameter_uploads(), Some(0));
@@ -289,7 +289,7 @@ fn main() {
         on.load_parameters_with(&m.weights, &m.biases).unwrap();
         assert!(on.forward(&x, 1).unwrap() == first);
         // a model that runs layer by layer has no such count
-        let avg = model(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::pool2(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 43, Dtype::Bf16);
+        let avg = model(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::avg_pool2d(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 43, Dtype::Bf16);
         assert_eq!(Model::new(&dev, &avg.layers, avg.dtype).unwrap().parameter_uploads(), Option::None);
         println!("ok: the same parameters are loaded once; changed parameters replace them");
     }
@@ -297,11 +297,11 @@ fn main() {
     // Sizes that do not fit the L1 of a core at once: the one program runs a layer in bands of its rows and chunks of its columns,
     // with the outputs and the accumulators in DRAM. Not proven here (the proofs of these sizes take minutes).
     let many = vec![
-        Layer::conv(32, 32, 3, 3, 64, Relu).with_padding(1),
-        Layer::conv(32, 32, 64, 3, 64, Relu).with_padding(1).with_skip(0),
-        Layer::max_pool2(32, 32, 64),
-        Layer::conv(16, 16, 64, 3, 8, Relu).with_padding(1),
-        Layer::max_pool2(16, 16, 8),
+        Layer::conv2d(32, 32, 3, 3, 64, Relu).with_padding(1),
+        Layer::conv2d(32, 32, 64, 3, 64, Relu).with_padding(1).with_skip(0),
+        Layer::max_pool2d(32, 32, 64),
+        Layer::conv2d(16, 16, 64, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2d(16, 16, 8),
         Layer::flat(8, 8, 8, 10, None),
     ];
     compare(&dev, "8 images of 32 x 32: bands", &model(many, 65, Dtype::F32), 8, 66, true);
@@ -315,8 +315,8 @@ fn main() {
 
     // what such a model cannot have on the device
     let refused = |layers: Vec<Layer>, bits: u32| Model::with_activation_bits(&dev, &layers, Dtype::F32, bits).is_err();
-    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Sigmoid)], 7), "a table activation");
-    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Relu)], 10), "10-bit activations");
-    assert!(refused(vec![Layer::max_pool2(8, 8, 3), Layer::flat(4, 4, 3, 10, None)], 7), "a pooling first");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Sigmoid)], 7), "a table activation");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu)], 10), "10-bit activations");
+    assert!(refused(vec![Layer::max_pool2d(8, 8, 3), Layer::flat(4, 4, 3, 10, None)], 7), "a pooling first");
     println!("ok: refused what a model with convolutions cannot have on the device");
 }

@@ -68,11 +68,11 @@ fn lenet5_with(side: u32, c: u32, max: bool) -> Vec<Layer> {
     use Activation::*;
     let s1 = side - 4;
     let s2 = s1 / 2 - 4;
-    let pool = |h: u32, ch: u32| if max { Layer::max_pool2(h, h, ch) } else { Layer::pool2(h, h, ch) };
+    let pool = |h: u32, ch: u32| if max { Layer::max_pool2d(h, h, ch) } else { Layer::avg_pool2d(h, h, ch) };
     vec![
-        Layer::conv(side, side, c, 5, 6, Relu),
+        Layer::conv2d(side, side, c, 5, 6, Relu),
         pool(s1, 6),
-        Layer::conv(s1 / 2, s1 / 2, 6, 5, 16, Relu),
+        Layer::conv2d(s1 / 2, s1 / 2, 6, 5, 16, Relu),
         pool(s2, 16),
         Layer::flat(s2 / 2, s2 / 2, 16, 120, Relu),
         Layer::new(120, 84, Relu),
@@ -279,33 +279,33 @@ fn the_networks_of_the_lenet_family_are_proven() {
     proven("LeNet-5, 28 x 28", &model(lenet5(28, 1), 1, true), 2, 11);
     proven("LeNet-5, 32 x 32 x 3", &model(lenet5(32, 3), 2, true), 1, 12);
     // the two smaller MNIST networks of ZKML-Benchmark: 28_6_16_10_5 and 14_5_11_80_10_3
-    let small = vec![Layer::conv(28, 28, 1, 5, 6, Relu), Layer::pool2(24, 24, 6), Layer::conv(12, 12, 6, 5, 16, Relu), Layer::pool2(8, 8, 16), Layer::flat(4, 4, 16, 10, None)];
+    let small = vec![Layer::conv2d(28, 28, 1, 5, 6, Relu), Layer::avg_pool2d(24, 24, 6), Layer::conv2d(12, 12, 6, 5, 16, Relu), Layer::avg_pool2d(8, 8, 16), Layer::flat(4, 4, 16, 10, None)];
     proven("28_6_16_10_5", &model(small, 3, false), 2, 13);
-    let tiny = vec![Layer::conv(14, 14, 1, 3, 5, Relu), Layer::pool2(12, 12, 5), Layer::conv(6, 6, 5, 3, 11, Relu), Layer::pool2(4, 4, 11), Layer::flat(2, 2, 11, 80, Relu), Layer::new(80, 10, None)];
+    let tiny = vec![Layer::conv2d(14, 14, 1, 3, 5, Relu), Layer::avg_pool2d(12, 12, 5), Layer::conv2d(6, 6, 5, 3, 11, Relu), Layer::avg_pool2d(4, 4, 11), Layer::flat(2, 2, 11, 80, Relu), Layer::new(80, 10, None)];
     proven("14_5_11_80_10_3", &model(tiny, 4, true), 3, 14);
     // with max pooling: LeNet-5 as zkCNN runs it (32 x 32), and the CNN of DeepProve's benchmark (CIFAR-10: 32 x 32 x 3,
     // conv 5 (6), max pooling, conv 5 (16), max pooling, 400 - 120 - 84 - 10)
     proven("LeNet-5 with max pooling, 32 x 32", &model(lenet5_with(32, 1, true), 6, true), 2, 16);
     proven("the CIFAR-10 CNN of DeepProve (max pooling)", &model(lenet5_with(32, 3, true), 7, true), 1, 17);
     // a max pooling as the last layer, on odd sides (the last row and column are read by nothing), and one right after another
-    let pools = vec![Layer::conv(9, 11, 2, 3, 3, Relu), Layer::max_pool2(7, 9, 3), Layer::max_pool2(3, 4, 3)];
+    let pools = vec![Layer::conv2d(9, 11, 2, 3, 3, Relu), Layer::max_pool2d(7, 9, 3), Layer::max_pool2d(3, 4, 3)];
     proven("a convolution and two max poolings on 9 x 11", &model(pools, 8, true), 2, 18);
     // a max pooling of the input itself (signed values), then a layer on the feature map
-    let first = vec![Layer::max_pool2(6, 6, 2), Layer::flat(3, 3, 2, 4, None)];
+    let first = vec![Layer::max_pool2d(6, 6, 2), Layer::flat(3, 3, 2, 4, None)];
     proven("a max pooling first", &model(first, 9, false), 3, 19);
     // ---- with padding ----
     // LeNet-5 on 28 x 28 as zkCNN runs it: the first convolution has the padding 2 (28 x 28 stays 28 x 28), max pooling
     let mut zk = lenet5_with(32, 1, true);
-    zk[0] = Layer::conv(28, 28, 1, 5, 6, Relu).with_padding(2);
+    zk[0] = Layer::conv2d(28, 28, 1, 5, 6, Relu).with_padding(2);
     proven("LeNet-5 on 28 x 28 with the padding 2 (zkCNN)", &model(zk, 10, true), 2, 20);
     // the shape of a VGG: 3 x 3 convolutions with the padding 1, two in a row, a max pooling behind each group
     let vgg = vec![
-        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1),
-        Layer::max_pool2(8, 8, 8),
-        Layer::conv(4, 4, 8, 3, 16, Relu).with_padding(1),
-        Layer::conv(4, 4, 16, 3, 16, Relu).with_padding(1),
-        Layer::max_pool2(4, 4, 16),
+        Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2d(8, 8, 8),
+        Layer::conv2d(4, 4, 8, 3, 16, Relu).with_padding(1),
+        Layer::conv2d(4, 4, 16, 3, 16, Relu).with_padding(1),
+        Layer::max_pool2d(4, 4, 16),
         Layer::flat(2, 2, 16, 32, Relu),
         Layer::new(32, 10, None),
     ];
@@ -313,10 +313,10 @@ fn the_networks_of_the_lenet_family_are_proven() {
     // a padding smaller than "same", a stride of 2 with padding, and an average pooling 3 x 3 with stride 2 and padding 1
     let pool3 = Layer { geo: Geo::Conv { h: 7, w: 7, c: 4, kh: 3, kw: 3, stride: 2, depthwise: true, pad: 1 }, ..Layer::new(9, 4, None) };
     let strided = Layer { geo: Geo::Conv { h: 9, w: 9, c: 2, kh: 5, kw: 5, stride: 2, depthwise: false, pad: 1 }, ..Layer::new(50, 4, Relu) };
-    let mixed = vec![strided, Layer::conv(4, 4, 4, 3, 4, Relu).with_padding(2), pool3_prep(), pool3];
+    let mixed = vec![strided, Layer::conv2d(4, 4, 4, 3, 4, Relu).with_padding(2), pool3_prep(), pool3];
     proven("padding with a stride, and beyond the size of the map", &model(mixed, 12, true), 2, 22);
     // a convolution as the last layer, a rectangular image, and a convolution right after another
-    let odd = vec![Layer::conv(7, 9, 2, 3, 4, Relu), Layer::conv(5, 7, 4, 3, 3, None)];
+    let odd = vec![Layer::conv2d(7, 9, 2, 3, 4, Relu), Layer::conv2d(5, 7, 4, 3, 3, None)];
     proven("two convolutions on 7 x 9", &model(odd, 5, true), 2, 15);
 }
 
@@ -325,15 +325,15 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
     // the multiplicity of an input element is the number of matmul rows that read it: counted here by enumerating the reads
     let strided = Layer { geo: Geo::Conv { h: 7, w: 6, c: 2, kh: 3, kw: 3, stride: 2, depthwise: false, pad: 1 }, ..Layer::new(18, 3, Activation::None) };
     for (layer, batch) in [
-        (Layer::conv(6, 7, 2, 3, 4, Activation::None), 2usize),
-        (Layer::pool2(6, 8, 3), 1),
-        (Layer::pool2(5, 7, 2), 2),
+        (Layer::conv2d(6, 7, 2, 3, 4, Activation::None), 2usize),
+        (Layer::avg_pool2d(6, 8, 3), 1),
+        (Layer::avg_pool2d(5, 7, 2), 2),
         (Layer::flat(3, 2, 4, 5, Activation::None), 3),
-        (Layer::max_pool2(5, 6, 2), 2),
+        (Layer::max_pool2d(5, 6, 2), 2),
         // with padding: a 3 x 3 window that keeps the size, a 5 x 5 one with the padding 2 and with 1, and a stride of 2
-        (Layer::conv(6, 7, 2, 3, 4, Activation::None).with_padding(1), 2),
-        (Layer::conv(5, 5, 1, 5, 2, Activation::None).with_padding(2), 1),
-        (Layer::conv(6, 6, 3, 5, 2, Activation::None).with_padding(1), 2),
+        (Layer::conv2d(6, 7, 2, 3, 4, Activation::None).with_padding(1), 2),
+        (Layer::conv2d(5, 5, 1, 5, 2, Activation::None).with_padding(2), 1),
+        (Layer::conv2d(6, 6, 3, 5, 2, Activation::None).with_padding(1), 2),
         (strided, 2),
     ] {
         // (a max pooling has no scale of its own: ko = 0)
@@ -380,7 +380,7 @@ fn a_convolution_reads_every_pixel_as_often_as_its_windows_cover_it() {
 #[test]
 fn forged_convolutions_are_refused() {
     use Activation::*;
-    let layers = vec![Layer::conv(8, 8, 1, 3, 4, Relu), Layer::pool2(6, 6, 4), Layer::flat(3, 3, 4, 5, None)];
+    let layers = vec![Layer::conv2d(8, 8, 1, 3, 4, Relu), Layer::avg_pool2d(6, 6, 4), Layer::flat(3, 3, 4, 5, None)];
     let m = model(layers.clone(), 7, true);
     let (wit, proof, x) = proven("a small network", &m, 2, 21);
     let public = PublicInputs::new(&m, &x).unwrap();
@@ -462,7 +462,7 @@ fn forged_convolutions_are_refused() {
     swapped.swap(0, 1);
     assert!(proof::verify(&proof, &PublicInputs::new(&m, &swapped).unwrap()).is_err());
     // ---- max pooling: an output that is not the largest of its window ----
-    let layers = vec![Layer::conv(8, 8, 1, 3, 4, Relu), Layer::max_pool2(6, 6, 4), Layer::flat(3, 3, 4, 5, None)];
+    let layers = vec![Layer::conv2d(8, 8, 1, 3, 4, Relu), Layer::max_pool2d(6, 6, 4), Layer::flat(3, 3, 4, 5, None)];
     let mp = model(layers, 31, true);
     let (wit, proof, x) = proven("a small network with a max pooling", &mp, 2, 41);
     let public = PublicInputs::new(&mp, &x).unwrap();
@@ -495,11 +495,11 @@ fn forged_convolutions_are_refused() {
         assert!(proof::verify(&forged, &public).is_err());
     }
     // the same network with the average pooling is another model
-    assert!(proof::verify(&proof, &PublicInputs::new(&model(vec![Layer::conv(8, 8, 1, 3, 4, Relu), Layer::pool2(6, 6, 4), Layer::flat(3, 3, 4, 5, None)], 31, true), &x).unwrap()).is_err());
+    assert!(proof::verify(&proof, &PublicInputs::new(&model(vec![Layer::conv2d(8, 8, 1, 3, 4, Relu), Layer::avg_pool2d(6, 6, 4), Layer::flat(3, 3, 4, 5, None)], 31, true), &x).unwrap()).is_err());
     // a blank image: the all-zero tensors in front of and behind the pooling have the exponents the statement says
     let blank = vec![0.0f32; x.len()];
     for bias in [false, true] {
-        let m0 = model(vec![Layer::conv(8, 8, 1, 3, 4, Relu), Layer::max_pool2(6, 6, 4), Layer::flat(3, 3, 4, 5, None)], 33, bias);
+        let m0 = model(vec![Layer::conv2d(8, 8, 1, 3, 4, Relu), Layer::max_pool2d(6, 6, 4), Layer::flat(3, 3, 4, 5, None)], 33, bias);
         let w0 = NetworkWitness::simulate_model(&m0, 2, &blank).unwrap();
         w0.check().unwrap();
         proof::verify(&prove_witness(&w0).unwrap(), &PublicInputs::new(&m0, &blank).unwrap()).unwrap();
@@ -530,13 +530,13 @@ fn forged_convolutions_are_refused() {
 fn residual_cnn() -> Vec<Layer> {
     use Activation::*;
     vec![
-        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0: x
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
-        Layer::conv(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 2: relu(conv(conv(x)) + x)
-        Layer::conv(8, 8, 8, 3, 8, None).with_padding(1).with_skip(2), // 3: the layer in front is added to this one (no activation)
-        Layer::max_pool2(8, 8, 8),                                     // 4
-        Layer::conv(4, 4, 8, 3, 8, Relu).with_padding(1),              // 5
-        Layer::conv(4, 4, 8, 3, 8, Relu).with_padding(1).with_skip(4), // 6: adds the output of the pooling
+        Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0: x
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
+        Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1).with_skip(0), // 2: relu(conv(conv(x)) + x)
+        Layer::conv2d(8, 8, 8, 3, 8, None).with_padding(1).with_skip(2), // 3: the layer in front is added to this one (no activation)
+        Layer::max_pool2d(8, 8, 8),                                     // 4
+        Layer::conv2d(4, 4, 8, 3, 8, Relu).with_padding(1),              // 5
+        Layer::conv2d(4, 4, 8, 3, 8, Relu).with_padding(1).with_skip(4), // 6: adds the output of the pooling
         Layer::flat(4, 4, 8, 10, None),
     ]
 }
@@ -580,9 +580,9 @@ fn convolutions_with_skip_connections_are_proven() {
     assert!(prove_unchecked(&forged).map_or(true, |p| proof::verify(&p, &PublicInputs::new(&m, &x).unwrap()).is_err()));
     // what a skip connection cannot be: another number of channels, another number of rows, a pooling or a layer on a feature map with one
     let refused = |layers: Vec<Layer>| NetworkWitness::simulate_model(&model(layers, 63, true), 1, &lcg(64, 8 * 8 * 3, 0.0, 1.0)).is_err();
-    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::conv(8, 8, 8, 3, 16, Relu).with_padding(1).with_skip(0)]), "other channels");
-    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::conv(8, 8, 8, 3, 8, Relu).with_skip(0)]), "other rows (6 x 6 from 8 x 8)");
-    assert!(refused(vec![Layer::conv(8, 8, 3, 3, 3, Relu).with_padding(1).with_skip(-1)]), "the input of a network that starts with a convolution");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::conv2d(8, 8, 8, 3, 16, Relu).with_padding(1).with_skip(0)]), "other channels");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::conv2d(8, 8, 8, 3, 8, Relu).with_skip(0)]), "other rows (6 x 6 from 8 x 8)");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 3, Relu).with_padding(1).with_skip(-1)]), "the input of a network that starts with a convolution");
 }
 
 /// A residual block with a projection shortcut, as a ResNet has it where the size of the map changes:
@@ -673,10 +673,10 @@ fn a_projection_shortcut_is_proven() {
 fn a_trace_of_a_convolutional_model_is_proven() {
     use Activation::*;
     let layers = vec![
-        Layer::conv(8, 8, 3, 3, 8, Relu).with_padding(1),
-        Layer::max_pool2(8, 8, 8),
-        Layer::conv(4, 4, 8, 3, 16, Relu).with_padding(1),
-        Layer::max_pool2(4, 4, 16),
+        Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),
+        Layer::max_pool2d(8, 8, 8),
+        Layer::conv2d(4, 4, 8, 3, 16, Relu).with_padding(1),
+        Layer::max_pool2d(4, 4, 16),
         Layer::flat(2, 2, 16, 32, Relu),
         Layer::new(32, 10, None),
     ];
@@ -738,10 +738,10 @@ fn vgg11_and_vgg16_at_full_size() {
         let mut layers = Vec::new();
         for &ch in config {
             if ch == 0 {
-                layers.push(Layer::max_pool2(side, side, c));
+                layers.push(Layer::max_pool2d(side, side, c));
                 side /= 2;
             } else {
-                layers.push(Layer::conv(side, side, c, 3, ch, Relu).with_padding(1));
+                layers.push(Layer::conv2d(side, side, c, 3, ch, Relu).with_padding(1));
                 c = ch;
             }
         }

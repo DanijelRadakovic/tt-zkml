@@ -100,8 +100,8 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   - A zero is `+0.0`. The integers are still available (`proof.quantized_output()`), derived from the floats.
 
 - **Convolutions.** A layer can be a convolution (stride 1, no padding), a 2 x 2 average pooling, or a fully connected layer on
-  a feature map: enough for the LeNet family (`Layer::conv`, `Layer::pool2`, `Layer::flat`). A 2 x 2 max pooling is a layer
-  too (`Layer::max_pool2`), and a convolution can have zero padding (`.with_padding(1)`): the layers of LeNet and of VGG.
+  a feature map: enough for the LeNet family (`Layer::conv2d`, `Layer::avg_pool2d`, `Layer::flat`). A 2 x 2 max pooling is a layer
+  too (`Layer::max_pool2d`), and a convolution can have zero padding (`.with_padding(1)`): the layers of LeNet and of VGG.
   Such a model runs on the device like any other (`Model::new`, `Model::forward`), and its trace, that of the whole model, is
   proven and verified like any other. An f32 model of convolutions (also depthwise ones: an average pooling), max poolings and
   fully connected layers is ONE program of the device, whatever its size: a row of up to 16 cores, each with a slice of the

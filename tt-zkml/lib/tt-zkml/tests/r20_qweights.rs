@@ -117,8 +117,8 @@ fn the_same_execution_proves_against_either_commitment() {
 fn a_convolution_network_proves_with_quantized_weights() {
     in_both_layouts(|| {
         let layers = vec![
-            Layer::conv(8, 8, 2, 3, 4, Activation::Relu).with_padding(1),
-            Layer::max_pool2(8, 8, 4),
+            Layer::conv2d(8, 8, 2, 3, 4, Activation::Relu).with_padding(1),
+            Layer::max_pool2d(8, 8, 4),
             Layer::flat(4, 4, 4, 10, Activation::None),
         ];
         let net = Net::new(layers, 7, 21);
@@ -130,7 +130,7 @@ fn a_convolution_network_proves_with_quantized_weights() {
         verify(&quant, &PublicInputs { model: cq, input: input.clone() }).expect("verifies");
         // an average pooling (a depthwise convolution): the layer whose weights are read one by one by the rows of its matmul,
         // and are packed into rows; with a forged weight of the pooling in the trace there is no proof
-        let layers = vec![Layer::conv(8, 8, 2, 3, 4, Activation::Relu).with_padding(1), Layer::pool2(8, 8, 4), Layer::flat(4, 4, 4, 10, Activation::None)];
+        let layers = vec![Layer::conv2d(8, 8, 2, 3, 4, Activation::Relu).with_padding(1), Layer::avg_pool2d(8, 8, 4), Layer::flat(4, 4, 4, 10, Activation::None)];
         let mut net = Net::new(layers, 7, 23);
         net.weights[1] = Layer::avg_pool_weights(4);
         let (float, quant) = both(&net, &input, 2);

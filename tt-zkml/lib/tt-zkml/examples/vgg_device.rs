@@ -34,10 +34,10 @@ fn vgg(config: &[u32]) -> ModelFile {
     let mut layers = Vec::new();
     for &ch in config {
         if ch == 0 {
-            layers.push(Layer::max_pool2(side, side, c));
+            layers.push(Layer::max_pool2d(side, side, c));
             side /= 2;
         } else {
-            layers.push(Layer::conv(side, side, c, 3, ch, Activation::Relu).with_padding(1).with_bias());
+            layers.push(Layer::conv2d(side, side, c, 3, ch, Activation::Relu).with_padding(1).with_bias());
             c = ch;
         }
     }
