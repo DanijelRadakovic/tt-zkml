@@ -281,6 +281,11 @@ impl ModelCommitment {
         Self::commit(dtype, layers, weights, biases, activation_bits, true, None)
     }
 
+    /// [`ModelCommitment::commit_tree`] without the tree.
+    fn commit(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, quantized: bool, forced: Option<&[Vec<i32>]>) -> Result<Self, ProveError> {
+        Self::commit_tree(dtype, layers, weights, biases, activation_bits, quantized, forced).map(|(commitment, _)| commitment)
+    }
+
     /// A quantized commitment whose integers are given, whatever they are (also outside `-127 ..= 127`): for the tests of a
     /// malicious committer (feature `forgery`). `weights` gives the exponents.
     #[cfg(feature = "forgery")]
@@ -319,8 +324,10 @@ impl ModelCommitment {
         Self::commit(dtype, layers, weights, biases, activation_bits, false, None)
     }
 
+    /// The commitment and the committed tree itself (the columns of the model extended, and their Merkle tree: what every
+    /// proof of the model has as its first tree, [`ProverModel`]).
     /// `forced`: the integers to commit instead of the quantization of the weights (the tests of the feature `forgery`).
-    fn commit(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, quantized: bool, forced: Option<&[Vec<i32>]>) -> Result<Self, ProveError> {
+    fn commit_tree(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, quantized: bool, forced: Option<&[Vec<i32>]>) -> Result<(Self, ModelTree), ProveError> {
         let bad = |s: &str| Err(ProveError::Witness(s.to_string()));
         let bias_of = |l: usize| biases.get(l).map_or(&[][..], |b| b.as_slice());
         if layers.iter().enumerate().any(|(l, y)| bias_of(l).len() != if y.bias { y.out_features as usize } else { 0 }) || biases.len() > layers.len() {
@@ -392,7 +399,86 @@ impl ModelCommitment {
         } else {
             Vec::new()
         };
-        Ok(Self { dtype, layers, root: scheme.roots()[0].0, activation_bits, zero_exponents, weight_exponents })
+        let root = scheme.roots()[0].0;
+        let Some(stwo::core::utils::MaybeOwned::Owned(tree)) = scheme.trees.0.pop() else { unreachable!("the tree committed above") };
+        Ok((Self { dtype, layers, root, activation_bits, zero_exponents, weight_exponents }, tree))
+    }
+}
+
+type ModelTree = stwo::prover::pcs::CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>;
+
+/// What a PROVER keeps of a model between proofs: its commitment, and the committed tree itself. Every proof of a model has
+/// the same first tree (the columns of the model, extended, and their Merkle tree; its root is the commitment). Built here
+/// once, it is handed to every proof as it is ([`ProverModel::prove`], [`ProverModel::prove_witness`]) instead of being
+/// built again. Nothing changes for a verifier: the proofs are the ones [`prove`] makes, byte for byte.
+///
+/// It holds the extended columns of the model in memory (four field elements per committed value, and the hashes).
+pub struct ProverModel {
+    pub commitment: ModelCommitment,
+    tree: ModelTree,
+    /// of the floats of the model as the device sees them: a witness of another model is refused before a proof is made
+    fingerprint: u64,
+}
+
+/// A checksum of the weights and biases of a model as the device sees them (not cryptographic: it tells a prover's own mistake).
+fn model_fingerprint(weights: &[Vec<f32>], biases: &[Vec<f32>]) -> u64 {
+    use rayon::prelude::*;
+    let tensor = |t: &Vec<f32>| -> u64 {
+        t.par_chunks(1 << 16)
+            .enumerate()
+            .map(|(c, chunk)| chunk.iter().fold(0xCBF2_9CE4_8422_2325u64 ^ c as u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x0100_0000_01B3)))
+            // (a sum: the chunks are combined in whatever order the threads finish, and each has its own number in it)
+            .reduce(|| 0, |a, b| a.wrapping_add(b))
+    };
+    weights.iter().chain(biases).fold(weights.len() as u64, |h, t| (h ^ tensor(t) ^ t.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+impl ProverModel {
+    /// For proofs against the commitment of the floats ([`ModelCommitment::new`]).
+    pub fn new(model: &ModelFile) -> Result<Self, ProveError> {
+        Self::build(model, false)
+    }
+
+    /// For proofs against the commitment of the quantized weights ([`ModelCommitment::new_quantized`]).
+    pub fn new_quantized(model: &ModelFile) -> Result<Self, ProveError> {
+        Self::build(model, true)
+    }
+
+    fn build(model: &ModelFile, quantized: bool) -> Result<Self, ProveError> {
+        let model = model.completed().map_err(ProveError::Witness)?;
+        let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
+        let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
+        let fingerprint = model_fingerprint(&weights, &biases);
+        let (commitment, tree) = ModelCommitment::commit_tree(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits, quantized, None)?;
+        Ok(Self { commitment, tree, fingerprint })
+    }
+
+    /// [`prove`] (or [`prove_quantized`], by the commitment this was built for) with the committed tree kept here.
+    pub fn prove(&self, model: &ModelFile, input: &[f32], trace: &Trace) -> Result<Proof, ProveError> {
+        let witness = NetworkWitness::from_trace(model, input, trace)?;
+        self.prove_witness(&if self.commitment.quantized() { witness.for_quantized_commitment() } else { witness })
+    }
+
+    /// [`prove_witness`] with the committed tree kept here. The witness must be an execution of this model, as a statement
+    /// about the commitment this was built for.
+    pub fn prove_witness(&self, witness: &NetworkWitness) -> Result<Proof, ProveError> {
+        prove_impl(witness, true, Some(self))
+    }
+
+    /// The witness is an execution of the model of this tree, and a statement about its commitment.
+    fn check(&self, witness: &NetworkWitness) -> Result<(), ProveError> {
+        let bad = |what: &str| Err(ProveError::Witness(format!("the witness is not one of the model this prover keeps: {what}")));
+        let layers = &self.commitment.layers;
+        if witness.specs.len() != layers.len() || witness.specs.iter().zip(layers).any(|(s, l)| s.k != l.in_features as usize || s.n != l.out_features as usize || s.act != l.activation || s.geo != l.geo) {
+            return bad("the layers differ");
+        }
+        if witness.specs.iter().any(|s| s.wq != self.commitment.quantized() || s.bits != self.commitment.activation_bits) {
+            return bad("it is a statement about the other commitment of the model, or has another width of the activations");
+        }
+        if model_fingerprint(&witness.w_float, &witness.b_float) != self.fingerprint {
+            return bad("the weights or the biases differ");
+        }
+        Ok(())
     }
 }
 
@@ -558,19 +644,23 @@ pub fn prove_quantized(model: &ModelFile, input: &[f32], trace: &Trace) -> Resul
 
 /// Proves a witness: every constraint of the network.
 pub fn prove_witness(witness: &NetworkWitness) -> Result<Proof, ProveError> {
-    prove_impl(witness, true)
+    prove_impl(witness, true, None)
 }
 
 /// A proof of a witness that is not checked for consistency: for the tests of a malicious prover (feature `forgery`).
 #[cfg(feature = "forgery")]
 #[doc(hidden)]
 pub fn prove_unchecked(witness: &NetworkWitness) -> Result<Proof, ProveError> {
-    prove_impl(witness, false)
+    prove_impl(witness, false, None)
 }
 
 
 /// `checked = false` skips the consistency checks of the witness: for the tests that a forged witness cannot be proven or verified.
-pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proof, ProveError> {
+/// `kept`: the committed tree of the model, built before ([`ProverModel`]); without it the tree is built here.
+pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool, kept: Option<&ProverModel>) -> Result<Proof, ProveError> {
+    if let Some(kept) = kept {
+        kept.check(witness)?;
+    }
     use crate::profile::{report, stage};
     crate::profile::start();
     check_lookup_budget(&layout(&witness.specs)).map_err(ProveError::Witness)?;
@@ -591,10 +681,15 @@ pub(crate) fn prove_impl(witness: &NetworkWitness, checked: bool) -> Result<Proo
     let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
     stage("twiddles");
 
-    // tree 0: the committed model (its root is the model commitment)
-    let mut tree = scheme.tree_builder();
-    tree.extend_evals(trace.components.iter().flat_map(|c| c.model_evals()).collect_vec());
-    tree.commit(channel);
+    // tree 0: the committed model (its root is the model commitment): the tree a prover has kept, or built here
+    match kept {
+        Some(kept) => scheme.commit_tree(stwo::core::utils::MaybeOwned::Borrowed(&kept.tree), channel),
+        None => {
+            let mut tree = scheme.tree_builder();
+            tree.extend_evals(trace.components.iter().flat_map(|c| c.model_evals()).collect_vec());
+            tree.commit(channel);
+        }
+    }
     stage("tree 0 committed (model)");
 
     // tree 1: the trace
@@ -1219,6 +1314,27 @@ mod tests {
         }
     }
 
+    /// The checksum a prover's kept model is recognized by does not depend on how the threads divide a tensor (a tensor of
+    /// 32 chunks, many times), and it tells one changed value, two values exchanged within a chunk and across chunks, and a
+    /// value moved from the weights to the bias.
+    #[test]
+    fn the_fingerprint_of_a_model_is_a_function_of_the_model() {
+        let w: Vec<f32> = (0..(1u32 << 21)).map(|i| (i.wrapping_mul(2654435761) >> 8) as f32 * 1e-6).collect();
+        let b = vec![0.5f32, -0.25, 3.0];
+        let base = model_fingerprint(&[w.clone()], &[b.clone()]);
+        assert!((0..50).all(|_| model_fingerprint(&[w.clone()], &[b.clone()]) == base));
+        let mut changed = w.clone();
+        changed[1_500_000] = f32::from_bits(changed[1_500_000].to_bits() ^ 1);
+        assert_ne!(model_fingerprint(&[changed], &[b.clone()]), base);
+        for (i, j) in [(10usize, 11usize), (10, 70_000), (0, (1 << 21) - 1)] {
+            let mut swapped = w.clone();
+            swapped.swap(i, j);
+            assert_ne!(model_fingerprint(&[swapped], &[b.clone()]), base, "{i} and {j} exchanged");
+        }
+        assert_ne!(model_fingerprint(&[w.clone()], &[vec![0.5, -0.25]]), base);
+        assert_ne!(model_fingerprint(&[w.clone(), b.clone()], &[]), base);
+    }
+
     #[test]
     fn reject_forged_table_activations() {
         for act in TABLE_ACTIVATIONS {
@@ -1461,7 +1577,7 @@ mod tests {
     /// A forged witness is refused by the consistency checks, and if it is forced past them stwo's prover refuses it or the verifier rejects it.
     fn refuse(forged: &NetworkWitness, public: &PublicInputs) {
         assert!(matches!(prove_witness(forged), Err(ProveError::Witness(_))));
-        match prove_impl(forged, false) {
+        match prove_impl(forged, false, None) {
             Err(_) => {}
             Ok(proof) => assert!(verify(&proof, public).is_err(), "the verifier accepted a forged witness"),
         }

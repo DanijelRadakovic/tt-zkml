@@ -224,9 +224,20 @@ fn the_largest_weight_tensor_is_proven() {
     // (QUANTIZED=1: against the commitment that holds the quantized weights, whose proof has no quantization of the weights)
     let w = if std::env::var("QUANTIZED").is_ok() { w.for_quantized_commitment() } else { w };
     w.check().unwrap();
+    // (KEPT=1: the committed tree of the model is built once, before the proof, and handed to it: `ProverModel`)
+    let kept = std::env::var("KEPT").is_ok().then(|| {
+        let t = std::time::Instant::now();
+        let file = tt_zkml::modelfile::ModelFile { dtype: Dtype::F32, layers: vec![tt_zkml::Layer::new(k as u32, n as u32, Activation::Relu)], weights: vec![w.w_float[0].clone()], activation_bits: 7, biases: Vec::new() };
+        let kept = if std::env::var("QUANTIZED").is_ok() { proof::ProverModel::new_quantized(&file) } else { proof::ProverModel::new(&file) }.unwrap();
+        println!("the tree of the model built once in {:.1} s", t.elapsed().as_secs_f64());
+        kept
+    });
     let t = std::time::Instant::now();
-    let proof = prove_witness(&w).unwrap();
-    println!("{k} x {n} = {} weights: proven in {:.0} s, {:.0} MiB, peak memory {:.0} GiB", k * n, t.elapsed().as_secs_f64(), proof.to_bytes().len() as f64 / 1048576.0, rss());
+    let proof = match &kept {
+        Some(kept) => kept.prove_witness(&w).unwrap(),
+        None => prove_witness(&w).unwrap(),
+    };
+    println!("{k} x {n} = {} weights: proven in {:.1} s, {:.0} MiB, peak memory {:.0} GiB", k * n, t.elapsed().as_secs_f64(), proof.to_bytes().len() as f64 / 1048576.0, rss());
     let t = std::time::Instant::now();
     let inputs = w.public_inputs();
     let committed = t.elapsed().as_secs_f64();

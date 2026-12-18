@@ -856,7 +856,8 @@ fn base_columns(w: &NetworkWitness, kind: &Kind, rows: usize, checked: bool) -> 
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
-            Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
+            // (no trace column: the committed columns are read as they are)
+            Kind::QWeights { .. } => Vec::new(),
             Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => unreachable!(),
             })
 }
@@ -987,9 +988,14 @@ fn count_range_uses(c: &BuiltComponent, mult: &mut [u32], pow2_mult: &mut [u32],
             0
         };
         match u {
-            Use::Range { value: Src::Col(i), offset } => {
+            Use::Range { value: value @ (Src::Col(_) | Src::Model(_)), offset } => {
+                let column = match value {
+                    Src::Model(i) => &c.model[i],
+                    Src::Col(i) => &c.base[i],
+                    _ => unreachable!(),
+                };
                 for row in 0..rows {
-                    let v = (c.base[i].at(row) + BaseField::from(offset)).0; // in M31: a negative value is p - |x|
+                    let v = (column.at(row) + BaseField::from(offset)).0; // in M31: a negative value is p - |x|
                     if v <= TABLE_MAX {
                         if let Some(m) = mult.get_mut(group * TABLE_ROWS + v as usize) {
                             *m += 1;
@@ -1028,6 +1034,7 @@ fn packed(c: &BuiltComponent, s: Src, vec_row: usize) -> PackedBaseField {
         Src::Col(i) => c.base[i].data[vec_row],
         Src::Const(v) => PackedBaseField::broadcast(BaseField::from(v)),
         Src::PreAdd(i, v) => c.pre[i].data[vec_row] + PackedBaseField::broadcast(BaseField::from(v)),
+        Src::Model(i) => c.model[i].data[vec_row],
     }
 }
 
@@ -1044,9 +1051,11 @@ fn numerator(c: &BuiltComponent, n: Num, vec_row: usize) -> PackedSecureField {
 
 /// `sum_j c_j col_j` over the first `cols` trace columns of a component, for 16 rows at once.
 fn combination(c: &BuiltComponent, coef: &[SecureField], cols: usize, vec_row: usize) -> PackedSecureField {
+    // (the weights of a row: trace columns, or the committed columns of the quantized weights, which have no copy in the trace)
+    let columns = if c.base.is_empty() { &c.model } else { &c.base };
     let mut sum = PackedSecureField::broadcast(SecureField::from(BaseField::from(0u32)));
     for j in 0..cols {
-        sum += PackedSecureField::broadcast(coef[j]) * c.base[j].data[vec_row];
+        sum += PackedSecureField::broadcast(coef[j]) * columns[j].data[vec_row];
     }
     sum
 }

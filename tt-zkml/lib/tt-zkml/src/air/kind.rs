@@ -783,6 +783,8 @@ pub(super) enum Src {
     Const(u32),
     /// A constant column plus a constant: the row of the input tensor a convolution reads (`base + offset`).
     PreAdd(usize, u32),
+    /// A column of the committed model (tree 0), read as it is: a committed quantized weight.
+    Model(usize),
 }
 
 /// The multiplicity of a lookup.
@@ -1354,7 +1356,8 @@ impl Kind {
             Kind::SkipAdd { skip, .. } => 3 + if skip.1 < 0 { SrCols::EXTRA } else { 0 },
             Kind::Bias { .. } => BCols::new().total,
             Kind::Tensor { kexp, .. } => self.qcols(*kexp).total,
-            Kind::QWeights { slots, .. } => *slots,
+            // (none: its lookups read the committed columns; until 2026-12-19 it had a copy of each in the trace)
+            Kind::QWeights { .. } => 0,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
             Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => 1,
             Kind::Softmax { spec, .. } => SmCols::of(spec).total,
@@ -1461,8 +1464,8 @@ impl Kind {
             }
             Kind::QWeights { layer, spec, slots } if spec.randomized() => {
                 // every weight of the row is a weight, -127 ..= 127; the row hands their combination u_t to the product check
-                // (a row without weights holds zeros: the committed column, by the constraint)
-                let mut uses = (0..*slots).map(|p| Use::Range { value: Src::Col(p), offset: OFFSET }).collect_vec();
+                // (the committed columns themselves: the component has no trace column. A row without weights holds zeros.)
+                let mut uses = (0..*slots).map(|p| Use::Range { value: Src::Model(p), offset: OFFSET }).collect_vec();
                 uses.push(Use::U { layer: *layer as u32, cols: *slots });
                 uses
             }
@@ -1472,7 +1475,7 @@ impl Kind {
                 (0..*slots)
                     .flat_map(|p| {
                         let num = Num::NegPre(if p < in_last { 1 } else { 2 });
-                        [Use::Tensor { tag: tag_w(*layer), i: Src::Const(0), j: Src::PreAdd(0, p as u32), value: Src::Col(p), num }, Use::Range { value: Src::Col(p), offset: OFFSET }]
+                        [Use::Tensor { tag: tag_w(*layer), i: Src::Const(0), j: Src::PreAdd(0, p as u32), value: Src::Model(p), num }, Use::Range { value: Src::Model(p), offset: OFFSET }]
                     })
                     .collect()
             }
@@ -1832,12 +1835,8 @@ impl Kind {
                 eval.add_constraint(z_sum - one);
                 eval.add_constraint(s - e_sum);
             }
-            Kind::QWeights { .. } => {
-                // every weight is the committed one (tree 0), slot by slot; where the commitment has no weight it holds 0
-                for (q, committed) in cols.iter().zip(model) {
-                    eval.add_constraint(q.clone() - committed.clone());
-                }
-            }
+            // (no constraint: the values of its lookups ARE the committed columns, tree 0; where the commitment has no weight it holds 0)
+            Kind::QWeights { .. } => {}
             Kind::Tensor { kexp, .. } => {
                 let qc = self.qcols(*kexp);
                 let one = E::F::one();
@@ -2074,6 +2073,7 @@ impl FrameworkEval for NetEval {
                 Src::Col(i) => cols[i].clone(),
                 Src::Const(v) => E::F::from(BaseField::from(v)),
                 Src::PreAdd(i, v) => pre[i].clone() + E::F::from(BaseField::from(v)),
+                Src::Model(i) => model[i].clone(),
             }
         };
         let num = |n: Num| -> E::EF {
@@ -2119,9 +2119,11 @@ impl FrameworkEval for NetEval {
                     eval.add_to_relation(RelationEntry::new(&self.lookups.act, num(n), &[E::F::from(BaseField::from(aid)), value(e), value(r), value(out)]));
                 }
                 Use::U { layer, cols: n } => {
+                    // (the weights of the row: its trace columns, or, for the committed quantized weights, the committed columns)
+                    let weights = if cols.is_empty() { &model } else { &cols };
                     let mut sum = E::EF::zero();
                     for j in 0..n {
-                        sum += cols[j].clone() * self.rand.c[j];
+                        sum += weights[j].clone() * self.rand.c[j];
                     }
                     eval.add_to_relation(RelationEntry::new(&self.lookups.u, sum, &[E::F::from(BaseField::from(2 * layer)), pre[0].clone()]));
                 }

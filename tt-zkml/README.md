@@ -78,6 +78,9 @@ combination of its outputs against combinations of the weights that the prover s
 weights, not of their product: VGG16 on a 224 x 224 image (138 M parameters, 15.5 G multiplications) is proven in 54 s with 63 GiB and verified in
 5.5 s, with the quantized commitment, on 32 threads. `TT_ZKML_PROFILE=1` prints where the time of a proof goes.
 
+**A prover that makes many proofs of one model** keeps the committed tree of the model: `ProverModel::new(&model)` (or `new_quantized`) builds it
+once, and `prover_model.prove(&model, &input, &trace)` makes the same proofs as `proof::prove` without building it again.
+
 **Not hidden in the cryptographic sense.** The proof is not zero knowledge (stwo does not blind the trace). The verifier is never given the weights, but
 every proof opens the committed columns at about 64 positions and one random point; these are evaluations of fixed polynomials, so a number of proofs of
 the order of (number of weights of the largest layer) / 65 determines them. Treat the commitment as "the verifier does not need the model", not as

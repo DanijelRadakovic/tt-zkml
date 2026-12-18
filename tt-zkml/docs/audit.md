@@ -2124,3 +2124,41 @@ as before; what is refused. 45 cases.
 
 **Not done.** 10-bit activations in the one program of the convolutions. The one program's own limits above are errors now;
 none of them was lifted here except the pooling behind a ReLU, the float type and the activations.
+
+## 41. The committed quantized weights without a copy in the trace; a prover keeps the tree of its model
+
+2026-12-19. No independent review.
+
+**No copy in the trace.** `Kind::QWeights` had a trace column per committed weight with the constraint `q = Q_committed`
+(section 35), because the lookups of a component read trace columns. They can read a committed column as well
+(`Src::Model`): the range lookup of a weight, its place in the tensor relation (a depthwise convolution) and the
+combination of a row for the product check take the column of tree 0 itself, and the component has no trace column and no
+constraint. One cell of four per weight less. For soundness nothing is given up: there is no value a prover could write
+that is not the committed one; the range lookup and the fraction of the product check are on the committed values.
+(The test of a trace that leaves the commitment, and the mutation "without the equality", went with the constraint;
+`r20_qweights.rs` has `the_weights_have_no_copy_in_the_trace` in their place.)
+
+**A kept tree** (`proof::ProverModel`). The first tree of every proof of a model is the same: the columns of the model,
+extended, and their Merkle tree. stwo takes a tree that was built before (`CommitmentSchemeProver::commit_tree`), so a prover
+builds it once (`ProverModel::new`, `new_quantized`) and gives it to every proof (`prove`, `prove_witness`). The proofs are
+the ones made without it, byte for byte (`a_kept_model_tree_gives_the_same_proofs`: three inputs, both commitments, both
+layouts of the packed weights); a verifier sees no difference. A witness of another model, or a statement about the other
+commitment, is refused before a proof is made (the layers, the way of committing, and a checksum of the floats of the
+model; a wrong tree would give a proof that does not verify, not a wrong statement). **Found by the measurement:** the
+checksum combined the chunks of a tensor in the order the threads finished and was not a function of the model for a large
+tensor (a model of 2^26 weights was refused as "another model"); it is a sum of chunk hashes now, with a test.
+
+**Measured** (one layer, batch 1, 32 threads):
+
+| layer, commitment | before | without the copy | and the tree kept (built once in) |
+|---|---|---|---|
+| 16,384 x 4096, quantized | 9 s, 6 GiB | 7.7 s, 5 GiB | 7.3 s (1.9 s) |
+| 32,768 x 8192, quantized | 34 s, 23 GiB | 28.9 s, 18 GiB | 27.7 s (8.5 s) |
+| 16,384 x 4096, floats | 276 s, 259 GiB | (no change: the copy that was removed is of the quantized weights) | 269 s (11.9 s) |
+
+The kept tree saves what building the first tree costs in a proof, which is small next to the rest; the model's columns
+still take part in the openings and in FRI of every proof.
+
+**Not done.** The range lookups of the committed weights are still made in every proof (two of the three cells per weight
+that are left); they are a property of the commitment, and proving them once needs a second proof or recursion. The float
+commitment has its copies (sign, significand, exponent) as before. The CLI makes one proof per run and does not keep a tree.

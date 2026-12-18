@@ -4,13 +4,11 @@
 
 use tt_zkml::air::kind::{qweight_slots, Kind, Which, QWEIGHT_ROWS_LOG_TEST};
 use tt_zkml::air::spec::Geo;
-use stwo::core::fields::m31::BaseField;
 use stwo::prover::backend::simd::column::BaseColumn;
-use stwo::prover::backend::Column;
 use tt_zkml::air::trace::HOOK;
 use tt_zkml::device::{Activation, Dtype, Layer};
 use tt_zkml::modelfile::ModelFile;
-use tt_zkml::proof::{prove_unchecked, prove_witness, verify, ModelCommitment, Proof};
+use tt_zkml::proof::{prove_unchecked, prove_witness, verify, ModelCommitment, Proof, ProverModel};
 use tt_zkml::witness::{NetworkWitness, PublicInputs};
 
 fn floats(n: usize, seed: u32, scale: f32) -> Vec<f32> {
@@ -138,7 +136,7 @@ fn a_convolution_network_proves_with_quantized_weights() {
         let kinds = tt_zkml::air::kind::layout(&quant.specs);
         assert!(kinds.iter().any(|k| matches!(k, Kind::Matmul { layer: 1, .. })));
         let pooling = kinds.iter().find(|k| matches!(k, Kind::QWeights { layer: 1, .. })).unwrap();
-        assert_eq!(pooling.n_cols(), qweight_slots(16), "the weights of the pooling: packed, 16 of them");
+        assert_eq!((pooling.model_ids().len(), pooling.n_cols()), (qweight_slots(16), 0), "the weights of the pooling: packed, 16 of them, no copy in the trace");
         let cq = net.quantized_commitment();
         verify(&quant, &PublicInputs { model: cq.clone(), input: input.clone() }).expect("verifies");
         assert!(verify(&float, &PublicInputs { model: cq.clone(), input: input.clone() }).is_err());
@@ -207,35 +205,34 @@ fn other_weights_than_the_committed_ones_are_refused() {
     });
 }
 
-/// The trace column of a weight is tied to the committed column: a trace with another value in it has no proof.
+/// The weights of a proof are the committed columns themselves: the component of the quantized weights has no trace
+/// column a prover could write another value into (until 2026-12-19 it had a copy of every weight there, tied to the
+/// committed column by a constraint). What its lookups read is tree 0, whose root the verifier compares.
 #[test]
-fn the_trace_cannot_leave_the_commitment() {
+fn the_weights_have_no_copy_in_the_trace() {
     in_both_layouts(|| {
         let net = mlp(7);
         let input = floats(2 * 24, 13, 2.0);
         let witness = net.witness(&input, 2).for_quantized_commitment();
-        for value in [5u32, 127, 128, (1 << 31) - 1 - 128] {
-            let done = std::rc::Rc::new(std::cell::Cell::new(false));
-            let flag = done.clone();
-            HOOK.with(|h| {
-                *h.borrow_mut() = Some(Box::new(move |kind: &Kind, columns: &mut Vec<BaseColumn>| {
-                    if matches!(kind, Kind::QWeights { layer: 1, .. }) {
-                        // (weight 7 of the tensor: in row 7, or, with 16 weights per row, in slot 7 of row 0)
-                        let (column, row) = if columns.len() == 1 { (0, 7) } else { (7, 0) };
-                        let old = columns[column].at(row);
-                        columns[column].set(row, BaseField::from(if old.0 == value { value ^ 1 } else { value }));
-                        flag.set(true);
-                    }
-                }))
-            });
-            let result = prove_unchecked(&witness);
-            HOOK.with(|h| *h.borrow_mut() = Option::None);
-            assert!(done.get());
-            match result {
-                Err(_) => {}
-                Ok(proof) => assert!(verify(&proof, &PublicInputs { model: net.quantized_commitment(), input: input.clone() }).is_err()),
-            }
-        }
+        let kinds = tt_zkml::air::kind::layout(&witness.specs);
+        let weights: Vec<&Kind> = kinds.iter().filter(|k| matches!(k, Kind::QWeights { .. })).collect();
+        assert_eq!(weights.len(), 3);
+        assert!(weights.iter().all(|k| k.n_cols() == 0 && !k.model_ids().is_empty()));
+        // the hook of the tests sees no column of these components
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let flag = seen.clone();
+        HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind: &Kind, columns: &mut Vec<BaseColumn>| {
+                if matches!(kind, Kind::QWeights { .. }) {
+                    assert!(columns.is_empty());
+                    flag.set(flag.get() + 1);
+                }
+            }))
+        });
+        let proof = prove_unchecked(&witness);
+        HOOK.with(|h| *h.borrow_mut() = Option::None);
+        assert_eq!(seen.get(), 3);
+        verify(&proof.unwrap(), &PublicInputs { model: net.quantized_commitment(), input }).unwrap();
     });
 }
 
@@ -256,8 +253,8 @@ fn the_weight_quantization_is_gone() {
     let (n_q, c_q, x_q) = cols(&w.clone().for_quantized_commitment().specs);
     assert_eq!((n_f, x_f), (3, 1));
     assert_eq!((n_q, x_q), (3, 1));
-    // (a row per input feature with the n weights of the feature: a trace column and a committed column per output, one constant)
-    assert_eq!(c_q, 2 * (16 + 15 + 5) + 3);
+    // (a row per input feature with the n weights of the feature: a committed column per output and one constant; no trace column)
+    assert_eq!(c_q, (16 + 15 + 5) + 3);
     assert!(c_f >= 3 * 40, "{c_f}");
 }
 
@@ -309,40 +306,49 @@ fn a_commitment_with_a_value_outside_the_range_has_no_proof() {
     });
 }
 
-/// A prover that uses another integer than the committed one for a weight that no accumulator depends on, consistently in
-/// every place of the trace that holds it (the weights component and the row of weights the product check reads): the lookups all agree, and only the
-/// equality with the committed column stands in the way.
+/// A prover that keeps the committed tree of its model (`ProverModel`) makes the proofs `prove_witness` makes, byte for
+/// byte, for every input and against either commitment; and it refuses a witness of another model, or a statement about the
+/// other commitment, before it makes a proof.
 #[test]
-fn a_consistent_trace_with_another_weight_is_refused() {
+fn a_kept_model_tree_gives_the_same_proofs() {
     in_both_layouts(|| {
-        let net = mlp(7);
-        let input = input_without_feature_2(2);
-        let honest = net.witness(&input, 2).for_quantized_commitment();
-        let committed = honest.q_w[0][PLACE];
-        let other = if committed == 5 { 6 } else { 5 };
-        // (the control: the other integer, in the commitment too, is an accepted statement)
-        let mut w = honest.clone();
-        w.q_w[0][PLACE] = other;
-        let c = ModelCommitment::from_integers_unchecked(Dtype::F32, net.layers.clone(), &net.weights, &net.biases, 7, &w.q_w).unwrap();
-        verify(&prove_unchecked(&w).unwrap(), &PublicInputs { model: c, input: input.clone() }).expect("the control verifies");
-        // the forgery: the commitment is the honest one, the trace columns hold the other integer
-        let touched = std::rc::Rc::new(std::cell::Cell::new(0));
-        let flag = touched.clone();
-        HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(move |kind: &Kind, columns: &mut Vec<BaseColumn>| match kind {
-                Kind::QWeights { layer: 0, .. } => {
-                    let (column, row) = (PLACE % columns.len(), PLACE / columns.len());
-                    assert_eq!(columns[column].at(row), BaseField::from(committed.rem_euclid(i32::MAX) as u32));
-                    columns[column].set(row, BaseField::from(other as u32));
-                    flag.set(flag.get() + 1);
-                }
-                _ => {}
-            }))
-        });
-        let result = prove_unchecked(&honest);
-        HOOK.with(|h| *h.borrow_mut() = Option::None);
-        assert_eq!(touched.get(), 1);
-        let verdict = result.and_then(|p| verify(&p, &PublicInputs { model: net.quantized_commitment(), input: input.clone() }));
-        assert!(verdict.is_err(), "the trace left the commitment");
+        let layers = vec![Layer::conv2d(8, 8, 2, 3, 4, Activation::Relu).with_padding(1).with_bias(), Layer::avg_pool2d(8, 8, 4), Layer::flat(4, 4, 4, 10, Activation::Sigmoid).with_bias()];
+        let mut net = Net::new(layers, 7, 61);
+        net.weights[1].clear(); // (the weights of the pooling: filled in)
+        let file = net.file();
+        for quantized in [false, true] {
+            let kept = if quantized { ProverModel::new_quantized(&file) } else { ProverModel::new(&file) }.unwrap();
+            let commitment = if quantized { ModelCommitment::new_quantized(&file) } else { ModelCommitment::new(&file) }.unwrap();
+            assert_eq!(kept.commitment, commitment);
+            for seed in [1u32, 2, 3] {
+                let input = floats(2 * 8 * 8 * 2, seed, 2.0);
+                let w = net.witness(&input, 2);
+                let w = if quantized { w.for_quantized_commitment() } else { w };
+                let (with_tree, without) = (kept.prove_witness(&w).unwrap(), prove_witness(&w).unwrap());
+                assert!(with_tree.to_bytes() == without.to_bytes(), "the same proof, with the tree kept or built for it");
+                verify(&with_tree, &PublicInputs { model: commitment.clone(), input }).unwrap();
+            }
+            // a statement about the other commitment of the model
+            let input = floats(2 * 8 * 8 * 2, 9, 2.0);
+            let w = net.witness(&input, 2);
+            let other_mode = if quantized { w.clone() } else { w.clone().for_quantized_commitment() };
+            assert!(kept.prove_witness(&other_mode).unwrap_err().to_string().contains("the other commitment"));
+            // another model: one weight, one bias, another activation
+            let mut changed = Net { weights: net.weights.clone(), layers: net.layers.clone(), biases: net.biases.clone(), bits: 7 };
+            changed.weights[2][7] += 0.25;
+            let w2 = changed.witness(&input, 2);
+            let w2 = if quantized { w2.for_quantized_commitment() } else { w2 };
+            assert!(kept.prove_witness(&w2).unwrap_err().to_string().contains("the weights or the biases differ"));
+            let mut changed = Net { weights: net.weights.clone(), layers: net.layers.clone(), biases: net.biases.clone(), bits: 7 };
+            changed.biases[0][1] = f32::from_bits(changed.biases[0][1].to_bits() ^ 1);
+            let w2 = changed.witness(&input, 2);
+            let w2 = if quantized { w2.for_quantized_commitment() } else { w2 };
+            assert!(kept.prove_witness(&w2).is_err());
+            let mut changed = Net { weights: net.weights.clone(), layers: net.layers.clone(), biases: net.biases.clone(), bits: 7 };
+            changed.layers[2].activation = Activation::Tanh;
+            let w2 = changed.witness(&input, 2);
+            let w2 = if quantized { w2.for_quantized_commitment() } else { w2 };
+            assert!(kept.prove_witness(&w2).unwrap_err().to_string().contains("the layers differ"));
+        }
     });
 }
