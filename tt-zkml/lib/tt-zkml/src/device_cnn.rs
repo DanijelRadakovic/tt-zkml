@@ -209,8 +209,9 @@ impl<'d> Cnn<'d> {
             if layer.skip_from.is_some_and(|s| s < 0 || s as usize >= l) || (layer.skip_from.is_some() && !matches!(layer.geo, Geo::Dense | Geo::Conv { depthwise: false, .. })) {
                 return Err(invalid(format!("layer {l}: a skip connection of a convolution or a fully connected layer comes from an earlier layer")));
             }
-            if !matches!(layer.activation, Activation::None | Activation::Relu) {
-                return Err(invalid(format!("layer {l}: a model with convolutions has ReLU or no activation on the device")));
+            // (the host requantizes the accumulators of a layer: a ReLU6, which keeps the exponent, is its table on the result)
+            if !matches!(layer.activation, Activation::None | Activation::Relu | Activation::Relu6) {
+                return Err(invalid(format!("layer {l}: a model with convolutions has ReLU, ReLU6 or no activation on the device")));
             }
             let (k, np) = (dense_k(layer), up32(layer.out_features as usize));
             let mut parts = Vec::new();
@@ -384,6 +385,7 @@ impl<'d> Cnn<'d> {
             }
             let spec = LayerSpec { m: rows, k, n, act: layer.activation, ko, kw: 0, kx: 0, bits: 7, bias: layer.bias, skip_from: None, input_from: Option::None, zin: 7, geo: layer.geo, wq: false };
             let out: Vec<i32> = acc.iter().map(|&a| activate(a, &spec)).collect();
+            let out = if spec.act.is_table() { spec.act.apply_layer_bits((kx + kw + ko) as i64, n, &out, 7) } else { out };
             if exponent.is_none() {
                 scaler_x = 2f32.powi(kx);
             }

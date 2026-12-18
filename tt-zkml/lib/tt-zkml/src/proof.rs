@@ -977,6 +977,7 @@ mod tests {
                     Activation::Swish => *v * sig(*v),
                     Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
                     Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
+                    Activation::Relu6 => v.clamp(0.0, 6.0),
                     Activation::Softmax => *v, // row-wise: below
                 }
             });
@@ -1227,7 +1228,9 @@ mod tests {
             }
             // the whole layer activated with the table of another exponent
             let mut forged = original.clone();
-            forged.out[0] = forged.pre[0].iter().map(|&r| act.apply(exps[0].0 + 3, r).unwrap()).collect();
+            // (a ReLU6 at a large exponent is the ReLU, at this one and three above it: take one at which it cuts, 12 or 24)
+            let other = if act == Activation::Relu6 { if exps[0].0 == 1 { 2 } else { 1 } } else { exps[0].0 + 3 };
+            forged.out[0] = forged.pre[0].iter().map(|&r| act.apply(other, r).unwrap()).collect();
             if forged.out[0] != original.out[0] {
                 recompute_from(&mut forged, 1);
                 refuse(&forged, &public);

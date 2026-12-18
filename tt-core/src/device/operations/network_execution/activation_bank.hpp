@@ -6,7 +6,7 @@
 //
 // The bank is a UINT8 tensor of `tiles()` tiles. A UInt8 tile is four 16x16 faces of 256 bytes, so a face holds one table: table t is face `t % 4`
 // of tile `t / 4`, indexed by the sign-magnitude byte of the requantized value and holding the sign-magnitude byte of the result. An activation that
-// depends on the exponent (sigmoid, tanh, swish, gelu) has `N_E` consecutive tables, one per exponent, once per network however many layers use it;
+// depends on the exponent (sigmoid, tanh, swish, gelu, ReLU6) has `N_E` consecutive tables, one per exponent, once per network however many layers use it;
 // every leaky ReLU layer has one table of its own (its slope). The softmax has, per exponent, a table of exp with 255 entries of 16 bits (little
 // endian), which takes two consecutive faces.
 
@@ -32,14 +32,14 @@ static_assert(
     zkml::network::lut_tables_per_activation == zkml::activation_tables::N_E && zkml::network::lut_tables_softmax == zkml::activation_tables::SOFTMAX_N_E &&
         zkml::network::act_relu == static_cast<uint32_t>(Activation::ReLU) && zkml::network::act_sigmoid == static_cast<uint32_t>(Activation::Sigmoid) &&
         zkml::network::act_tanh == static_cast<uint32_t>(Activation::Tanh) && zkml::network::act_leaky == static_cast<uint32_t>(Activation::LeakyReLU) &&
-        zkml::network::act_softmax == static_cast<uint32_t>(Activation::Softmax) &&
+        zkml::network::act_softmax == static_cast<uint32_t>(Activation::Softmax) && zkml::network::act_relu6 == static_cast<uint32_t>(Activation::ReLU6) &&
         zkml::network::lut_tables_per_activation_wide == zkml::activation_tables::wide::N_E &&
         zkml::network::lut_tables_softmax_wide == zkml::activation_tables::wide::SOFTMAX_N_E,
     "the kernels' view of the activations differs from the host's");
 static_assert(
     static_cast<uint32_t>(Activation::None) == 0 && static_cast<uint32_t>(Activation::ReLU) == 1 && static_cast<uint32_t>(Activation::Sigmoid) == 2 &&
         static_cast<uint32_t>(Activation::Tanh) == 3 && static_cast<uint32_t>(Activation::Swish) == 4 && static_cast<uint32_t>(Activation::Gelu) == 5 &&
-        static_cast<uint32_t>(Activation::LeakyReLU) == 6 && static_cast<uint32_t>(Activation::Softmax) == 7,
+        static_cast<uint32_t>(Activation::LeakyReLU) == 6 && static_cast<uint32_t>(Activation::Softmax) == 7 && static_cast<uint32_t>(Activation::ReLU6) == 8,
     "the activation ids are part of the C ABI and of the proofs");
 
 /// The table activation of `a`, if it is one.
@@ -52,6 +52,7 @@ inline std::optional<zkml::activation::Lut> lut_of(Activation a) {
         case Activation::Gelu: return Lut::Gelu;
         case Activation::LeakyReLU: return Lut::Leaky;
         case Activation::Softmax: return Lut::Softmax;
+        case Activation::ReLU6: return Lut::Relu6;
         default: return std::nullopt;
     }
 }
@@ -72,7 +73,7 @@ struct LutLayout {
     static LutLayout make(const std::vector<Activation>& activations, bool wide = false) {
         LutLayout p;
         p.wide = wide;
-        std::vector<uint32_t> shared(static_cast<uint32_t>(zkml::activation::Lut::Softmax) + 1, zkml::network::no_lut);  // by Lut value
+        std::vector<uint32_t> shared(zkml::activation::lut_kinds, zkml::network::no_lut);  // by Lut value
         for (const Activation a : activations) {
             const auto lut = lut_of(a);
             if (!lut) {

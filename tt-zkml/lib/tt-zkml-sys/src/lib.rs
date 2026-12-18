@@ -84,7 +84,7 @@ pub struct ttzk_layer_options {
 pub struct ttzk_layer {
     pub in_features: u32,
     pub out_features: u32,
-    /// A `ttzk_activation`: 0 none, 1 ReLU, 2 sigmoid, 3 tanh, 4 swish, 5 gelu, 6 leaky ReLU.
+    /// A `ttzk_activation`: 0 none, 1 ReLU, 2 sigmoid, 3 tanh, 4 swish, 5 gelu, 6 leaky ReLU, 7 softmax, 8 ReLU6.
     pub activation: u32,
     /// The slope of a leaky ReLU, in [0, 1]; ignored for the other activations.
     pub leaky_slope: f32,

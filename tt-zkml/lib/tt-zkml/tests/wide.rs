@@ -152,7 +152,7 @@ fn what_the_wide_option_does_not_support_is_refused() {
     let x = floats(4 * 8, 3, -1.0, 1.0);
     let w = vec![floats(8 * 8, 4, -1.0, 1.0)];
     // every activation is supported; a softmax of more than 1024 features and a bad slope are not
-    for act in [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1), Activation::Softmax] {
+    for act in [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1), Activation::Softmax, Activation::Relu6] {
         let spec = LayerSpec { m: 4, k: 8, n: 8, act, ko: -5, kw: 0, kx: 0, bits: BITS_WIDE, bias: false, skip_from: Option::None, input_from: Option::None, zin: 10, geo: Default::default(), wq: false };
         assert!(spec.validate(0).is_ok(), "{act:?}");
     }

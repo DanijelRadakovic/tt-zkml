@@ -754,7 +754,7 @@ pub(crate) mod tests {
         assert!(LayerSpec { n: 1024, ..wide }.validate(0).is_ok());
     }
 
-    pub const TABLE_ACTIVATIONS: [Activation; 5] = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1)];
+    pub const TABLE_ACTIVATIONS: [Activation; 6] = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1), Activation::Relu6];
 
     #[test]
     fn table_activations_are_applied_to_the_requantized_values() {

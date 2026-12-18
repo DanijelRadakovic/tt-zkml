@@ -41,7 +41,7 @@ weights $W_l$), the float input $X$ (rounded first for a bf16 model), and for th
 + $a_l = q^x_l dot q^w_l$ exactly, in integers ($a_l$ is the int32 accumulator of the device);
 + $o_l = op("relu")^"?" (op("requant")(a_l))$ with $op("requant")(a) = op("rne")(a / 2^s)$ if $k_(o,l) = -s < 0$, $a dot 2^(k_o)$ if $0 <= k_o <= 6$, $0$ if $k_o = 127$,
   and $k_o$ the *largest* exponent with $max |a| dot 2^(k_o) <= 127$ (over the raw accumulators, also under a ReLU); $q^x_(l+1) = o_l$.
-  A layer with a *table activation* (sigmoid, tanh, swish, gelu, leaky ReLU) has instead $r_l = op("requant")(a_l)$ and $o_l = T_(e_l)[r_l]$, the entry of the
+  A layer with a *table activation* (sigmoid, tanh, swish, gelu, leaky ReLU, ReLU6) has instead $r_l = op("requant")(a_l)$ and $o_l = T_(e_l)[r_l]$, the entry of the
   activation's lookup table for the exponent $e_l$ of the layer (section 7); a *softmax* layer has $o_l = op("softmax")_(e_l)(r_l)$ row by row (section 8);
 + $Y = o_(L-1)$.
 
@@ -591,6 +591,8 @@ With $x = r dot 2^(-e)$ and $op("rne")$ = round half to even, the tables are:
   [swish (SiLU)], [$op("rne")(r dot sigma(x))$], [$e$],
   [gelu], [$op("rne")(r dot (1 + tanh(0.7978845608 dot x dot (1 + 0.044715 dot x^2))) slash 2)$ (the tanh form of luminal / LuminAIR)], [$e$],
   [leaky ReLU], [$r$ for $r >= 0$, $-op("rne")(|r| dot "slope")$ otherwise, $"slope" in [0, 1]$ a float of the model ($-0$ is refused)], [$e$],
+  [ReLU6], [$0$ for $r <= 0$, $min(r, op("rne")(6 dot 2^e))$ otherwise: the value 6 in the units of the layer is the level a larger value is cut to (3 at $e = -1$,
+    2 at $-2$, 1 at $-3$; from $e = 5$ on, $e = 8$ with 10 bits, it is above every value and the table is the ReLU). A table per exponent, computed, not generated], [$e$],
   [none, ReLU], [$r$ (no table)], [$e$],
 )
 
@@ -598,7 +600,13 @@ A sigmoid or tanh result is in units of $1 slash 128$ whatever the input was, so
 exponent of their input. The first four tables depend on $e$. They are generated once, with 400 digits (no entry is within $10^(-60)$ of a rounding tie,
 so they do not depend on a math library), for $e in [-3, 15]$; outside that range they no longer change (the function is saturated, or linear up to
 rounding: each function approaches its limit from one side, so the rounding at the ends of the range holds for every exponent beyond them), so $e$ is clamped: $epsilon = op("clamp")(e, -3, 15) + 3 in [0, 18]$. The leaky ReLU does not depend on $e$ ($epsilon = 0$); it is computed in
-integers from the bits of the slope. The device applies the same tables to its requantized bytes.
+integers from the bits of the slope. The ReLU6 has a table for the same exponents, with the same clamp; the one place where its table
+is not the formula is below the range: for $e <= -4$ the formula's level is 0 and the table keeps the level 1 of $e = -3$ (one unit is then 16 or
+more: such a layer has accumulators a thousand times the 6 it cuts at). The device applies the same tables to its requantized bytes.
+
+*What a ReLU6 costs in precision.* The exponent of a layer is chosen for its largest accumulator, before the cut: a layer whose values reach 48 has 6 at
+the level 16 of 127, four bits of the seven. The 10-bit activations give three bits more; an exponent chosen for the range $[0, 6]$ (a requantization that
+saturates) would give all of them, and is not done.
 
 *The exponent is not a witness.* $k_x$, $k_w$, $k_o$ are public values of the statement, each proven to be the largest one by the constraints above, and
 the activations are the verifier's (the commitment). So $epsilon$ of every layer is a *constant* of the circuit, computed by prover and verifier alike.

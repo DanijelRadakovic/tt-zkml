@@ -12,10 +12,11 @@
 //     Swish      T[r] = RNE(r * sigmoid(x))                    the output keeps the exponent e
 //     Gelu       T[r] = RNE(r * (1 + tanh(0.7978845608 * x * (1 + 0.044715 * x^2))) / 2)     keeps e (the tanh form of luminal / LuminAIR)
 //     LeakyReLU  T[r] = r for r >= 0, -RNE(|r| * slope) otherwise                            keeps e; does not depend on e
+//     ReLU6      T[r] = 0 for r <= 0, min(r, RNE(6 * 2^e)) otherwise                         keeps e (`relu6_level`)
 //
 // The first four depend on e: their tables are generated once with exact arithmetic (activation_tables.hpp, by bin/gen_activation_tables)
 // for e in [E_MIN, E_MAX]; outside that range the tables do not change, so e is clamped. The leaky ReLU is computed here in integers from the bits
-// of the slope. The same numbers are in the Rust crate (the circuit proves `out = T[r]` with them).
+// of the slope, and the ReLU6 from its level at the exponent, for the same exponents as the generated tables. The same numbers are in the Rust crate (the circuit proves `out = T[r]` with them).
 
 #pragma once
 
@@ -41,7 +42,9 @@ namespace zkml::activation {
 // 1/256 is 0, so a flat row of more than 256 features is all zeros, and a lone maximum gives 127 (not 128).
 
 /// The table activations, in the order of `activation_tables::TABLES`; `Leaky` has no generated table, `Softmax` its own tables of exp.
-enum class Lut : uint32_t { Sigmoid = 0, Tanh = 1, Swish = 2, Gelu = 3, Leaky = 4, Softmax = 5 };
+enum class Lut : uint32_t { Sigmoid = 0, Tanh = 1, Swish = 2, Gelu = 3, Leaky = 4, Softmax = 5, Relu6 = 6 };
+/// The number of `Lut` values.
+constexpr uint32_t lut_kinds = 7;
 
 /// The largest number of features of a softmax layer: the sum of the row, at most 1024 * 4096 = 2^22, keeps every product of the division (in the
 /// circuit, a field of 31 bits) below the modulus.
@@ -86,6 +89,20 @@ constexpr uint32_t exponent_index(int64_t e) {
     return static_cast<uint32_t>((e < lo ? lo : (e > hi ? hi : e)) - lo);
 }
 
+/// The level of a ReLU6 at the exponent e: the value 6 in units of 2^-e, RNE(6 * 2^e) (3 at -1, 2 at -2, 1 at -3, 0 below; 6 * 2^e from 0
+/// on). The table of an exponent outside the generated range is that of the nearest one in it, as for every table activation.
+constexpr int32_t relu6_level(int64_t e) {
+    if (e >= 0) {
+        return e >= 24 ? INT32_MAX : static_cast<int32_t>(6u << e);
+    }
+    const uint32_t s = static_cast<uint32_t>(-e > 32 ? 32 : -e);
+    const uint64_t v = 6;
+    return static_cast<int32_t>((v + (uint64_t{1} << (s - 1)) - 1 + ((v >> s) & 1)) >> s);
+}
+static_assert(relu6_level(-4) == 0 && relu6_level(-3) == 1 && relu6_level(-2) == 2 && relu6_level(-1) == 3 && relu6_level(0) == 6 && relu6_level(4) == 96);
+/// The ReLU6 of the requantized value r at the level `level`.
+constexpr int32_t relu6(int32_t r, int32_t level) { return r <= 0 ? 0 : (r < level ? r : level); }
+
 /// The slope of a leaky ReLU must be a finite float in [0, 1] (so that the result fits the int8 of its input).
 /// `-0.0` is refused: it would be a second spelling of the slope 0.
 inline bool valid_slope(float slope) { return slope >= 0.0f && slope <= 1.0f && !std::signbit(slope); }
@@ -117,6 +134,11 @@ inline std::array<int8_t, 255> table(Lut kind, uint32_t e_index, float slope) {
         }
         for (int32_t r = -127; r <= 127; r++) {
             t[r + 127] = static_cast<int8_t>(r >= 0 ? r : leaky_negative(static_cast<uint32_t>(-r), slope));
+        }
+    } else if (kind == Lut::Relu6) {
+        const int32_t level = relu6_level(int64_t{activation_tables::E_MIN} + e_index);
+        for (int32_t r = -127; r <= 127; r++) {
+            t[r + 127] = static_cast<int8_t>(relu6(r, level));
         }
     } else {
         std::memcpy(t.data(), activation_tables::TABLES[static_cast<uint32_t>(kind)][e_index], 255);
@@ -187,6 +209,11 @@ inline std::vector<int16_t> table_wide(Lut kind, uint32_t e_index, float slope) 
         }
         for (int32_t r = -1023; r <= 1023; r++) {
             t[r + 1023] = static_cast<int16_t>(r >= 0 ? r : leaky_negative(static_cast<uint32_t>(-r), slope));
+        }
+    } else if (kind == Lut::Relu6) {
+        const int32_t level = relu6_level(int64_t{activation_tables::wide::E_MIN} + e_index);
+        for (int32_t r = -1023; r <= 1023; r++) {
+            t[r + 1023] = static_cast<int16_t>(relu6(r, level));
         }
     } else {
         std::memcpy(t.data(), activation_tables::wide::TABLES[static_cast<uint32_t>(kind)][e_index], wide_entries * sizeof(int16_t));

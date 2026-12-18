@@ -42,6 +42,7 @@ ZKML_SAME_ACTIVATION(Swish);
 ZKML_SAME_ACTIVATION(Gelu);
 ZKML_SAME_ACTIVATION(LeakyReLU);
 ZKML_SAME_ACTIVATION(Softmax);
+ZKML_SAME_ACTIVATION(ReLU6);
 #undef ZKML_SAME_ACTIVATION
 
 zkml::prim::Activation to_prim(Activation a) { return static_cast<zkml::prim::Activation>(static_cast<uint32_t>(a)); }
@@ -233,7 +234,7 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype, uint
         if (l > 0 && layers_[l - 1].out_features != s.in_features) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": in_features does not match out_features of the previous layer");
         }
-        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::Softmax)) {
+        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::ReLU6)) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
         }
         if (s.activation == Activation::Softmax && s.out_features > zkml::activation::softmax_max_features) {

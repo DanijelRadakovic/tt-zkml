@@ -27,7 +27,7 @@ fn main() {
     // of the network), in both float formats; then all of them in one network. The device's output must be the CPU's (the witness is rebuilt from
     // the trace and compared), the proof must verify against the commitment of this model, and forged traces and proofs must be refused.
     use Activation::*;
-    for act in [Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1)] {
+    for act in [Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1), Relu6] {
         for (dims, batch, dtype) in [(vec![32, 32], 32, Dtype::F32), (vec![64, 128, 32], 32, Dtype::Bf16), (vec![96, 64, 160, 32], 64, Dtype::F32)] {
             let net = Network::with_activations(dtype, &dims, &vec![act; dims.len() - 1], batch, 21);
             let (trace, proof) = honest_proof(&device, &net);
@@ -408,7 +408,7 @@ fn main() {
         assert!(trace.output_exponent.abs() <= 8, "the scaled network ends at the exponent {}", trace.output_exponent);
         assert!(proof.output.iter().all(|v| v.is_finite()) && proof.output.iter().any(|&v| v != 0.0));
         println!("{depth} layers, ReLU: ok ({} proof bytes, {:.1} s)", proof.bytes.len(), t0.elapsed().as_secs_f32());
-        let cycle = [Relu, Sigmoid, Swish, LeakyRelu(0.1), Tanh, None, Gelu, Softmax];
+        let cycle = [Relu, Sigmoid, Swish, LeakyRelu(0.1), Tanh, None, Gelu, Softmax, Relu6];
         let acts: Vec<Activation> = (0..depth).map(|l| if l + 1 == depth { Softmax } else { cycle[l % cycle.len()] }).collect();
         let t0 = std::time::Instant::now();
         let net = Network::with_activations(Dtype::Bf16, &dims, &acts, 32, 43);
@@ -526,6 +526,7 @@ fn float_forward(net: &Network) -> Vec<f32> {
                 Activation::Swish => *v * sig(*v),
                 Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
                 Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
+                Activation::Relu6 => v.clamp(0.0, 6.0),
                 Activation::Softmax => *v, // row-wise: below
             }
         });

@@ -81,8 +81,9 @@ constexpr uint32_t max_layers = 1024;
 /// 2560 B left in the tightest case measured (128 x 512 on 4 x 16 cores, every activation), 18.7 KB without a softmax. The word of a layer:
 ///
 ///     bits  0..11   Kt, the tile columns of the layer's input      (at most 4095: `layer_arg_max_tiles`)
-///     bits 12..23   Nt, the tile columns of its output
-///     bits 24..26   its activation (the values of `zkml::prim::Activation`, which are also those of the C ABI and of the proofs)
+///     bits 12..22   Nt, the tile columns of its output             (at most 2047: `layer_arg_max_n_tiles`; 4095 until 2026-12-19,
+///                   when the activation took a fourth bit for the ReLU6, number 8)
+///     bits 23..26   its activation (the values of `zkml::prim::Activation`, which are also those of the C ABI and of the proofs)
 ///     bit  27       the layer has a bias (the row tiles after its weights: `Kt + 1` tile rows are read for it)
 ///     bits 28..29   its skip connection: 0 none, 1 its own input is added to the accumulator, 2 / 3 the saved copy in skip_a / skip_b
 ///     bits 30..31   1 / 2: its output is saved in skip_a / skip_b for a later layer
@@ -93,15 +94,18 @@ constexpr uint32_t compute_args_per_layer = 1;
 constexpr uint32_t compute_tail_args = 2;
 constexpr uint32_t compute_nonce_arg(uint32_t layers) { return 1 + compute_args_per_layer * layers; }
 constexpr uint32_t layer_arg_max_tiles = 4095;
-constexpr uint32_t act_relu = 1, act_sigmoid = 2, act_tanh = 3, act_leaky = 6, act_softmax = 7;
+constexpr uint32_t layer_arg_max_n_tiles = 2047;
+constexpr uint32_t act_relu = 1, act_sigmoid = 2, act_tanh = 3, act_leaky = 6, act_softmax = 7, act_relu6 = 8;
+/// The activations a layer word can name: 4 bits.
+constexpr uint32_t act_codes = 16;
 constexpr uint32_t lut_tables_per_activation = 19;  // one per exponent (activation_tables::N_E; tied in activation_bank.hpp)
 constexpr uint32_t lut_tables_softmax = 26;         // activation_tables::SOFTMAX_N_E
 constexpr uint32_t lut_tables_per_activation_wide = 25;  // activation_tables::wide::N_E
 constexpr uint32_t lut_tables_softmax_wide = 29;         // activation_tables::wide::SOFTMAX_N_E
-constexpr uint32_t layer_arg(uint32_t Kt, uint32_t Nt, uint32_t activation) { return Kt | (Nt << 12) | (activation << 24); }
+constexpr uint32_t layer_arg(uint32_t Kt, uint32_t Nt, uint32_t activation) { return Kt | (Nt << 12) | (activation << 23); }
 constexpr uint32_t layer_arg_kt(uint32_t w) { return w & 0xfff; }
-constexpr uint32_t layer_arg_nt(uint32_t w) { return (w >> 12) & 0xfff; }
-constexpr uint32_t layer_arg_activation(uint32_t w) { return (w >> 24) & 7; }
+constexpr uint32_t layer_arg_nt(uint32_t w) { return (w >> 12) & 0x7ff; }
+constexpr uint32_t layer_arg_activation(uint32_t w) { return (w >> 23) & 15; }
 constexpr uint32_t layer_arg_extras(bool bias, uint32_t skip, uint32_t save) { return (bias ? 1u << 27 : 0u) | (skip << 28) | (save << 30); }
 constexpr bool layer_arg_bias(uint32_t w) { return ((w >> 27) & 1) != 0; }
 constexpr uint32_t layer_arg_skip(uint32_t w) { return (w >> 28) & 3; }
@@ -218,7 +222,9 @@ constexpr uint32_t activation_tables_of(uint32_t activation, bool wide = false) 
            : (wide ? lut_tables_per_activation_wide : lut_tables_per_activation);
 }
 constexpr uint32_t layer_arg_tables(uint32_t w, bool wide = false) { return activation_tables_of(layer_arg_activation(w), wide); }
-static_assert(layer_arg_kt(layer_arg(4095, 1, 7)) == 4095 && layer_arg_nt(layer_arg(1, 4095, 0)) == 4095 && layer_arg_activation(layer_arg(4095, 4095, 5)) == 5);
+static_assert(layer_arg_kt(layer_arg(4095, 1, 7)) == 4095 && layer_arg_nt(layer_arg(1, 2047, 0)) == 2047 && layer_arg_activation(layer_arg(4095, 2047, 5)) == 5);
+static_assert(layer_arg_activation(layer_arg(4095, 2047, act_relu6)) == act_relu6 && layer_arg_nt(layer_arg(4095, 2047, 15)) == 2047 && (layer_arg(4095, 2047, 15) >> 27) == 0);
+static_assert(layer_arg_tables(layer_arg(1, 1, act_relu6)) == lut_tables_per_activation && !layer_arg_fixed(layer_arg(1, 1, act_relu6)) && layer_arg_keeps_zero(layer_arg(1, 1, act_relu6)));
 static_assert(layer_arg_softmax(layer_arg(1, 1, 7)) && layer_arg_fixed(layer_arg(1, 1, 3)) && !layer_arg_fixed(layer_arg(1, 1, 6)) && layer_arg_tables(layer_arg(1, 1, 6)) == 1);
 
 /// Where the tables of the layers are in the bank, layer after layer: the layout of `LutLayout::make` (activation_bank.hpp), which the
@@ -226,10 +232,10 @@ static_assert(layer_arg_softmax(layer_arg(1, 1, 7)) && layer_arg_fixed(layer_arg
 /// of the first layer that uses it; every leaky ReLU layer has a table of its own; a table of the softmax takes two faces. No constructor:
 /// a kernel may not have one for a global (`reset` first).
 struct LutCursor {
-    uint32_t shared[8];
+    uint32_t shared[act_codes];
     uint32_t tables;
     constexpr void reset() {
-        for (uint32_t i = 0; i < 8; i++) {
+        for (uint32_t i = 0; i < act_codes; i++) {
             shared[i] = no_lut;
         }
         tables = 0;

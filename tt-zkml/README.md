@@ -27,7 +27,7 @@ named), `--skip layer:source,...` (the output of layer `source`, or -1 for the i
 its activation; the source is an earlier layer with as many features as the layer has outputs), `--activation-bits 7|10`.
 
 Model format: a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`;
-activations: `"none"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`; `tt-zkml example --activation ...` writes them; a layer may also have `"bias": "b0.f32"` and `"skip_from": 0`, and the model
+activations: `"none"`, `"relu"`, `"relu6"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`; `tt-zkml example --activation ...` writes them; a layer may also have `"bias": "b0.f32"` and `"skip_from": 0`, and the model
 `"activation_bits": 10` next to `"dtype"`) and the
 weights as little-endian f32, `[in, out]` row-major (a bias: `out` values). Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8` (`output.u16` with 10-bit activations: sign-magnitude 16-bit values),
 `acc_<layer>.u32` (little-endian raw sign-magnitude int32 bits) and `trace.json` (scalers and file names).
@@ -95,7 +95,7 @@ output, converts everything to M31 columns (`air/trace.rs`) and proves the const
 - `Matmul(l)`: `acc = sum_k x_k * w_k`, one row per output element; `x_k`, `w_k` and `acc` are tied by LogUp lookups to the tensors.
 - `Requant(l)`: ReLU, then `out = round_half_even(acc / 2^s)` (`acc = out * 2^s + rem`, `|rem| <= 2^(s-1)`, ties to even) or `acc * 2^ko`, and that the
   exponent is the largest one (one row has `|acc| * 2^(ko+1) > 127`); its output is the next layer's `X`, so the layers are linked. With a table
-  activation (sigmoid, tanh, swish, gelu, leaky ReLU) the requantized value `r` is followed by one more column `T[r]`, tied to it by a lookup
+  activation (sigmoid, tanh, swish, gelu, leaky ReLU, ReLU6) the requantized value `r` is followed by one more column `T[r]`, tied to it by a lookup
   `(table, exponent index, r, T[r])`, and that column is the output. The table is the one of the layer's exponent `e = e_in + kw + ko` (`r` stands for
   `r * 2^-e`); sigmoid and tanh results have the exponent 7, the others keep `e` (`air/act.rs`).
 - `Softmax(l)` (a softmax layer, at most 1024 classes): one row per row of the batch with the columns of all classes. It takes the requantized

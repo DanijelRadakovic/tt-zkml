@@ -165,7 +165,7 @@ ttzk_status ttzk_model_create_with(
     return guarded([&] {
         std::vector<zkml::LayerSpec> specs;
         for (size_t l = 0; l < n_layers; l++) {
-            if (layers[l].activation > TTZK_ACT_SOFTMAX) {
+            if (layers[l].activation > TTZK_ACT_RELU6) {
                 throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
             }
             specs.push_back(
@@ -455,7 +455,7 @@ ttzk_status ttzk_pool_create(
         [&] {
             std::vector<zkml::LayerSpec> specs;
             for (size_t l = 0; l < n_layers; l++) {
-                if (layers[l].activation > TTZK_ACT_SOFTMAX) {
+                if (layers[l].activation > TTZK_ACT_RELU6) {
                     throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
                 }
                 specs.push_back(

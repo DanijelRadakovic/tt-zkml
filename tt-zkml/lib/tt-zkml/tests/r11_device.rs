@@ -534,7 +534,7 @@ fn edge_cases(device: &Device, st: &mut Stats) {
     // ---- (6) the shift of a skip connection, from 0 to past 20: an adjacent source (d = kw) after every kind of activation, and the input
     // of the network added two layers later behind a sigmoid / a softmax (d = 7 or 10 + kw - kx)
     for bits in [7u32, 10] {
-        for src in [Relu, None, Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.25), Softmax] {
+        for src in [Relu, None, Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.25), Softmax, Relu6] {
             for j in [6i32, 0, -6, -10, -11, -12, -13, -14, -15] {
                 // weights of magnitude 2^j: kw = 6 - j
                 let mut net = Net::new(&format!("skip after {src:?}, kw = {}", 6 - j), Dtype::F32, bits, 32, vec![layer(64, 64, src), layer(64, 64, None).with_skip(0)]);
@@ -609,7 +609,7 @@ fn table_sweep(device: &Device, st: &mut Stats) {
     for bits in [7u32, 10] {
         let qmax = (1i32 << bits) - 1;
         let (e_min, e_max) = if bits == 10 { (wide_tables::E_MIN, wide_tables::E_MAX) } else { (tables::E_MIN, tables::E_MAX) };
-        for act in [Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1), LeakyRelu(0.0), LeakyRelu(1.0), LeakyRelu(1.0 / 3.0), LeakyRelu(0.999)] {
+        for act in [Sigmoid, Tanh, Swish, Gelu, Relu6, LeakyRelu(0.1), LeakyRelu(0.0), LeakyRelu(1.0), LeakyRelu(1.0 / 3.0), LeakyRelu(0.999)] {
             let exps: Vec<i32> = if matches!(act, LeakyRelu(_)) { vec![3] } else { (e_min - 1..=e_max + 1).collect() };
             for e in exps {
                 // a second layer reads the results (they must be the FPU's integers too), with a skip connection from the table's output
@@ -754,7 +754,7 @@ fn random_net(rng: &mut Rng, index: usize, shape: Shape) -> Net {
         let prev = *dims.last().unwrap();
         dims.push(if rng.chance(if shape == Shape::Deep { 0.8 } else { 0.6 }) { prev } else { width(rng) });
     }
-    let acts_pool = [None, None, Relu, Relu, Relu, Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1), LeakyRelu(0.3), Softmax];
+    let acts_pool = [None, None, Relu, Relu, Relu, Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.1), LeakyRelu(0.3), Softmax, Relu6, Relu6];
     let acts: Vec<Activation> = (0..depth).map(|_| rng.pick(&acts_pool)).collect();
     // skip connections from valid sources: the width matches; a source that is not the layer before has ReLU or no activation; two slots
     let mut skips: Vec<Option<i32>> = vec![Option::None; depth];

@@ -323,7 +323,7 @@ TEST(Abi, ForwardOnDevice) {
         ttzk_trace_destroy(trace);
         ttzk_model_destroy(model);
         ttzk_model* none = nullptr;
-        const ttzk_layer unknown = {32, 32, 8, 0.0f};
+        const ttzk_layer unknown = {32, 32, 9, 0.0f};  // (8 is the ReLU6, the last one)
         EXPECT_EQ(ttzk_model_create(dev, &unknown, 1, TTZK_FLOAT32, &none), TTZK_ERR_INVALID_ARGUMENT);
         // a softmax output: accepted, probabilities in units of 1/128; more than 1024 features is refused
         const ttzk_layer sm[2] = {{64, 64, TTZK_ACT_RELU, 0.0f}, {64, 96, TTZK_ACT_SOFTMAX, 0.0f}};

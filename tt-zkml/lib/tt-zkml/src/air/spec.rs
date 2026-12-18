@@ -102,6 +102,9 @@ pub enum Activation {
     /// `exp(x_j) / sum_k exp(x_k)` over the output features of every row of the batch (at most [`MAX_SOFTMAX_FEATURES`]): not a table on one value
     /// but a table of `exp`, a sum and a division per row ([`super::act`]).
     Softmax,
+    /// `min(max(x, 0), 6)`: a table on the requantized value like the others, `T[r] = 0` for `r <= 0`, else `min(r, RNE(6 * 2^e))`
+    /// at the exponent `e` of the layer ([`super::act::relu6_level`]); the output keeps the exponent.
+    Relu6,
 }
 
 /// The largest number of output features of a softmax layer: the sum of a row, at most `1024 * 4096 = 2^22`, keeps every product of the division
@@ -148,6 +151,7 @@ impl Activation {
             Activation::Gelu => 5,
             Activation::LeakyRelu(_) => 6,
             Activation::Softmax => 7,
+            Activation::Relu6 => 8,
         }
     }
 

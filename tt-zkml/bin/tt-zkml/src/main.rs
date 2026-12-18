@@ -88,7 +88,7 @@ struct ExampleArgs {
     #[arg(long, default_value_t = 1)]
     seed: u64,
     /// The activations: one name for every layer but the last (which then has none), or one per layer, e.g. relu,tanh,none.
-    /// Names: none, relu, sigmoid, tanh, swish, gelu, leaky_relu, softmax
+    /// Names: none, relu, relu6, sigmoid, tanh, swish, gelu, leaky_relu, softmax
     #[arg(long, value_delimiter = ',', default_value = "relu")]
     activation: Vec<String>,
     /// The slope of the leaky_relu layers
@@ -115,8 +115,9 @@ fn parse_activation(name: &str, slope: f32) -> Result<Activation, String> {
         "swish" | "silu" => Activation::Swish,
         "gelu" => Activation::Gelu,
         "leaky_relu" => Activation::LeakyRelu(slope),
+        "relu6" => Activation::Relu6,
         "softmax" => Activation::Softmax,
-        other => return Err(format!("unknown activation '{other}' (none, relu, sigmoid, tanh, swish, gelu, leaky_relu, softmax)")),
+        other => return Err(format!("unknown activation '{other}' (none, relu, relu6, sigmoid, tanh, swish, gelu, leaky_relu, softmax)")),
     };
     act.validate()?;
     Ok(act)

@@ -127,6 +127,9 @@ fn main() {
     ];
     run(&dev, "a small VGG", &model(vgg.clone(), 11, Dtype::F32), 2, 21);
     run(&dev, "a small VGG, one image", &model(vgg.clone(), 12, Dtype::F32), 1, 22);
+    // the same with ReLU6 (the activation of the MobileNets): the host cuts the requantized values of a layer at 6
+    let relu6: Vec<Layer> = vgg.iter().map(|l| if l.activation == Relu { Layer { activation: Relu6, ..l.clone() } } else { l.clone() }).collect();
+    run(&dev, "a small VGG with ReLU6", &model(relu6, 14, Dtype::F32), 2, 24);
     run(&dev, "a small VGG in bf16", &model(vgg, 13, Dtype::Bf16), 3, 23);
 
     // three layers of 64, 96 and 40 channels: three cores, which agree on the scalers and send each other their columns

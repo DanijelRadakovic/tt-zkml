@@ -77,6 +77,8 @@ enum class Activation : uint32_t {
     /// `exp(x_j) / sum_k exp(x_k)` over the output features of every row of the batch: a table of exp, an integer sum and a division per row.
     /// At most 1024 output features; the result is in units of 1/128 (1/1024 with 10-bit activations).
     Softmax = 7,
+    /// `min(max(x, 0), 6)`: a table on the requantized value, `min(max(r, 0), RNE(6 * 2^e))` at the exponent e of the layer.
+    ReLU6 = 8,
 };
 
 /// `LayerSpec::skip_from` of a layer without a skip connection.

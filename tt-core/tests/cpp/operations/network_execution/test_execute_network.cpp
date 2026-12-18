@@ -1054,7 +1054,7 @@ TEST(ActivationTables, WideChecksumsAndShape) {
 
 TEST_F(ExecuteNetwork, WideTableActivations) {
     using A = Activation;
-    for (const A a : {A::Sigmoid, A::Tanh, A::Swish, A::Gelu, A::LeakyReLU}) {
+    for (const A a : {A::Sigmoid, A::Tanh, A::Swish, A::Gelu, A::LeakyReLU, A::ReLU6}) {
         EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {32}, {a}, 31, -1.f, 1.f, std::nullopt, {0.1f}), 0u) << "activation " << static_cast<int>(a);
         EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {96, 64, 32}, {a, a, a}, 32, -1.f, 1.f, std::nullopt, {0.3f, 0.01f, 1.0f}), 0u) << "activation " << static_cast<int>(a);
         EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 32, 96, {64, 160}, {a, A::None}, 33, -2.f, 2.f, std::nullopt, {0.2f}), 0u) << "activation " << static_cast<int>(a);
@@ -1200,7 +1200,7 @@ TEST_F(ExecuteNetworkBf16, ThreeLayers) {
 namespace {
 
 const std::vector<Activation> table_activations = {
-    Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyReLU};
+    Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyReLU, Activation::ReLU6};
 
 const char* name_of(Activation a) {
     switch (a) {
@@ -1212,6 +1212,7 @@ const char* name_of(Activation a) {
         case Activation::Gelu: return "gelu";
         case Activation::LeakyReLU: return "leaky_relu";
         case Activation::Softmax: return "softmax";
+        case Activation::ReLU6: return "relu6";
     }
     return "?";
 }
@@ -1254,6 +1255,45 @@ TEST(ActivationTables, MatchTheFormulas) {
     EXPECT_EQ(zkml::activation::exponent_index(-1000), 0u);
     EXPECT_EQ(zkml::activation::exponent_index(at::E_MIN), 0u);
     EXPECT_EQ(zkml::activation::exponent_index(at::E_MAX + 500), at::N_E - 1);
+}
+
+// Host only: the ReLU6 against its definition in long double, for every exponent of the tables and both widths: the value 6 in units of
+// 2^-e, rounded half to even, is the level; below it a positive value is itself.
+TEST(ActivationTables, Relu6) {
+    namespace at = zkml::activation_tables;
+    using zkml::activation::Lut;
+    ASSERT_EQ(zkml::activation::tables_of(Lut::Relu6), at::N_E);
+    ASSERT_EQ(zkml::activation::tables_of_wide(Lut::Relu6), at::wide::N_E);
+    for (const bool wide : {false, true}) {
+        const int32_t q = wide ? 1023 : 127, e_min = wide ? at::wide::E_MIN : at::E_MIN, e_max = wide ? at::wide::E_MAX : at::E_MAX;
+        for (int32_t e = e_min; e <= e_max; e++) {
+            const long double six = std::ldexp(6.0L, e);  // 0.75, 1.5, 3, 6, 12, ...: 1.5 is the only tie (rounds to 2)
+            const long double level = std::nearbyintl(six);
+            std::vector<int32_t> t;
+            if (wide) {
+                for (const int16_t v : zkml::activation::table_wide(Lut::Relu6, e - e_min, 0.0f)) {
+                    t.push_back(v);
+                }
+            } else {
+                for (const int8_t v : zkml::activation::table(Lut::Relu6, e - e_min, 0.0f)) {
+                    t.push_back(v);
+                }
+            }
+            ASSERT_EQ(t.size(), static_cast<size_t>(2 * q + 1));
+            for (int32_t r = -q; r <= q; r++) {
+                const long double want = r <= 0 ? 0.0L : std::min(static_cast<long double>(r), level);
+                ASSERT_EQ(static_cast<long double>(t[r + q]), want) << (wide ? "wide" : "narrow") << " e " << e << " r " << r;
+            }
+        }
+    }
+    // the levels: 6 is 96 at the exponent 4 (the last one that cuts 7-bit values) and 768 at 7 (the last one for 10 bits)
+    EXPECT_EQ(zkml::activation::table(Lut::Relu6, 4 - at::E_MIN, 0.0f)[127 + 127], 96);
+    EXPECT_EQ(zkml::activation::table(Lut::Relu6, 5 - at::E_MIN, 0.0f)[127 + 127], 127);
+    EXPECT_EQ(zkml::activation::table_wide(Lut::Relu6, 7 - at::wide::E_MIN, 0.0f)[1023 + 1023], 768);
+    EXPECT_EQ(zkml::activation::table_wide(Lut::Relu6, 8 - at::wide::E_MIN, 0.0f)[1023 + 1023], 1023);
+    EXPECT_EQ(zkml::activation::table(Lut::Relu6, 0, 0.0f)[127 + 1], 1);    // e = -3: RNE(0.75) = 1
+    EXPECT_EQ(zkml::activation::table(Lut::Relu6, 1, 0.0f)[127 + 5], 2);    // e = -2: RNE(1.5) = 2
+    EXPECT_EQ(zkml::activation::table(Lut::Relu6, 0, 0.0f)[127 - 9], 0);
 }
 
 // Host only: the leaky ReLU in integers against the definition, and the device's view of a table (sign-magnitude bytes).

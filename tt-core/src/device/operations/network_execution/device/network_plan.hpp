@@ -73,7 +73,7 @@ struct NetworkPlan {
         cursor.reset();
         for (uint32_t l = 0; l < layers; l++) {
             TT_FATAL(
-                Kt[l] <= n::layer_arg_max_tiles && Nt[l] <= n::layer_arg_max_tiles,
+                Kt[l] <= n::layer_arg_max_tiles && Nt[l] <= n::layer_arg_max_n_tiles,
                 "execute_network: layer {} has {} x {} tiles, more than the arguments of the kernel can say",
                 l,
                 Kt[l],

@@ -1974,3 +1974,37 @@ A standalone prototype of the two designs with the same surroundings is `benchma
 (requantization, `SkipAdd`, the quantization of a large input) are not packed. A check that the transcript binds the claims
 before the lookup elements has no adversarial test (it would need an adaptive prover). Proof size follows the number of columns
 (a row of the check has `k + n` of them): a wide layer costs tens of MiB.
+
+## 37. ReLU6
+
+2026-12-19. No independent review.
+
+**What it is.** `Activation::Relu6` (number 8 in the C ABI, the transcript and the model id; `"relu6"` in a model file): a table
+activation like the leaky ReLU, `T_e[r] = 0` for `r <= 0`, else `min(r, RNE(6 * 2^e))` at the exponent `e` of the layer; the
+output keeps the exponent. A table per exponent of the range of the generated tables (-3 ..= 15; 10 bits: -3 ..= 21), computed
+from `relu6_level` in C++ (`common/activation.hpp`) and in Rust (`air/act.rs`), not generated. In the circuit nothing is new: the
+`Act` lookup `(table 8, exponent index, r, T[r])` into an `ActTable` component, shared by the ReLU6 layers of a network.
+
+**Decisions.**
+
+* Below the range (`e <= -4`) the table is that of `e = -3`, level 1, where the formula gives 0: the clamp of the exponent that
+  every table activation has (the device has one `E_MIN` for all of them). There one unit is 16 or more. Above the range nothing
+  changes: from `e = 5` (8 with 10 bits) on the level is above every value and the table is the ReLU.
+* The exponent of the layer is still chosen for the largest accumulator, before the cut: values far above 6 cost resolution
+  below it (a layer that reaches 48 has 16 levels for `[0, 6]` with 7 bits). Not changed: it would be another rule for the
+  scaler on the device, in the reference and in the circuit.
+* **A limit of the device changed**: the word of a layer for the compute kernels had 3 bits for the activation, all eight
+  values taken. It has 4 now, taken from the output tiles of a layer: at most 2047 tiles (65,504 output features) on the device,
+  4095 before (`network_layout.hpp`, `layer_arg`; the plan refuses a wider layer).
+* A model with convolutions on the device: ReLU6 runs layer by layer (the host requantizes the accumulators of a layer there,
+  and applies the table); the one-program path has ReLU and none only, as before.
+
+**Tests.** C++: `ActivationTables.Relu6` (every entry of both widths against the definition in long double); the device tests
+that go over the table activations now have it (one layer, between layers, mixed, over the exponents, zeros, 10 bits): the
+card's bytes are the reference's. Rust: `act.rs` `the_relu6_is_its_definition`; the device suites `proof.rs` (honest proofs,
+forged traces, proofs and activations), `r11_device.rs` (every entry of every table at every exponent on the card against the
+circuit's table, as the source of a skip connection, and in the random networks), `wide.rs`, `cnn_device.rs` (a small VGG with
+ReLU6: the card's trace is the CPU's, proven and verified).
+
+**Not done.** A depthwise 3 x 3 convolution with a stride on the device (the other half of a MobileNet block) has not been
+run; the scaler rule above.

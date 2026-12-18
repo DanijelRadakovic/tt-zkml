@@ -102,6 +102,26 @@ pub fn leaky_negative(mag: u32, slope: f32) -> i32 {
     -(((v + (1u64 << (sh - 1)) - 1 + ((v >> sh) & 1)) >> sh) as i32)
 }
 
+/// The level of a ReLU6 at the exponent `e`: the value 6 in units of `2^-e`, `RNE(6 * 2^e)` (3 at -1, 2 at -2, 1 at -3, 0 below;
+/// `6 * 2^e` from 0 on). A value above it becomes it. The table of an exponent outside the generated range is that of the nearest
+/// one in it, as for every table activation: at the top that changes nothing (the level is above every value there), at the
+/// bottom the level stays 1 where the formula gives 0 (an exponent of -4 or less: one unit is 16 or more, the layer has
+/// accumulators of a thousand times the 6 it cuts at).
+pub fn relu6_level(e: i64) -> i32 {
+    if e >= 0 {
+        return if e >= 24 { i32::MAX } else { 6 << e };
+    }
+    let s = (-e).min(32) as u32;
+    let v = 6u64;
+    ((v + (1u64 << (s - 1)) - 1 + ((v >> s) & 1)) >> s) as i32
+}
+
+/// The ReLU6 of the requantized value `r` at the exponent of the table `index` of activations of `bits` bits.
+fn relu6(r: i32, index: usize, bits: u32) -> i32 {
+    let e_min = if bits == BITS_WIDE { wide_tables::E_MIN } else { tables::E_MIN };
+    r.clamp(0, relu6_level(e_min as i64 + index as i64))
+}
+
 impl Activation {
     /// The row of [`tables::TABLES`] of an activation that depends on the exponent.
     fn generated(&self) -> Option<usize> {
@@ -116,7 +136,13 @@ impl Activation {
 
     /// Whether the activation is a lookup table on the requantized value (everything but none and ReLU).
     pub fn is_table(&self) -> bool {
-        self.generated().is_some() || matches!(self, Activation::LeakyRelu(_))
+        self.per_exponent() || matches!(self, Activation::LeakyRelu(_))
+    }
+
+    /// A table activation with a table per exponent of the generated range: the generated ones, and the ReLU6, whose tables
+    /// are computed ([`relu6_level`]).
+    fn per_exponent(&self) -> bool {
+        self.generated().is_some() || *self == Activation::Relu6
     }
 
     /// Whether the activation needs a table component in the circuit: a table activation, or the softmax (its table of exp).
@@ -135,7 +161,7 @@ impl Activation {
         match self {
             Activation::LeakyRelu(_) => 1,
             Activation::Softmax => if wide { wide_tables::SOFTMAX_N_E } else { tables::SOFTMAX_N_E },
-            a if a.generated().is_some() => if wide { wide_tables::N_E } else { tables::N_E },
+            a if a.per_exponent() => if wide { wide_tables::N_E } else { tables::N_E },
             _ => 0,
         }
     }
@@ -151,8 +177,8 @@ impl Activation {
         match (self, bits == BITS_WIDE) {
             (Activation::Softmax, false) => softmax_exponent_index(e),
             (Activation::Softmax, true) => clamp(wide_tables::SOFTMAX_E_MIN, wide_tables::SOFTMAX_E_MAX),
-            (a, false) if a.generated().is_some() => exponent_index(e),
-            (a, true) if a.generated().is_some() => clamp(wide_tables::E_MIN, wide_tables::E_MAX),
+            (a, false) if a.per_exponent() => exponent_index(e),
+            (a, true) if a.per_exponent() => clamp(wide_tables::E_MIN, wide_tables::E_MAX),
             _ => 0,
         }
     }
@@ -186,6 +212,7 @@ impl Activation {
             Activation::LeakyRelu(slope) if index == 0 && self.validate().is_ok() => {
                 Some((-q..=q).map(|r| if r >= 0 { r } else { leaky_negative(r.unsigned_abs(), *slope) }).collect())
             }
+            Activation::Relu6 if index < wide_tables::N_E => Some((-q..=q).map(|r| relu6(r, index, bits)).collect()),
             a => a.generated().and_then(|k| wide_tables::TABLES[k].get(index)).map(|t| t.iter().map(|&v| v as i32).collect()),
         }
     }
@@ -245,6 +272,13 @@ impl Activation {
                 let mut t = [0i8; TABLE_LEN];
                 for r in -127i32..=127 {
                     t[(r + 127) as usize] = if r >= 0 { r } else { leaky_negative(r.unsigned_abs(), *slope) } as i8;
+                }
+                Some(t)
+            }
+            Activation::Relu6 if index < tables::N_E => {
+                let mut t = [0i8; TABLE_LEN];
+                for r in -127i32..=127 {
+                    t[(r + 127) as usize] = relu6(r, index, 7) as i8;
                 }
                 Some(t)
             }
@@ -436,6 +470,38 @@ mod tests {
         assert_eq!(Activation::Sigmoid.output_exponent(-5), 7);
         assert_eq!(Activation::Swish.output_exponent(-5), -5);
         assert_eq!(Activation::Relu.apply(0, -9), Some(-9));
+    }
+
+    #[test]
+    fn the_relu6_is_its_definition() {
+        // the level: the value 6 in units of 2^-e, rounded half to even
+        assert_eq!([-40, -4, -3, -2, -1, 0, 1, 4, 5, 8, 30].map(relu6_level), [0, 0, 1, 2, 3, 6, 12, 96, 192, 1536, i32::MAX]);
+        let a = Activation::Relu6;
+        assert!(a.is_table() && a.has_table() && a.validate().is_ok() && a.id() == 8);
+        assert_eq!((a.n_tables_bits(7), a.n_tables_bits(10)), (tables::N_E, wide_tables::N_E));
+        assert_eq!((a.output_exponent_bits(3, 7), a.output_exponent_bits(-2, 10)), (3, -2), "the output keeps the exponent");
+        assert_eq!(serde_json::to_string(&a).unwrap(), "\"relu6\"");
+        for bits in [7u32, 10] {
+            let q = (1i32 << bits) - 1;
+            let (lo, hi) = if bits == 10 { (wide_tables::E_MIN, wide_tables::E_MAX) } else { (tables::E_MIN, tables::E_MAX) };
+            for e in lo as i64 - 3..=hi as i64 + 3 {
+                // (outside the range of the tables: the table of the nearest exponent in it)
+                let level = (6.0f64 * 2f64.powi(e.clamp(lo as i64, hi as i64) as i32)).round_ties_even();
+                let index = a.table_index_bits(e, bits);
+                let rows = a.table_rows_bits(index, bits).unwrap();
+                assert_eq!(rows.len(), 2 * q as usize + 1);
+                for r in -q..=q {
+                    let want = if r <= 0 { 0 } else { (r as f64).min(level) as i32 };
+                    assert_eq!(a.apply_bits(e, r, bits), Some(want), "{bits} bits, e {e}, r {r}");
+                    assert_eq!(rows[(r + q) as usize], (r, want));
+                }
+                assert_eq!(a.apply_bits(e, q + 1, bits), None);
+            }
+            // from the exponent at which 6 is above every value on, the table is the ReLU
+            let plain = if bits == 10 { 8 } else { 5 };
+            assert!((-q..=q).all(|r| a.apply_bits(plain, r, bits) == Some(r.max(0))) && a.apply_bits(plain - 1, q, bits) == Some(6 << (plain - 1)));
+            assert!(a.table_bits(a.n_tables_bits(bits), bits).is_none());
+        }
     }
 
     #[test]

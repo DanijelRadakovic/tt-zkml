@@ -5,7 +5,7 @@
 //! ```text
 //! model/
 //!   model.json     {"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}
-//!                  "activation": "none" (default), "relu", "sigmoid", "tanh", "swish", "gelu" or {"leaky_relu": 0.01}
+//!                  "activation": "none" (default), "relu", "relu6", "sigmoid", "tanh", "swish", "gelu" or {"leaky_relu": 0.01}
 //!                  ("relu": true is still read, as "activation": "relu")
 //!                  a layer may also have "bias": "b0.f32" (its bias, `out` values) and "skip_from": 0 (the layer whose output is added
 //!                  before its activation; -1 is the input of the network)
