@@ -32,6 +32,7 @@ struct ExecuteConvNetworkOperation {
         cap_skip,   // the tiles a skip connection adds to the largest band and chunk (0: no skip connection)
         cap_pool,   // the most tiles a pooled tile is made from (0: no pooling)
         acc_tiles,  // tiles of the tensor of the accumulators
+        lut_tiles,  // tiles of the tables of the table activations (0: none)
         sizes,
     };
 
@@ -53,6 +54,7 @@ struct ExecuteConvNetworkOperation {
         const ttnn::Tensor& tables;               // UINT32: the band headers and the gather tables
         const std::vector<ttnn::Tensor>& weights; // UINT8, per layer [32 Kt, 32 C nt]: quantized, sign-magnitude
         const std::vector<ttnn::Tensor>& biases;  // FLOAT32, per layer [32, 32 C nt]
+        const ttnn::Tensor& lut;                  // UINT8: the tables of the activations (any tensor if there are none)
     };
 
     using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;

@@ -142,10 +142,17 @@ fn a_convolution_network_proves_with_quantized_weights() {
         let cq = net.quantized_commitment();
         verify(&quant, &PublicInputs { model: cq.clone(), input: input.clone() }).expect("verifies");
         assert!(verify(&float, &PublicInputs { model: cq.clone(), input: input.clone() }).is_err());
+        // (a pooling with another weight is not a model any more: its weights are 1/4, filled in or checked where a model enters)
         let mut other = Net { weights: net.weights.clone(), layers: net.layers.clone(), biases: net.biases.clone(), bits: 7 };
         other.weights[1][5] = 0.5;
+        assert!(NetworkWitness::simulate_model(&other.file(), 2, &input).is_err());
+        // the same layer with a bias is a depthwise convolution with weights of its own (packed into rows like the pooling's):
+        // another model, whose proof is not one of this commitment
+        other.layers[1].bias = true;
+        other.biases[1] = vec![0.0; 4];
         let cheat = prove_witness(&other.witness(&input, 2).for_quantized_commitment()).unwrap();
-        assert!(verify(&cheat, &PublicInputs { model: cq, input: input.clone() }).is_err(), "a pooling with another weight is another model");
+        verify(&cheat, &PublicInputs { model: other.quantized_commitment(), input: input.clone() }).expect("its own commitment");
+        assert!(verify(&cheat, &PublicInputs { model: cq, input: input.clone() }).is_err(), "a layer with other weights is another model");
     });
 }
 

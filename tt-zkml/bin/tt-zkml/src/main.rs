@@ -88,7 +88,7 @@ struct ExampleArgs {
     #[arg(long, default_value_t = 1)]
     seed: u64,
     /// The activations: one name for every layer but the last (which then has none), or one per layer, e.g. relu,tanh,none.
-    /// Names: none, relu, relu6, sigmoid, tanh, swish, gelu, leaky_relu, softmax
+    /// Names: none, relu, relu6, sigmoid, tanh, swish, gelu, leaky_relu, softmax, sqrt, rsqrt, exp, pow2 .. pow5
     #[arg(long, value_delimiter = ',', default_value = "relu")]
     activation: Vec<String>,
     /// The slope of the leaky_relu layers
@@ -116,8 +116,12 @@ fn parse_activation(name: &str, slope: f32) -> Result<Activation, String> {
         "gelu" => Activation::Gelu,
         "leaky_relu" => Activation::LeakyRelu(slope),
         "relu6" => Activation::Relu6,
+        "sqrt" => Activation::Sqrt,
+        "rsqrt" => Activation::Rsqrt,
+        "exp" => Activation::Exp,
+        p if p.strip_prefix("pow").and_then(|n| n.parse::<u32>().ok()).is_some() => Activation::Pow(p[3..].parse().unwrap()),
         "softmax" => Activation::Softmax,
-        other => return Err(format!("unknown activation '{other}' (none, relu, relu6, sigmoid, tanh, swish, gelu, leaky_relu, softmax)")),
+        other => return Err(format!("unknown activation '{other}' (none, relu, relu6, sigmoid, tanh, swish, gelu, leaky_relu, softmax, sqrt, rsqrt, exp, pow2 .. pow5)")),
     };
     act.validate()?;
     Ok(act)

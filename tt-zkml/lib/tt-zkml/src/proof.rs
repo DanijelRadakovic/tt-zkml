@@ -192,6 +192,7 @@ fn is_bits_narrow(bits: &u32) -> bool {
 impl ModelCommitment {
     /// Commits to a model. Needs the weights; the cost is that of committing them once (an FFT and a Merkle tree over the weight tensors).
     pub fn new(model: &ModelFile) -> Result<Self, ProveError> {
+        let model = model.completed().map_err(ProveError::Witness)?;
         let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
         let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
         Self::from_floats_full(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits)
@@ -206,7 +207,7 @@ impl ModelCommitment {
             hasher.update(&v.to_le_bytes());
         }
         for l in &self.layers {
-            for v in [l.in_features, l.out_features, l.activation.id(), l.activation.slope().to_bits()] {
+            for v in [l.in_features, l.out_features, l.activation.id(), l.activation.param_bits()] {
                 hasher.update(&v.to_le_bytes());
             }
         }
@@ -269,6 +270,7 @@ impl ModelCommitment {
     /// [`ModelCommitment::new`] with the weights committed quantized ([`ModelCommitment::weight_exponents`]): a different
     /// commitment of the same model file, for proofs that do not repeat the quantization of the weights.
     pub fn new_quantized(model: &ModelFile) -> Result<Self, ProveError> {
+        let model = model.completed().map_err(ProveError::Witness)?;
         let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
         let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
         Self::from_floats_quantized(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits)
@@ -476,7 +478,7 @@ fn mix_statement(channel: &mut Blake2sChannel, specs: &[LayerSpec], output: &[f3
     words.extend([POW_BITS, LOG_LAST_LAYER_DEGREE_BOUND, LOG_BLOWUP_FACTOR, N_QUERIES as u32, FOLD_STEP]);
     words.push(specs.len() as u32);
     for s in specs {
-        words.extend([s.m as u32, s.k as u32, s.n as u32, s.act.id(), s.act.slope().to_bits(), s.ko as u32, s.kw as u32, s.kx as u32]);
+        words.extend([s.m as u32, s.k as u32, s.n as u32, s.act.id(), s.act.param_bits(), s.ko as u32, s.kw as u32, s.kx as u32]);
     }
     // (a statement without a bias or a skip connection has the transcript it always had)
     if specs.iter().any(|s| s.bias || s.skip_from.is_some()) {
@@ -978,6 +980,10 @@ mod tests {
                     Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
                     Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
                     Activation::Relu6 => v.clamp(0.0, 6.0),
+                    Activation::Sqrt => v.max(0.0).sqrt(),
+                    Activation::Rsqrt => if *v > 0.0 { 1.0 / v.sqrt() } else { 0.0 },
+                    Activation::Exp => v.exp(),
+                    Activation::Pow(p) => v.powi(p as i32),
                     Activation::Softmax => *v, // row-wise: below
                 }
             });
@@ -1177,8 +1183,10 @@ mod tests {
         for act in TABLE_ACTIVATIONS {
             let zero_x = NetworkWitness::simulate_with(2, &[2, 3, 2], &[act, act], &[0.0; 4], &[vec![0.5, 0.25, 0.125, 1.0, -1.0, 0.75], vec![0.5; 6]], Dtype::F32).unwrap();
             assert_eq!(zero_x.specs[0].ko, 127);
-            let t0 = act.apply(0, 0).unwrap();
+            // (at the exponent of the layer: exp and 1 / sqrt give 0 a value that depends on it)
+            let t0 = act.apply(spec::exponents(&zero_x.specs)[0].0, 0).unwrap();
             assert!(zero_x.out[0].iter().all(|&v| v == t0));
+            assert_eq!(t0 == 0, act.keeps_zero(), "{act:?}");
             check(&zero_x);
             let zero_w = NetworkWitness::simulate_with(2, &[2, 2], &[act], &[0.5, 1.5, -2.0, 0.25], &[vec![0.0; 4]], Dtype::F32).unwrap();
             check(&zero_w);
@@ -1235,7 +1243,7 @@ mod tests {
                 recompute_from(&mut forged, 1);
                 refuse(&forged, &public);
             } else {
-                assert!(matches!(act, Activation::LeakyRelu(_)), "{act:?}: the tables of two exponents should differ");
+                assert!(matches!(act, Activation::LeakyRelu(_) | Activation::Pow(_)), "{act:?}: the tables of two exponents should differ");
             }
             // the activation skipped
             let mut forged = original.clone();

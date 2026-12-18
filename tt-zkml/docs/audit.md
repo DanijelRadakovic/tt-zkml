@@ -1996,8 +1996,8 @@ from `relu6_level` in C++ (`common/activation.hpp`) and in Rust (`air/act.rs`), 
 * **A limit of the device changed**: the word of a layer for the compute kernels had 3 bits for the activation, all eight
   values taken. It has 4 now, taken from the output tiles of a layer: at most 2047 tiles (65,504 output features) on the device,
   4095 before (`network_layout.hpp`, `layer_arg`; the plan refuses a wider layer).
-* A model with convolutions on the device: ReLU6 runs layer by layer (the host requantizes the accumulators of a layer there,
-  and applies the table); the one-program path has ReLU and none only, as before.
+* A model with convolutions on the device: at first ReLU6 ran layer by layer there (the host applied the table); since section
+  40 the one program applies it, as every activation.
 
 **Tests.** C++: `ActivationTables.Relu6` (every entry of both widths against the definition in long double); the device tests
 that go over the table activations now have it (one layer, between layers, mixed, over the exponents, zeros, 10 bits): the
@@ -2008,3 +2008,119 @@ ReLU6: the card's trace is the CPU's, proven and verified).
 
 **Not done.** A depthwise 3 x 3 convolution with a stride on the device (the other half of a MobileNet block) has not been
 run; the scaler rule above.
+
+## 38. Names of the layers, and the weights of an average pooling
+
+2026-12-19.
+
+* `Layer::conv`, `Layer::max_pool2`, `Layer::pool2` are `Layer::conv2d`, `Layer::max_pool2d`, `Layer::avg_pool2d` (the names
+  of PyTorch; the 2 of the old names of the poolings was their window, which is still 2 x 2 with the stride 2 and nothing
+  else). The format of a model and of a commitment is the geometry of a layer, not these names: nothing changed there.
+* **The weights of an average pooling are filled in** (`device::complete_weights`, `ModelFile::completed`). An average pooling
+  is `Layer::is_avg_pool2d`: the depthwise convolution 2 x 2 with the stride 2, without padding, activation, bias or skip
+  connection. Its tensor in a model may be empty, which stands for the weights 1/4; given, they must be 1/4. Where a model
+  enters (the execution on the CPU, the witness of a trace, both commitments, the parameters loaded on the device) the tensor is
+  completed first, so the commitment of a model is the same with and without them. **A restriction that is new**: a layer of
+  exactly this shape with other weights is refused (before, it ran and was called a pooling); with an activation or a bias it
+  is an ordinary depthwise convolution with weights of its own.
+* **Found on the way: a model directory with a max pooling could not be read.** `load_model` expected `in * out` values in the
+  file of every layer, and a max pooling has none (`save_model` wrote an empty file, which was then refused). A pooling has
+  no file of weights now (`"weights"` is left out of its entry), and the expected size is that of the layer.
+
+Tests: `cnn.rs`, `the_weights_of_an_average_pooling_are_filled_in` (the same execution, commitments and proof with the tensor
+left out; other weights refused wherever a model enters; a layer with a bias keeps its weights; a model directory with an
+average and with a max pooling written and read back, without a file for the poolings); `cnn_device.rs`, LeNet-5 with the
+weights of its poolings left out, on the card in both ways of running it.
+
+## 39. sqrt, rsqrt, exp and integer powers as activations
+
+2026-12-19. No independent review.
+
+**What they are.** Four more table activations on the requantized value `r` of a layer at its exponent `e` (`x = r * 2^-e`), with
+the numbers 9 to 12: `Sqrt`, `Rsqrt`, `Exp`, `Pow(p)` (`"sqrt"`, `"rsqrt"`, `"exp"`, `{"pow": p}`). New against the other
+tables: the exponent of the output is a function of `e` (`Activation::output_exponent_bits`), the largest one at which the
+largest result fits; `b` is the bits of the activations, `Q = 2^b - 1`.
+
+| activation | entry of `r` | exponent of the output | tables |
+|---|---|---|---|
+| sqrt | `RNE(sqrt(r * 2^(b-1-i)))` for `r > 0`, 0 otherwise | `floor((e + b - 1) / 2)` | 2 (`i`: the parity of `e + b - 1`) |
+| rsqrt | `RNE(sqrt(2^(2b-1-i) / r))` for `r > 0`; `Q` for 0; 0 for `r < 0` | `floor((2b - 1 - e) / 2)` | 2 (`i`: the parity of `2b - 1 - e`) |
+| exp | `RNE(exp(r * 2^-e) * 2^e')` | `e' = floor(log2(Q / exp(Q * 2^-e)))` | one per exponent of -3 ..= 15 (10 bits: 21), generated with `e'` |
+| power `p` in 2 ..= 5 | `RNE(r^p / 2^((p-1) b))`, with the sign of `r^p` | `p e - (p - 1) b` | 1 |
+
+sqrt, rsqrt and the powers are exact integer arithmetic (`act::round_sqrt`: the integer root and one comparison, which decides
+the half step and the tie); exp comes from the generator (`bin/gen-act-tables`, 1400 bits, no entry within 1e-60 of a tie, the
+floor of `e'` not within 1e-60 of an integer; above the range neither the table nor `e'` changes, checked up to 89 / 39).
+
+**Decisions.**
+
+* Values the functions do not have: sqrt and rsqrt of a negative value are 0; rsqrt of 0 is the largest value.
+* `exp` below the range of its tables (`e < -3`): the table and the exponent of `e = -3`. There its results are 0 for all but
+  the largest value, and its exponent, -1459, is far outside what a later layer or the float output can have (-121 ..= 126),
+  so such a run is refused wherever it ends. The same holds for exponents below about 3: exp is for values below about 10.
+* `keeps_zero`: an all-zero layer has an all-zero output for sqrt and the powers, not for exp (1) and rsqrt (the largest
+  value); the three places that knew this of sigmoid and softmax ask the activation now.
+* The parameter of an activation in the transcript and in the model id is `param_bits`: the bits of the slope of a leaky ReLU
+  as before, the exponent of a power. A power has one table component per exponent `p` (id 4096 + p).
+* The device: see section 40 (at first the host applied these four tables, between calls of the device for the layers; since
+  2026-12-19 the kernels do, in both programs).
+* In the circuit nothing is new: the `Act` lookup; the chain of exponents takes the exponent of the output from the activation.
+
+**Tests.** `act.rs` `sqrt_rsqrt_exp_and_pow_are_their_definitions`: EVERY entry of every table of both widths, in units of
+`2^-e_out`, is within half a unit of the function of `r * 2^-e` (sqrt, rsqrt and powers for `e` in -9 ..= 24; exp for the
+exponents of its tables); the largest entry is in the upper half of the range (the exponent is the largest that fits); entries
+by hand; ties of the root; the checksum of the generated tables. The generic tests of the table activations in the library
+(`proof.rs`: honest proofs, an output that is not the table entry, the table of another exponent, the activation skipped,
+all-zero layers; `witness.rs`) run for the four and two powers. `cnn_device.rs`: a fully connected model and a model with a
+convolution with each of sqrt, rsqrt, exp, x^2 and x^3 on the card: the trace is the CPU's, proven and verified.
+
+**Not done.** A power that is not an integer, or with a tensor as its exponent (the binary POW of TFLite); the tables of exp are
+generated once, by the Rust generator, for the crate and for the device (no second, independent generator as the other
+generated tables have in C++).
+
+## 40. Every activation in the programs of the device; no execution layer by layer
+
+2026-12-19. No independent review.
+
+**What changed.** A model with convolutions ran as one program of the device only with ReLU or no activation, in f32, with
+its max poolings behind a ReLU; everything else ran layer by layer (`device_cnn.rs`: a call of the device per layer, the host
+requantizing, activating, pooling and building the windows in between). sqrt, rsqrt, exp and the powers ran that way even in a
+fully connected model. Now the two programs of the device run every activation, and the layer-by-layer path is removed.
+
+* **The kernels' rule for the exponent of an output** (`act_lut.hpp`, `select`; `network_layout.hpp`,
+  `activation_output_exponent`, `activation_table_index`). The pack RISC-V follows the exponent of every layer. It knew two
+  rules, "the same" and "the bits of the activations"; it takes the number of the layer's activation now and has the rules of
+  section 39 (a table of 19, or 25, exponents for exp, tied to the generated ones by static assertions). sqrt and rsqrt choose
+  one of two tables by a parity. The powers have a number each on the device (12 to 15 for the exponents 2 to 5), so the
+  exponent of a power is 2 to 5 everywhere (it was 2 to 8 for a day, in the prover only).
+* **The program of a fully connected model** (`execute_network`): the tables of the four in the bank (computed in C++ as in
+  Rust; the tables of exp from the same generated numbers, `activation_tables_exp.hpp`), 7 and 10 bits.
+* **The one program of a model with convolutions** (`execute_conv_network`, `ConvModel`): the bank of tables as a resident
+  buffer of every core (`c_lut`); after the requantization of a block the three RISC-Vs replace its bytes by their table
+  entries, as in the other program; the activation of a layer is in a word of its arguments. The last layer's activation,
+  and a softmax (which can only be there), is applied by the host, which computes the output of the network from the
+  accumulators anyway. A max pooling compares sign-magnitude bytes with their sign (`conv_writer.cpp`, `max4`): it can follow
+  any layer that is not a pooling. A bf16 model: its floats are rounded to bf16 on the host, where this program quantizes the
+  weights and the input.
+* **Removed**: `device_cnn.rs`, the switch `ZKML_CNN_ONE_PROGRAM`, the fall-back of a batch that did not fit. What the one
+  program does not take is an error of the model or of the call now (`ConvUnsupported`): 10-bit activations with a
+  convolution; a pooling as the first or the last layer, or behind a pooling or a branch; a depthwise convolution as the first
+  layer; a window of more than 255 positions; a softmax that is not on the last layer; a layer whose weights, or the input,
+  are all zero; sizes beyond the arguments of the kernels or the memory of a core (the messages name them).
+  A fully connected model too wide for its own program still goes to the one program, now with any activation and in bf16.
+
+**Tests.** C++ (`test_execute_network.cpp`): sqrt, rsqrt, x^2, x^3, x^5 in the tests that go over the table activations (one
+layer, between layers, zeros, mixed, 10 bits), `ExpActivation` (small values; one layer, between layers, 10 bits): the card's
+bytes are the reference's, which uses the same two functions for the index of a table and the exponent of an output.
+Rust (`cnn_device.rs`, every case the card's trace against the CPU execution, proven and verified): a fully connected model
+and a model with a convolution with each of sqrt, rsqrt, exp, x^2, x^3; six-layer networks of convolutions with a skip
+connection and a max pooling with each of sigmoid, tanh, swish, gelu, leaky ReLU, ReLU6, x^3 and a softmax on the last layer
+(the pooling behind tanh, swish, gelu, the leaky ReLU has negative values), in f32 and bf16; the VGG, LeNet and ResNet shapes
+as before; what is refused. 45 cases.
+
+**Found on the way.** The table count of the new activations for 10 bits was that of an activation with a table per exponent
+(`tables_of_wide`), and the host built 25 tables of a square root with an index that is a shift amount: the test of the
+10-bit tables did not return. Fixed, and a table of an index it does not have throws.
+
+**Not done.** 10-bit activations in the one program of the convolutions. The one program's own limits above are errors now;
+none of them was lifted here except the pooling behind a ReLU, the float type and the activations.

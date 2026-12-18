@@ -15,7 +15,9 @@
 #include <ttnn/types.hpp>
 
 #include "device/operations/conv_network_execution/device/conv_layout.hpp"
+#include "common/activation.hpp"
 #include "device/operations/conv_network_execution/execute_conv_network.hpp"
+#include "device/operations/network_execution/activation_bank.hpp"
 #include "device/operations/network_execution/device/network_layout.hpp"
 
 namespace zkml {
@@ -39,6 +41,17 @@ uint32_t bits_of(float f) {
     std::memcpy(&v, &f, sizeof v);
     return v;
 }
+
+// A float as a bf16 device has it: rounded to the 16 upper bits, half to even (the model and the input of a bf16 model).
+float round_bf16(float v) {
+    const uint32_t b = bits_of(v);
+    const uint32_t r = (b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u;
+    float out;
+    std::memcpy(&out, &r, sizeof out);
+    return out;
+}
+
+zkml::prim::Activation to_prim(Activation a) { return static_cast<zkml::prim::Activation>(static_cast<uint32_t>(a)); }
 
 uint32_t sign_magnitude(int32_t v) { return v < 0 ? 0x80000000u | static_cast<uint32_t>(-static_cast<int64_t>(v)) : static_cast<uint32_t>(v); }
 
@@ -77,6 +90,8 @@ struct ConvModel::Stage {
     uint32_t kh = 1, kw = 1, stride = 1, pad = 0;
     uint32_t oh = 1, ow = 1, n = 0;          // its output map
     bool relu = false, pool_after = false, depthwise = false;
+    Activation activation = Activation::None;  // of the layer; `relu`: it is the ReLU (exact, on the accumulators)
+    float slope = 0.0f;
     uint32_t k_tiles = 0;                    // tile columns of its input on the device
     uint32_t nt = 1;                         // tile columns of a core
     int32_t kexp = 0;                        // the exponent of the scaler of its weights
@@ -95,9 +110,8 @@ struct ConvModel::Plan {
 ConvModel::~ConvModel() = default;
 
 ConvModel::ConvModel(Device& device, std::vector<ConvLayerSpec> layers, DataType dtype) : mesh_(device.mesh()), layers_(std::move(layers)) {
-    if (dtype != DataType::Float32) {
-        throw ConvUnsupported("a model with convolutions runs as one program in f32 only");
-    }
+    // (a bf16 model: its floats are rounded to bf16 on the host, where the weights and the input are quantized anyway)
+    bf16_ = dtype != DataType::Float32;
     if (layers_.empty() || layers_.size() > net::max_layers || layers_.size() > 250) {
         throw ConvUnsupported("1 to 250 layers");
     }
@@ -114,8 +128,8 @@ ConvModel::ConvModel(Device& device, std::vector<ConvLayerSpec> layers, DataType
         const std::array<uint32_t, 3> in = src < 0 ? std::array<uint32_t, 3>{s.h, s.w, s.c} : dims_[src];
         if (s.kind == Kind::MaxPool) {
             // (the writer of a core pools the output of the layer of the device in front, values without a sign)
-            if (l == 0 || s.input_from != no_skip || l + 1 == layers_.size() || layers_[l - 1].kind == Kind::MaxPool || !layers_[l - 1].relu) {
-                throw ConvUnsupported("a max pooling follows a ReLU layer and is followed by a layer");
+            if (l == 0 || s.input_from != no_skip || l + 1 == layers_.size() || layers_[l - 1].kind == Kind::MaxPool) {
+                throw ConvUnsupported("a max pooling follows a layer that is not a pooling and is followed by a layer");
             }
             if (s.h != in[0] || s.w != in[1] || s.c != in[2] || s.h < 2 || s.w < 2 || s.skip_from != no_skip) {
                 bad("a max pooling of the map the layer in front gives");
@@ -128,7 +142,18 @@ ConvModel::ConvModel(Device& device, std::vector<ConvLayerSpec> layers, DataType
         Stage st;
         st.layer = l;
         st.src = src;
-        st.relu = s.relu;
+        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::Pow5)) {
+            bad("unknown activation");
+        }
+        if (s.activation == Activation::LeakyReLU && !zkml::activation::valid_slope(s.leaky_slope)) {
+            bad("the slope of a leaky ReLU must be in [0, 1]");
+        }
+        if (s.activation == Activation::Softmax && (l + 1 != layers_.size() || s.out_features > zkml::activation::softmax_max_features)) {
+            throw ConvUnsupported("a softmax is the activation of the last layer, of at most 1024 features");
+        }
+        st.activation = s.activation;
+        st.slope = s.leaky_slope;
+        st.relu = s.activation == Activation::ReLU;
         st.n = s.out_features;
         if (s.kind == Kind::Conv) {
             st.h = s.h, st.w = s.w, st.c = s.c, st.kh = s.kh, st.kw = s.kw, st.stride = s.stride, st.pad = s.pad;
@@ -170,6 +195,21 @@ ConvModel::ConvModel(Device& device, std::vector<ConvLayerSpec> layers, DataType
         cores_ = std::max(cores_, tiles(st.n));
         stages_.push_back(std::move(st));
     }
+    // The tables of the table activations, as execute_network has them (activation_bank.hpp), for the layers the cores activate:
+    // every one but the last, whose output the host computes from its accumulators.
+    {
+        std::vector<zkml::prim::Activation> acts;
+        std::vector<float> slopes;
+        for (uint32_t d = 0; d < stages_.size(); d++) {
+            acts.push_back(d + 1 == stages_.size() ? zkml::prim::Activation::None : to_prim(stages_[d].activation));
+            slopes.push_back(stages_[d].slope);
+        }
+        lut_tiles_ = zkml::prim::LutLayout::make(acts).tiles();
+        if (lut_tiles_ != 0) {
+            lut_ = std::make_shared<ttnn::Tensor>(ttnn::Tensor::from_vector(
+                zkml::prim::activation_bank_values(acts, slopes), tile_spec(lut_tiles_ * 32, 32, tt::tt_metal::DataType::UINT8), mesh_.get()));
+        }
+    }
     const auto grid = mesh_->compute_with_storage_grid_size();
     cores_ = std::min<uint32_t>({cores_, cv::max_cores, static_cast<uint32_t>(grid.x * grid.y)});
     for (auto& st : stages_) {
@@ -180,7 +220,20 @@ ConvModel::ConvModel(Device& device, std::vector<ConvLayerSpec> layers, DataType
     }
 }
 
-void ConvModel::load_parameters(const std::vector<std::vector<float>>& weights, const std::vector<std::vector<float>>& biases) {
+void ConvModel::load_parameters(const std::vector<std::vector<float>>& given_weights, const std::vector<std::vector<float>>& given_biases) {
+    // (a bf16 model: the floats as a bf16 device has them)
+    std::vector<std::vector<float>> rounded_weights, rounded_biases;
+    if (bf16_) {
+        rounded_weights = given_weights;
+        rounded_biases = given_biases;
+        for (auto* tensors : {&rounded_weights, &rounded_biases}) {
+            for (auto& t : *tensors) {
+                std::transform(t.begin(), t.end(), t.begin(), round_bf16);
+            }
+        }
+    }
+    const auto& weights = bf16_ ? rounded_weights : given_weights;
+    const auto& biases = bf16_ ? rounded_biases : given_biases;
     if (weights.size() != layers_.size() || (!biases.empty() && biases.size() != layers_.size())) {
         throw std::invalid_argument("load_parameters: a weight tensor (and a bias, or none at all) per layer");
     }
@@ -415,6 +468,7 @@ const ConvModel::Plan& ConvModel::plan(uint32_t images) {
         size[Op::layers] = L;
         size[Op::g_tiles] = static_cast<uint32_t>(bank.size());
         size[Op::acc_tiles] = acc_tiles;
+        size[Op::lut_tiles] = lut_tiles_;
         uint32_t worst = 0;
         uint64_t worst_load = 0;
         for (uint32_t d = 0; d < L; d++) {
@@ -510,7 +564,9 @@ const ConvModel::Plan& ConvModel::plan(uint32_t images) {
         a.compute_args.insert(
             a.compute_args.end(),
             {cv::layer_word(ga.mt, st.k_tiles, st.nt, st.relu), static_cast<uint32_t>(st.kexp), piece, cv::window_word(ga.taps, ga.ct),
-             cv::scale_word(st.src < 0 ? 0 : scale_[st.src], st.skip < 0 ? 0 : 1 + scale_[st.skip]), real});
+             cv::scale_word(st.src < 0 ? 0 : scale_[st.src], st.skip < 0 ? 0 : 1 + scale_[st.skip]),
+             // (the activation the cores apply: none for the last layer, whose output the host computes)
+             cv::real_word(real, d + 1 == L ? 0u : static_cast<uint32_t>(st.activation))});
         const uint32_t out = st.layer + 1 < layers_.size() ? store_first[st.layer] : 0;
         const uint32_t pool = st.pool_after ? st.layer + 1 : 0;
         a.writer_args.insert(
@@ -542,7 +598,13 @@ const ConvModel::Plan& ConvModel::plan(uint32_t images) {
     return *plans_.emplace(images, std::move(p)).first->second;
 }
 
-Trace ConvModel::forward(const std::vector<float>& x, uint32_t images) {
+Trace ConvModel::forward(const std::vector<float>& given_x, uint32_t images) {
+    std::vector<float> rounded_x;
+    if (bf16_) {
+        rounded_x.resize(given_x.size());
+        std::transform(given_x.begin(), given_x.end(), rounded_x.begin(), round_bf16);
+    }
+    const std::vector<float>& x = bf16_ ? rounded_x : given_x;
     if (stages_.front().weights.storage_type() != ttnn::StorageType::DEVICE) {
         throw std::logic_error("forward: call load_parameters first");
     }
@@ -605,7 +667,7 @@ Trace ConvModel::forward(const std::vector<float>& x, uint32_t images) {
     }
     auto attributes = p.attributes;
     attributes.input_exponent = kx;
-    const auto result = zkml::prim::execute_conv_network(attributes, tx, p.store, p.g, p.tables, weights, biases);
+    const auto result = zkml::prim::execute_conv_network(attributes, tx, p.store, p.g, p.tables, weights, biases, lut_tiles_ != 0 ? *lut_ : p.g);
     const std::vector<float> scalers = result.scalers.to_vector<float>();
     // The accumulators as the device has them: tiles of four faces of 16 x 16 words (the rows 0..15 of the columns 0..15, of the
     // columns 16..31, then the rows 16..31 of the same). One read into a buffer this thread keeps, and from there straight into
@@ -653,7 +715,7 @@ Trace ConvModel::forward(const std::vector<float>& x, uint32_t images) {
         t.widths.push_back(s.out_features);
         if (s.kind == Kind::MaxPool) {
             // the pooling of the host, from the output of the layer in front (what the cores did before they sent it on): in the
-            // trace its output is where a layer has its accumulators. (Behind a ReLU: no negative values.)
+            // trace its output is where a layer has its accumulators.
             const uint32_t c = s.c, ph = s.h / 2, pw = s.w / 2;
             std::vector<uint32_t> pooled;
             pooled.reserve(static_cast<size_t>(images) * ph * pw * c);
@@ -720,9 +782,27 @@ Trace ConvModel::forward(const std::vector<float>& x, uint32_t images) {
                 const uint32_t q = sh != 0 ? (mag + round + ((mag >> sh) & 1)) >> sh : mag << up;
                 out[i] = (v >> 31) != 0 ? (relu ? 0 : -static_cast<int32_t>(q)) : static_cast<int32_t>(q);
             }
+            // the activation of the layer on its requantized values, as the cores apply it: the table of the exponent, or the
+            // softmax of every row
+            const int32_t e_r = static_cast<int32_t>(std::clamp<int64_t>(e_acc + ko, -100000, 100000));
+            if (st.activation == Activation::Softmax) {
+                for (uint32_t r = 0; r < rows; r++) {
+                    const auto o = zkml::activation::softmax_row(&out[static_cast<size_t>(r) * n], n, zkml::activation::softmax_exponent_index(e_r));
+                    std::copy(o.begin(), o.end(), out.begin() + static_cast<size_t>(r) * n);
+                }
+            } else if (const auto lut = zkml::prim::lut_of(to_prim(st.activation))) {
+                const uint32_t code = static_cast<uint32_t>(st.activation);
+                const uint32_t index = net::activation_table_index(code, e_r, zkml::activation::tables_of(*lut), zkml::activation_tables::E_MIN, false);
+                const float param = *lut == zkml::activation::Lut::Pow ? static_cast<float>(zkml::prim::power_of(to_prim(st.activation))) : st.slope;
+                const auto table = zkml::activation::table(*lut, index, param);
+                for (auto& v : out) {
+                    v = table[v + 127];
+                }
+            }
         }
         t.acc.push_back(std::move(a));
-        e = e_acc + ko;
+        // the exponent of the output: of the requantized values, or what the activation makes of it
+        e = net::activation_output_exponent(static_cast<uint32_t>(st.activation), static_cast<int32_t>(std::clamp<int64_t>(e_acc + ko, -100000, 100000)), false);
         scale_e.push_back(e);
         d++;
     }

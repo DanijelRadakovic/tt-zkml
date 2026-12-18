@@ -52,6 +52,7 @@ constexpr uint32_t CAP_ACT = get_compile_time_arg_val(4);
 constexpr uint32_t CAP_BF = get_compile_time_arg_val(5);
 constexpr uint32_t CAP_SKIP = get_compile_time_arg_val(6);
 constexpr uint32_t CAP_BIAS = CAP_BF;
+constexpr uint32_t LUT_TILES = get_compile_time_arg_val(8);  // the tables of the table activations (0: none)
 constexpr uint32_t MAX_SCALES = 256;  // the host takes at most 250 layers (the data of a RISC-V is 1.7 KB)
 
 #ifdef TRISC_PACK
@@ -213,14 +214,20 @@ ALWI void requant_piece(uint32_t tiles) {
             pack_tile(i, cv::c_own);
         }
         tile_regs_release();
+        // a table activation: every byte of the block is replaced by its table entry, a third of the block on each of the three
+        // RISC-Vs (act_lut.hpp, as in the requantization of execute_network); nothing without a table
+        PACK((zkml::act::apply(cv::c_own, n)));
+        UNPACK((zkml::act::apply_peer(n, 1)));
+        MATH((zkml::act::apply_peer(n, 2)));
         out.push_back(cv::requant_block);
         in.pop_front(cv::requant_block);
     }
 }
 
-ALWI void run_layer(uint32_t l, uint32_t args, bool last, uint32_t col) {
+ALWI void run_layer(uint32_t l, uint32_t args, bool last, uint32_t col, uint32_t lut_base) {
     const uint32_t word = get_arg_val<uint32_t>(args), piece = get_arg_val<uint32_t>(args + 2), window = get_arg_val<uint32_t>(args + 3);
-    const uint32_t scales = get_arg_val<uint32_t>(args + 4), real = get_arg_val<uint32_t>(args + 5);
+    const uint32_t scales = get_arg_val<uint32_t>(args + 4), real = cv::real_tiles(get_arg_val<uint32_t>(args + 5));
+    const uint32_t activation = cv::real_activation(get_arg_val<uint32_t>(args + 5));
     const uint32_t mt = cv::layer_mt(word), Kt = cv::layer_kt(word), nt = cv::layer_nt(word);
     const bool relu = cv::layer_relu(word);
     const uint32_t bm = cv::piece_bm(piece), nc = cv::piece_nc(piece), S = cv::piece_s(piece);
@@ -288,10 +295,16 @@ ALWI void run_layer(uint32_t l, uint32_t args, bool last, uint32_t col) {
         DeviceZoneScopedN("REQUANT");
         load_global_scaler();
         PACK(({
-            zkml::act::select(net::no_lut, 0, false, false, 0, net::no_lut, net::lut_bytes_of(false), true);
+            // the table of the layer's activation at the exponent of its requantized values, and the exponent of its output
+            zkml::act::select(
+                lut_base, net::activation_tables_of(activation), activation, false, net::lut_e_min, net::no_lut, net::lut_bytes_of(false),
+                net::activation_keeps_zero(activation));
             scale_of[1 + l] = static_cast<int16_t>(zkml::act::state.e);
         }));
         if (!last) {
+            PACK((zkml::act::apply_begin()));  // the table (or none) to the other two RISC-Vs
+            UNPACK((zkml::act::apply_peer_begin()));
+            MATH((zkml::act::apply_peer_begin()));
             reconfig_data_format_srca(cv::c_accr);
             MATH((zkml::sfpu::requant_init<true>()));  // (the constants of the ReLU and of the plain requantizer are the same)
             copy_init(cv::c_accr);
@@ -318,14 +331,18 @@ void kernel_main() {
     const uint32_t col = get_arg_val<uint32_t>(1);
     zkml::hw_startup(cv::c_prev, cv::c_own);
     PACK(({
-        zkml::act::begin(0, 0);
+        zkml::act::begin(cv::c_lut, LUT_TILES);
         scale_of[0] = static_cast<int16_t>(static_cast<int32_t>(get_arg_val<uint32_t>(2)));
     }));
     CircularBuffer(cv::c_one).wait_front(1);
     if constexpr (G_TILES != 0) {
         CircularBuffer(cv::c_g).wait_front(G_TILES);
     }
+    // (where the tables of a layer are in the bank follows from the activations, as in execute_network: `LutCursor`)
+    net::LutCursor lut_cursor;
+    lut_cursor.reset();
     for (uint32_t l = 0; l < L; l++) {
-        run_layer(l, cv::compute_fixed_args + cv::compute_layer_args * l, l + 1 == L, col);
+        const uint32_t args = cv::compute_fixed_args + cv::compute_layer_args * l;
+        run_layer(l, args, l + 1 == L, col, lut_cursor.next(cv::real_activation(get_arg_val<uint32_t>(args + 5))));
     }
 }

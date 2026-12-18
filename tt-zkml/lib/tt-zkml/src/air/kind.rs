@@ -402,6 +402,8 @@ impl SmCols {
 pub fn act_table_id(act: &Activation, layer: usize) -> u32 {
     match act {
         Activation::LeakyRelu(_) => 16 + layer as u32,
+        // (a table per exponent of the power, shared by its layers; above the ids of the leaky ReLUs, 16 + MAX_LAYERS at most)
+        Activation::Pow(p) => 4096 + p,
         a => a.id(),
     }
 }

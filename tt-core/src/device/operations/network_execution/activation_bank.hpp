@@ -12,8 +12,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -53,9 +55,31 @@ inline std::optional<zkml::activation::Lut> lut_of(Activation a) {
         case Activation::LeakyReLU: return Lut::Leaky;
         case Activation::Softmax: return Lut::Softmax;
         case Activation::ReLU6: return Lut::Relu6;
+        case Activation::Sqrt: return Lut::Sqrt;
+        case Activation::Rsqrt: return Lut::Rsqrt;
+        case Activation::Exp: return Lut::Exp;
+        case Activation::Pow2:
+        case Activation::Pow3:
+        case Activation::Pow4:
+        case Activation::Pow5: return Lut::Pow;
         default: return std::nullopt;
     }
 }
+
+/// The exponent of a power activation (2 .. 5); 0 for the others.
+inline uint32_t power_of(Activation a) {
+    return zkml::network::act_is_pow(static_cast<uint32_t>(a)) ? static_cast<uint32_t>(a) - zkml::network::act_pow_base : 0u;
+}
+static_assert(
+    zkml::network::act_sqrt == static_cast<uint32_t>(Activation::Sqrt) && zkml::network::act_rsqrt == static_cast<uint32_t>(Activation::Rsqrt) &&
+        zkml::network::act_exp == static_cast<uint32_t>(Activation::Exp) && zkml::network::act_pow2 == static_cast<uint32_t>(Activation::Pow2) &&
+        zkml::network::act_pow5 == static_cast<uint32_t>(Activation::Pow5) && zkml::network::lut_e_min == zkml::activation_tables::E_MIN &&
+        zkml::network::lut_e_min == zkml::activation_tables::wide::E_MIN,
+    "the kernels' view of the activations differs from the host's");
+// (the exponents of the outputs of exp that the kernels have are the generated ones)
+static_assert(std::equal(std::begin(zkml::network::exp_e_out_narrow), std::end(zkml::network::exp_e_out_narrow), std::begin(zkml::activation_tables::EXP_E_OUT)));
+static_assert(std::equal(std::begin(zkml::network::exp_e_out_wide), std::end(zkml::network::exp_e_out_wide), std::begin(zkml::activation_tables::wide::EXP_E_OUT)));
+static_assert(sizeof(zkml::network::exp_e_out_narrow) == sizeof(zkml::activation_tables::EXP_E_OUT) && sizeof(zkml::network::exp_e_out_wide) == sizeof(zkml::activation_tables::wide::EXP_E_OUT));
 
 /// Where the tables of every layer are in the bank. It depends on the activations only (not on the slopes), so it is part of the program.
 struct LutLayout {
@@ -73,7 +97,7 @@ struct LutLayout {
     static LutLayout make(const std::vector<Activation>& activations, bool wide = false) {
         LutLayout p;
         p.wide = wide;
-        std::vector<uint32_t> shared(zkml::activation::lut_kinds, zkml::network::no_lut);  // by Lut value
+        std::vector<uint32_t> shared(zkml::network::act_codes, zkml::network::no_lut);  // by the activation, as the kernels do (`LutCursor`)
         for (const Activation a : activations) {
             const auto lut = lut_of(a);
             if (!lut) {
@@ -89,10 +113,10 @@ struct LutLayout {
             uint32_t base = p.tables;
             if (*lut == zkml::activation::Lut::Leaky) {
                 p.tables += n;
-            } else if (shared[static_cast<uint32_t>(*lut)] != zkml::network::no_lut) {
-                base = shared[static_cast<uint32_t>(*lut)];
+            } else if (shared[static_cast<uint32_t>(a)] != zkml::network::no_lut) {
+                base = shared[static_cast<uint32_t>(a)];
             } else {
-                shared[static_cast<uint32_t>(*lut)] = base;
+                shared[static_cast<uint32_t>(a)] = base;
                 p.tables += n;
             }
             p.base.push_back(base);
@@ -136,6 +160,8 @@ inline std::vector<uint8_t> activation_bank_values(const std::vector<Activation>
                     throw std::invalid_argument("execute_network: a leaky ReLU layer needs its slope");
                 }
                 slope = slopes[l];
+            } else if (*lut == zkml::activation::Lut::Pow) {
+                slope = static_cast<float>(power_of(activations[l]));  // (the parameter of the table: the exponent of the power)
             }
             for (uint32_t e = 0; e < layout.count[l]; e++) {
                 if (*lut == zkml::activation::Lut::Softmax) {
@@ -184,6 +210,8 @@ inline std::vector<uint8_t> activation_bank_values(const std::vector<Activation>
                 throw std::invalid_argument("execute_network: a leaky ReLU layer needs its slope");
             }
             slope = slopes[l];
+        } else if (*lut == zkml::activation::Lut::Pow) {
+            slope = static_cast<float>(power_of(activations[l]));
         }
         for (uint32_t e = 0; e < layout.count[l]; e++) {
             put(layout.base[l] + e, zkml::activation::sign_magnitude_table(zkml::activation::table(*lut, e, slope)));

@@ -27,7 +27,7 @@ named), `--skip layer:source,...` (the output of layer `source`, or -1 for the i
 its activation; the source is an earlier layer with as many features as the layer has outputs), `--activation-bits 7|10`.
 
 Model format: a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`;
-activations: `"none"`, `"relu"`, `"relu6"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`; `tt-zkml example --activation ...` writes them; a layer may also have `"bias": "b0.f32"` and `"skip_from": 0`, and the model
+activations: `"none"`, `"relu"`, `"relu6"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`, `"sqrt"`, `"rsqrt"`, `"exp"`, `{"pow": 2}`; `tt-zkml example --activation ...` writes them; a layer may also have `"bias": "b0.f32"` and `"skip_from": 0`, and the model
 `"activation_bits": 10` next to `"dtype"`) and the
 weights as little-endian f32, `[in, out]` row-major (a bias: `out` values). Input: little-endian f32, `[batch, in]` row-major. The trace directory has `output.u8` (`output.u16` with 10-bit activations: sign-magnitude 16-bit values),
 `acc_<layer>.u32` (little-endian raw sign-magnitude int32 bits) and `trace.json` (scalers and file names).

@@ -105,7 +105,21 @@ pub enum Activation {
     /// `min(max(x, 0), 6)`: a table on the requantized value like the others, `T[r] = 0` for `r <= 0`, else `min(r, RNE(6 * 2^e))`
     /// at the exponent `e` of the layer ([`super::act::relu6_level`]); the output keeps the exponent.
     Relu6,
+    /// `sqrt(x)`, 0 for a negative `x`. A table like the others ([`super::act`]); the exponent of its output is half that of
+    /// its input: `floor((e + bits - 1) / 2)`.
+    Sqrt,
+    /// `1 / sqrt(x)`: the largest value for `x = 0`, 0 for a negative `x`. The exponent of its output is
+    /// `floor((2 bits - 1 - e) / 2)`.
+    Rsqrt,
+    /// `exp(x)`. The exponent of its output is the largest one at which `exp` of the largest value of the layer fits
+    /// (`floor(log2(Q / exp(Q * 2^-e)))`: generated with the table of every exponent).
+    Exp,
+    /// `x^p` for the integer `p` in `2 ..= 5`: `RNE(r^p / 2^((p - 1) bits))`, at the exponent `p e - (p - 1) bits`.
+    Pow(u32),
 }
+
+/// The exponents of [`Activation::Pow`].
+pub const POW_RANGE: std::ops::RangeInclusive<u32> = 2..=5;
 
 /// The largest number of output features of a softmax layer: the sum of a row, at most `1024 * 4096 = 2^22`, keeps every product of the division
 /// constraint below the modulus.
@@ -127,7 +141,7 @@ const _: () = {
 /// Two activations are the same if they are the same function bit for bit (the slope is compared by its bits).
 impl PartialEq for Activation {
     fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id() && self.slope().to_bits() == other.slope().to_bits()
+        self.id() == other.id() && self.param_bits() == other.param_bits()
     }
 }
 impl Eq for Activation {}
@@ -152,6 +166,19 @@ impl Activation {
             Activation::LeakyRelu(_) => 6,
             Activation::Softmax => 7,
             Activation::Relu6 => 8,
+            Activation::Sqrt => 9,
+            Activation::Rsqrt => 10,
+            Activation::Exp => 11,
+            Activation::Pow(_) => 12,
+        }
+    }
+
+    /// The number of the activation for the device (the C ABI, `ttzk_activation`): [`Activation::id`], except that there
+    /// every power has a number of its own (12 ..= 15 for the exponents 2 ..= 5).
+    pub fn abi_id(&self) -> u32 {
+        match self {
+            Activation::Pow(p) => 10 + p,
+            other => other.id(),
         }
     }
 
@@ -160,8 +187,24 @@ impl Activation {
         if let Activation::LeakyRelu(s) = self { *s } else { 0.0 }
     }
 
+    /// The parameter of the activation as it is in the transcript and in the model id: the bits of the slope of a leaky ReLU,
+    /// the exponent of a power, 0 for the others.
+    pub fn param_bits(&self) -> u32 {
+        match self {
+            Activation::Pow(p) => *p,
+            other => other.slope().to_bits(),
+        }
+    }
+
+    /// Whether the activation gives 0 for 0: then a layer whose accumulators are all zero has an all-zero output tensor.
+    /// (Not a sigmoid or a softmax, whose result for 0 is a half or a share; nor `exp`, which gives 1, nor `1 / sqrt`.)
+    pub fn keeps_zero(&self) -> bool {
+        !matches!(self, Activation::Sigmoid | Activation::Softmax | Activation::Exp | Activation::Rsqrt)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Activation::Pow(p) if !POW_RANGE.contains(p) => Err(format!("the exponent of a power is in 2 ..= 5, not {p}")),
             // (`-0.0` is refused: it would be a second spelling of the slope 0, with another model id)
             Activation::LeakyRelu(s) if !(*s >= 0.0 && *s <= 1.0) || s.is_sign_negative() => Err(format!("the slope of a leaky ReLU must be in [0, 1], not {s}")),
             _ => Ok(()),
@@ -405,7 +448,7 @@ pub fn source_is_zero(specs: &[LayerSpec], s: i32) -> bool {
     if s < 0 {
         return specs.first().is_some_and(|f| f.kx >= 127);
     }
-    specs.get(s as usize).is_some_and(|t| t.mode() == Mode::Zero && !matches!(t.act, Activation::Sigmoid | Activation::Softmax))
+    specs.get(s as usize).is_some_and(|t| t.mode() == Mode::Zero && t.act.keeps_zero())
 }
 
 /// What [`validate`] cannot check on the shapes alone, because it depends on the exponents of an execution: the shift of every skip
@@ -862,7 +905,7 @@ pub fn exponents(specs: &[LayerSpec]) -> Vec<(i64, i64)> {
         let e = layer_exponent(e_in, s.kw, s.ko, s.bits);
         // an all-zero tensor of activations (zero accumulators, an activation that keeps a zero) has the exponent the next layer
         // gives it (the bits of the activations behind the last layer: it is the output of the network then)
-        let zero = s.ko >= 127 && !matches!(s.act, Activation::Sigmoid | Activation::Softmax);
+        let zero = s.ko >= 127 && s.act.keeps_zero();
         let e_out = if zero { specs.get(l + 1).map_or(s.bits as i64, |n| n.zin as i64) } else { s.act.output_exponent_bits(e, s.bits) };
         all.push((e, e_out));
     }

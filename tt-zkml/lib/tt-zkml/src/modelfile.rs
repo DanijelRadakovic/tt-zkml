@@ -5,7 +5,8 @@
 //! ```text
 //! model/
 //!   model.json     {"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}
-//!                  "activation": "none" (default), "relu", "relu6", "sigmoid", "tanh", "swish", "gelu" or {"leaky_relu": 0.01}
+//!                  "activation": "none" (default), "relu", "relu6", "sigmoid", "tanh", "swish", "gelu", {"leaky_relu": 0.01},
+//!                  "softmax", "sqrt", "rsqrt", "exp" or {"pow": 2}
 //!                  ("relu": true is still read, as "activation": "relu")
 //!                  a layer may also have "bias": "b0.f32" (its bias, `out` values) and "skip_from": 0 (the layer whose output is added
 //!                  before its activation; -1 is the input of the network)
@@ -33,7 +34,9 @@ pub struct LayerEntry {
     pub relu: bool,
     #[serde(default)]
     pub activation: Activation,
-    /// File name of the weights, relative to the model directory.
+    /// File name of the weights, relative to the model directory. Not there for a layer without weights of its own: a max
+    /// pooling, and an average pooling (whose weights are 1/4).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub weights: String,
     /// File name of the bias (`out` values), if the layer has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,16 @@ pub struct ModelFile {
 }
 
 impl ModelFile {
+    /// The model with the weights of its average poolings filled in ([`crate::device::complete_weights`]): itself where they are
+    /// there. What the library computes with; a model may leave those tensors empty.
+    pub fn completed(&self) -> Result<std::borrow::Cow<'_, ModelFile>, String> {
+        use std::borrow::Cow;
+        Ok(match crate::device::complete_weights(&self.layers, &self.weights)? {
+            Cow::Borrowed(_) => Cow::Borrowed(self),
+            Cow::Owned(weights) => Cow::Owned(ModelFile { weights, ..self.clone() }),
+        })
+    }
+
     /// The bias of layer `l`: empty if the layer has none.
     pub fn bias(&self, l: usize) -> &[f32] {
         self.biases.get(l).map_or(&[], |b| b.as_slice())
@@ -131,15 +144,6 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
         if l.in_features == 0 || l.out_features == 0 {
             return Err(format!("layer {i}: a layer needs at least one input and one output feature"));
         }
-        // the weights are a file of the model directory, not a path out of it
-        if l.weights.is_empty() || l.weights.contains(['/', '\\']) || l.weights == ".." {
-            return Err(format!("layer {i}: the weights must be a file name in the model directory, not '{}'", l.weights));
-        }
-        let w = read_f32(&dir.join(&l.weights))?;
-        let want = l.in_features as usize * l.out_features as usize;
-        if w.len() != want {
-            return Err(format!("layer {i}: {} has {} values, expected {} ({} x {})", l.weights, w.len(), want, l.in_features, l.out_features));
-        }
         if l.relu && !matches!(l.activation, Activation::None | Activation::Relu) {
             return Err(format!("layer {i}: \"relu\": true and another activation"));
         }
@@ -158,7 +162,22 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
             }
             None => Vec::new(),
         };
-        layers.push(Layer { in_features: l.in_features, out_features: l.out_features, activation, bias: l.bias.is_some(), skip_from: l.skip_from, geo: l.geometry.unwrap_or_default(), input_from: l.input_from });
+        let layer = Layer { in_features: l.in_features, out_features: l.out_features, activation, bias: l.bias.is_some(), skip_from: l.skip_from, geo: l.geometry.unwrap_or_default(), input_from: l.input_from };
+        // the weights are a file of the model directory, not a path out of it; a pooling needs none (a max pooling has no
+        // weights, those of an average pooling are filled in below)
+        let w = if l.weights.is_empty() && (layer.weights() == 0 || layer.is_avg_pool2d()) {
+            Vec::new()
+        } else {
+            if l.weights.is_empty() || l.weights.contains(['/', '\\']) || l.weights == ".." {
+                return Err(format!("layer {i}: the weights must be a file name in the model directory, not '{}'", l.weights));
+            }
+            let w = read_f32(&dir.join(&l.weights))?;
+            if w.len() != layer.weights() {
+                return Err(format!("layer {i}: {} has {} values, expected {} ({} x {})", l.weights, w.len(), layer.weights(), l.in_features, l.out_features));
+            }
+            w
+        };
+        layers.push(layer);
         weights.push(w);
         biases.push(bias);
     }
@@ -168,6 +187,7 @@ pub fn load_model(dir: &Path) -> Result<ModelFile, String> {
     if m.activation_bits != crate::air::spec::BITS_NARROW && m.activation_bits != crate::air::spec::BITS_WIDE {
         return Err(format!("activation_bits must be 7 or 10, not {}", m.activation_bits));
     }
+    let weights = crate::device::complete_weights(&layers, &weights)?.into_owned();
     Ok(ModelFile { dtype, layers, weights, activation_bits: m.activation_bits, biases })
 }
 
@@ -176,8 +196,11 @@ pub fn save_model(dir: &Path, model: &ModelFile) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut entries = Vec::new();
     for (i, (l, w)) in model.layers.iter().zip(&model.weights).enumerate() {
-        let name = format!("w{i}.f32");
-        write_f32(&dir.join(&name), w)?;
+        // (a pooling has no file of weights)
+        let name = if l.weights() == 0 || l.is_avg_pool2d() { String::new() } else { format!("w{i}.f32") };
+        if !name.is_empty() {
+            write_f32(&dir.join(&name), w)?;
+        }
         let bias = if l.bias {
             let name = format!("b{i}.f32");
             write_f32(&dir.join(&name), model.bias(i))?;

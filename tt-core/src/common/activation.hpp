@@ -14,6 +14,13 @@
 //     LeakyReLU  T[r] = r for r >= 0, -RNE(|r| * slope) otherwise                            keeps e; does not depend on e
 //     ReLU6      T[r] = 0 for r <= 0, min(r, RNE(6 * 2^e)) otherwise                         keeps e (`relu6_level`)
 //
+// Four functions whose output has an exponent that follows from e (b: the bits of the activations, Q = 2^b - 1):
+//
+//     sqrt       T[r] = RNE(sqrt(r * 2^(b-1-i))) for r > 0, 0 otherwise                      floor((e + b - 1) / 2); i its parity
+//     rsqrt      T[r] = RNE(sqrt(2^(2b-1-i) / r)) for r > 0, Q for 0, 0 for r < 0            floor((2b - 1 - e) / 2); i its parity
+//     exp        T[r] = RNE(exp(r * 2^-e) * 2^e')   (generated: activation_tables_exp.hpp)   e' = EXP_E_OUT[e - E_MIN]
+//     x^p        T[r] = RNE(r^p / 2^((p-1) b)) with the sign of r^p, p = 2 .. 5              p e - (p - 1) b
+//
 // The first four depend on e: their tables are generated once with exact arithmetic (activation_tables.hpp, by bin/gen_activation_tables)
 // for e in [E_MIN, E_MAX]; outside that range the tables do not change, so e is clamped. The leaky ReLU is computed here in integers from the bits
 // of the slope, and the ReLU6 from its level at the exponent, for the same exponents as the generated tables. The same numbers are in the Rust crate (the circuit proves `out = T[r]` with them).
@@ -28,6 +35,7 @@
 #include <vector>
 
 #include "common/activation_tables.hpp"
+#include "common/activation_tables_exp.hpp"
 #include "common/activation_tables_wide.hpp"
 
 namespace zkml::activation {
@@ -42,9 +50,9 @@ namespace zkml::activation {
 // 1/256 is 0, so a flat row of more than 256 features is all zeros, and a lone maximum gives 127 (not 128).
 
 /// The table activations, in the order of `activation_tables::TABLES`; `Leaky` has no generated table, `Softmax` its own tables of exp.
-enum class Lut : uint32_t { Sigmoid = 0, Tanh = 1, Swish = 2, Gelu = 3, Leaky = 4, Softmax = 5, Relu6 = 6 };
+enum class Lut : uint32_t { Sigmoid = 0, Tanh = 1, Swish = 2, Gelu = 3, Leaky = 4, Softmax = 5, Relu6 = 6, Sqrt = 7, Rsqrt = 8, Exp = 9, Pow = 10 };
 /// The number of `Lut` values.
-constexpr uint32_t lut_kinds = 7;
+constexpr uint32_t lut_kinds = 11;
 
 /// The largest number of features of a softmax layer: the sum of the row, at most 1024 * 4096 = 2^22, keeps every product of the division (in the
 /// circuit, a field of 31 bits) below the modulus.
@@ -55,8 +63,38 @@ constexpr int32_t fixed_output_exponent = 7;
 constexpr bool has_fixed_exponent(Lut k) { return k == Lut::Sigmoid || k == Lut::Tanh || k == Lut::Softmax; }
 /// Number of tables of an activation: one per exponent, or one.
 constexpr uint32_t tables_of(Lut k) {
-    return k == Lut::Leaky ? 1u : (k == Lut::Softmax ? activation_tables::SOFTMAX_N_E : activation_tables::N_E);
+    return k == Lut::Leaky || k == Lut::Pow ? 1u : k == Lut::Sqrt || k == Lut::Rsqrt ? 2u : (k == Lut::Softmax ? activation_tables::SOFTMAX_N_E : activation_tables::N_E);
 }
+static_assert(sizeof(activation_tables::EXP_TABLES) / sizeof(activation_tables::EXP_TABLES[0]) == activation_tables::N_E, "exp has a table per exponent of the others");
+static_assert(sizeof(activation_tables::wide::EXP_TABLES) / sizeof(activation_tables::wide::EXP_TABLES[0]) == activation_tables::wide::N_E);
+
+/// RNE(sqrt(num / den)), exactly (den > 0): the integer part of the root, one more above its half step
+/// (4 num > (2y + 1)^2 den), and on the half step itself the even one.
+constexpr int32_t round_sqrt(uint64_t num, uint64_t den) {
+    uint64_t y = 0;
+    while ((y + 1) * (y + 1) * den <= num) {
+        y++;
+    }
+    const uint64_t lhs = 4 * num, rhs = (2 * y + 1) * (2 * y + 1) * den;
+    return static_cast<int32_t>(lhs > rhs || (lhs == rhs && (y & 1)) ? y + 1 : y);
+}
+/// The entries of sqrt, 1 / sqrt and a power for activations of `bits` bits (`index`: the parity that decides a root).
+constexpr int32_t sqrt_entry(int32_t r, uint32_t index, uint32_t bits) { return r <= 0 ? 0 : round_sqrt(static_cast<uint64_t>(r) << (bits - 1 - index), 1); }
+constexpr int32_t rsqrt_entry(int32_t r, uint32_t index, uint32_t bits) {
+    return r == 0 ? (1 << bits) - 1 : (r < 0 ? 0 : round_sqrt(uint64_t{1} << (2 * bits - 1 - index), static_cast<uint64_t>(r)));
+}
+constexpr int32_t pow_entry(int32_t r, uint32_t p, uint32_t bits) {
+    uint64_t mag = 1;
+    for (uint32_t i = 0; i < p; i++) {
+        mag *= static_cast<uint64_t>(r < 0 ? -r : r);
+    }
+    const uint32_t s = (p - 1) * bits;
+    const int32_t q = static_cast<int32_t>((mag + (uint64_t{1} << (s - 1)) - 1 + ((mag >> s) & 1)) >> s);
+    return r < 0 && (p & 1) ? -q : q;
+}
+static_assert(sqrt_entry(49, 0, 7) == 56 && rsqrt_entry(4, 1, 7) == 32 && pow_entry(-100, 3, 7) == -61 && pow_entry(100, 2, 7) == 78 && round_sqrt(1, 4) == 0 && round_sqrt(9, 4) == 2);
+/// The exponent of a power is 2 .. 5.
+constexpr bool valid_power(uint32_t p) { return p >= 2 && p <= 5; }
 
 /// The index of the softmax's table of exp for the exponent e (clamped to its generated range).
 constexpr uint32_t softmax_exponent_index(int64_t e) {
@@ -140,6 +178,20 @@ inline std::array<int8_t, 255> table(Lut kind, uint32_t e_index, float slope) {
         for (int32_t r = -127; r <= 127; r++) {
             t[r + 127] = static_cast<int8_t>(relu6(r, level));
         }
+    } else if (kind == Lut::Sqrt || kind == Lut::Rsqrt || kind == Lut::Pow) {
+        // (`slope`: the exponent of a power)
+        const uint32_t p = static_cast<uint32_t>(slope);
+        if (e_index > 1) {
+            throw std::invalid_argument("a square root has two tables, a power one");
+        }
+        if (kind == Lut::Pow && !valid_power(p)) {
+            throw std::invalid_argument("the exponent of a power is 2 .. 5");
+        }
+        for (int32_t r = -127; r <= 127; r++) {
+            t[r + 127] = static_cast<int8_t>(kind == Lut::Sqrt ? sqrt_entry(r, e_index, 7) : kind == Lut::Rsqrt ? rsqrt_entry(r, e_index, 7) : pow_entry(r, p, 7));
+        }
+    } else if (kind == Lut::Exp) {
+        std::memcpy(t.data(), activation_tables::EXP_TABLES[e_index], 255);
     } else {
         std::memcpy(t.data(), activation_tables::TABLES[static_cast<uint32_t>(kind)][e_index], 255);
     }
@@ -167,7 +219,9 @@ inline std::array<uint8_t, 256> sign_magnitude_table(const std::array<int8_t, 25
 constexpr int32_t fixed_exponent_of(uint32_t activation_bits) { return activation_bits == 10 ? 10 : fixed_output_exponent; }
 constexpr uint32_t wide_entries = activation_tables::wide::ENTRIES;  // 2047: r + 1023
 constexpr uint32_t tables_of_wide(Lut k) {
-    return k == Lut::Leaky ? 1u : (k == Lut::Softmax ? activation_tables::wide::SOFTMAX_N_E : activation_tables::wide::N_E);
+    return k == Lut::Leaky || k == Lut::Pow ? 1u
+           : k == Lut::Sqrt || k == Lut::Rsqrt ? 2u
+           : (k == Lut::Softmax ? activation_tables::wide::SOFTMAX_N_E : activation_tables::wide::N_E);
 }
 constexpr uint32_t exponent_index_wide(int64_t e) {
     const int64_t lo = activation_tables::wide::E_MIN, hi = activation_tables::wide::E_MAX;
@@ -215,6 +269,19 @@ inline std::vector<int16_t> table_wide(Lut kind, uint32_t e_index, float slope) 
         for (int32_t r = -1023; r <= 1023; r++) {
             t[r + 1023] = static_cast<int16_t>(relu6(r, level));
         }
+    } else if (kind == Lut::Sqrt || kind == Lut::Rsqrt || kind == Lut::Pow) {
+        const uint32_t p = static_cast<uint32_t>(slope);
+        if (e_index > 1) {
+            throw std::invalid_argument("a square root has two tables, a power one");
+        }
+        if (kind == Lut::Pow && !valid_power(p)) {
+            throw std::invalid_argument("the exponent of a power is 2 .. 5");
+        }
+        for (int32_t r = -1023; r <= 1023; r++) {
+            t[r + 1023] = static_cast<int16_t>(kind == Lut::Sqrt ? sqrt_entry(r, e_index, 10) : kind == Lut::Rsqrt ? rsqrt_entry(r, e_index, 10) : pow_entry(r, p, 10));
+        }
+    } else if (kind == Lut::Exp) {
+        std::memcpy(t.data(), activation_tables::wide::EXP_TABLES[e_index], wide_entries * sizeof(int16_t));
     } else {
         std::memcpy(t.data(), activation_tables::wide::TABLES[static_cast<uint32_t>(kind)][e_index], wide_entries * sizeof(int16_t));
     }

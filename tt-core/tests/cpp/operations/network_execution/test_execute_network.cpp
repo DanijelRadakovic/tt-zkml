@@ -139,14 +139,16 @@ NetModel host_model(
             }
             e = zkml::activation::fixed_output_exponent;
         } else if (const auto lut = zkml::prim::lut_of(acts[l])) {
-            const auto t = zkml::activation::table(*lut, zkml::activation::exponent_index(e), l < slopes.size() ? slopes[l] : 0.0f);
+            // (the table of the exponent, or of its parity for a root; the parameter of a table: a slope, or the exponent of a power)
+            const uint32_t code = static_cast<uint32_t>(acts[l]);
+            const uint32_t index = zkml::network::activation_table_index(code, static_cast<int32_t>(e), zkml::activation::tables_of(*lut), zkml::activation_tables::E_MIN, false);
+            const float param = *lut == zkml::activation::Lut::Pow ? static_cast<float>(zkml::prim::power_of(acts[l])) : (l < slopes.size() ? slopes[l] : 0.0f);
+            const auto t = zkml::activation::table(*lut, index, param);
             for (auto& b : lm.out) {
                 const int32_t v = t[decode_byte(b) + 127];
                 b = static_cast<uint8_t>(v < 0 ? (0x80 | -v) : v);
             }
-            if (zkml::activation::has_fixed_exponent(*lut)) {
-                e = zkml::activation::fixed_output_exponent;
-            }
+            e = zkml::network::activation_output_exponent(code, static_cast<int32_t>(e), false);
         }
         // The requantized output is the quantized input of the next layer.
         qx.resize(lm.out.size());
@@ -646,21 +648,22 @@ static size_t run_net(
         }
         e = zkml::network::layer_exponent(e + chain(kw), ko, bits);
         if (const auto lut = zkml::prim::lut_of(acts[l]); lut && *lut != zkml::activation::Lut::Softmax) {
-            const float slope = l < slopes.size() ? slopes[l] : 0.f;
+            const float slope = *lut == zkml::activation::Lut::Pow ? static_cast<float>(zkml::prim::power_of(acts[l])) : (l < slopes.size() ? slopes[l] : 0.f);
+            const uint32_t code = static_cast<uint32_t>(acts[l]);
+            const uint32_t count = wide ? zkml::activation::tables_of_wide(*lut) : zkml::activation::tables_of(*lut);
+            const uint32_t index = zkml::network::activation_table_index(code, static_cast<int32_t>(e), count, zkml::activation_tables::E_MIN, wide);
             if (wide) {
-                const auto t = zkml::activation::table_wide(*lut, zkml::activation::exponent_index_wide(e), slope);
+                const auto t = zkml::activation::table_wide(*lut, index, slope);
                 for (auto& v : q) {
                     v = t[v + 1023];
                 }
             } else {
-                const auto t = zkml::activation::table(*lut, zkml::activation::exponent_index(e), slope);
+                const auto t = zkml::activation::table(*lut, index, slope);
                 for (auto& v : q) {
                     v = t[v + 127];
                 }
             }
-            if (zkml::activation::has_fixed_exponent(*lut)) {
-                e = bits;
-            }
+            e = zkml::network::activation_output_exponent(code, static_cast<int32_t>(e), wide);
         } else if (acts[l] == Activation::Softmax) {
             for (uint32_t i = 0; i < M; i++) {
                 const auto o = wide ? zkml::activation::softmax_row_wide(&q[i * N], N, zkml::activation::softmax_exponent_index_wide(e))
@@ -1054,7 +1057,9 @@ TEST(ActivationTables, WideChecksumsAndShape) {
 
 TEST_F(ExecuteNetwork, WideTableActivations) {
     using A = Activation;
-    for (const A a : {A::Sigmoid, A::Tanh, A::Swish, A::Gelu, A::LeakyReLU, A::ReLU6}) {
+    for (const A a : {A::Sigmoid, A::Tanh, A::Swish, A::Gelu, A::LeakyReLU, A::ReLU6, A::Sqrt, A::Rsqrt, A::Pow2, A::Pow3}) {
+        std::printf("wide table activation %d\n", static_cast<int>(a));
+        std::fflush(stdout);
         EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 32, 64, {32}, {a}, 31, -1.f, 1.f, std::nullopt, {0.1f}), 0u) << "activation " << static_cast<int>(a);
         EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {96, 64, 32}, {a, a, a}, 32, -1.f, 1.f, std::nullopt, {0.3f, 0.01f, 1.0f}), 0u) << "activation " << static_cast<int>(a);
         EXPECT_EQ(run_wide(dev(), DataType::BFLOAT16, 32, 96, {64, 160}, {a, A::None}, 33, -2.f, 2.f, std::nullopt, {0.2f}), 0u) << "activation " << static_cast<int>(a);
@@ -1200,7 +1205,9 @@ TEST_F(ExecuteNetworkBf16, ThreeLayers) {
 namespace {
 
 const std::vector<Activation> table_activations = {
-    Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyReLU, Activation::ReLU6};
+    Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyReLU, Activation::ReLU6,
+    // (the exponent of their output follows from that of their input; exp, which needs small values, has a test of its own)
+    Activation::Sqrt, Activation::Rsqrt, Activation::Pow2, Activation::Pow3, Activation::Pow5};
 
 const char* name_of(Activation a) {
     switch (a) {
@@ -1213,6 +1220,13 @@ const char* name_of(Activation a) {
         case Activation::LeakyReLU: return "leaky_relu";
         case Activation::Softmax: return "softmax";
         case Activation::ReLU6: return "relu6";
+        case Activation::Sqrt: return "sqrt";
+        case Activation::Rsqrt: return "rsqrt";
+        case Activation::Exp: return "exp";
+        case Activation::Pow2: return "pow2";
+        case Activation::Pow3: return "pow3";
+        case Activation::Pow4: return "pow4";
+        case Activation::Pow5: return "pow5";
     }
     return "?";
 }
@@ -1337,6 +1351,16 @@ TEST_F(ExecuteNetwork, EachTableActivationOneLayer) {
                 {a},
                 {0.1f});
         }
+    }
+}
+
+TEST_F(ExecuteNetwork, ExpActivation) {
+    // exp is for small values (of a value of 10 or more its output leaves the exponents a later layer can have): small inputs, on the
+    // output of the network and between layers, 7 and 10 bits.
+    for (const float scale : {0.01f, 0.03f, 0.1f}) {
+        run("one layer exp", uniform(64 * 64, 25, -scale, scale), make_weights(64, {96}, 2100), 64, 64, {96}, {Activation::Exp}, {});
+        run("exp between layers", uniform(64 * 64, 26, -scale, scale), make_weights(64, {64, 32}, 2101), 64, 64, {64, 32}, {Activation::Exp, Activation::None}, {});
+        EXPECT_EQ(run_wide(dev(), DataType::FLOAT32, 64, 64, {64, 32}, {Activation::Exp, Activation::None}, 27, -scale, scale), 0u);
     }
 }
 

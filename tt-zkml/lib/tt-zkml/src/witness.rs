@@ -355,6 +355,7 @@ impl NetworkWitness {
     /// convolutions: `x` is then `[batch, h, w, c]` row-major). The only execution of a model with a convolution: the device
     /// runs fully connected layers.
     pub fn simulate_model(model: &ModelFile, batch: usize, x: &[f32]) -> Result<Self, WitnessError> {
+        let model = model.completed().map_err(|e| WitnessError::Spec(spec::SpecError::Shape(e)))?;
         Self::simulate_layers(batch, &model.layers, x, &model.weights, model.dtype, model.activation_bits, &model.biases)
     }
 
@@ -452,7 +453,7 @@ impl NetworkWitness {
             let r: Vec<i32> = a.iter().map(|&v| activate(v, &spec)).collect();
             let e = spec::layer_exponent(e_in, spec.kw, spec.ko, spec.bits);
             cur = apply_activation(&spec, e, &r);
-            zero = spec.ko >= 127 && !matches!(spec.act, Activation::Sigmoid | Activation::Softmax);
+            zero = spec.ko >= 127 && spec.act.keeps_zero();
             e_in = spec.act.output_exponent_bits(e, spec.bits);
             specs.push(spec);
             q_w.push(qw);
@@ -467,6 +468,8 @@ impl NetworkWitness {
 
     /// Rebuilds the witness of a device forward pass from the model, the float input and the device trace.
     pub fn from_trace(model: &ModelFile, input: &[f32], trace: &Trace) -> Result<Self, WitnessError> {
+        let model = model.completed().map_err(|e| WitnessError::Spec(spec::SpecError::Shape(e)))?;
+        let model: &ModelFile = &model;
         let layers = &model.layers;
         if trace.layers.len() != layers.len() {
             return Err(WitnessError::Trace(format!("the trace has {} layers, the model {}", trace.layers.len(), layers.len())));
@@ -710,8 +713,11 @@ pub(crate) mod tests {
 
     /// As [`network`] with any activation per layer.
     pub fn network_with(m: usize, dims: &[usize], acts: &[Activation], seed: u32) -> NetworkWitness {
-        let x = floats(m * dims[0], seed, -2.0, 2.0);
-        let w: Vec<Vec<f32>> = (0..dims.len() - 1).map(|l| floats(dims[l] * dims[l + 1], seed + 1 + l as u32, -1.0, 1.0)).collect();
+        // (a network with an exp has small values: exp of a value of 10 or more leaves the exponents a later layer, or the
+        // float output, can have, and such a run is refused)
+        let (xs, ws) = if acts.contains(&Activation::Exp) { (0.05, 0.1) } else { (2.0, 1.0) };
+        let x = floats(m * dims[0], seed, -xs, xs);
+        let w: Vec<Vec<f32>> = (0..dims.len() - 1).map(|l| floats(dims[l] * dims[l + 1], seed + 1 + l as u32, -ws, ws)).collect();
         NetworkWitness::simulate_with(m, dims, acts, &x, &w, Dtype::F32).unwrap()
     }
 
@@ -754,7 +760,19 @@ pub(crate) mod tests {
         assert!(LayerSpec { n: 1024, ..wide }.validate(0).is_ok());
     }
 
-    pub const TABLE_ACTIVATIONS: [Activation; 6] = [Activation::Sigmoid, Activation::Tanh, Activation::Swish, Activation::Gelu, Activation::LeakyRelu(0.1), Activation::Relu6];
+    pub const TABLE_ACTIVATIONS: [Activation; 11] = [
+        Activation::Sigmoid,
+        Activation::Tanh,
+        Activation::Swish,
+        Activation::Gelu,
+        Activation::LeakyRelu(0.1),
+        Activation::Relu6,
+        Activation::Sqrt,
+        Activation::Rsqrt,
+        Activation::Exp,
+        Activation::Pow(2),
+        Activation::Pow(3),
+    ];
 
     #[test]
     fn table_activations_are_applied_to_the_requantized_values() {

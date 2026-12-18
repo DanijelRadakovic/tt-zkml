@@ -101,6 +101,68 @@ fn exp_table(e: i32, n: i64) -> Vec<i64> {
         .collect()
 }
 
+/// The activation exp at the exponent `e` for r in [-q, q]: the exponent of its output, `floor(log2(q / exp(q * 2^-e)))` (the
+/// largest one at which exp of the largest value still fits), and the table `RNE(exp(r * 2^-e) * 2^e_out)`.
+fn exp_activation(e: i32, q: i64) -> (i64, Vec<i64>) {
+    let x_of = |r: i64| if e >= 0 { real(r) >> e as u32 } else { real(r) << (-e) as u32 };
+    // log2(q) - x_max / ln 2: not near an integer (then no rounding of the arithmetic decides its floor)
+    let v = real(q).log2() - x_of(q) / Float::with_val(PREC, real(2).ln());
+    let f = v.clone().floor();
+    let margin = Float::with_val(PREC, Float::parse("1e-60").unwrap());
+    assert!(Float::with_val(PREC, &v - &f) > margin && Float::with_val(PREC, Float::with_val(PREC, &f + 1u32) - &v) > margin, "the exponent of the output is too close to an integer");
+    let e_out = f.to_f64() as i64;
+    assert!(f == e_out as f64);
+    let table: Vec<i64> = (-q..=q)
+        .map(|r| {
+            let y = x_of(r).exp();
+            let scaled = if e_out >= 0 { y << e_out as u32 } else { y >> (-e_out) as u32 };
+            // (far below one half: 0, without asking for the distance to a tie of a number of a thousand binary digits)
+            if scaled < Float::with_val(PREC, Float::parse("1e-30").unwrap()) { 0 } else { rne(&scaled) }
+        })
+        .collect();
+    assert!(table.iter().all(|v| (0..=q).contains(v)) && table[2 * q as usize] > q / 2, "the largest value uses the upper half of the range");
+    (e_out, table)
+}
+
+#[derive(Serialize)]
+struct ExpShape {
+    module: &'static str,
+    e_min: i32,
+    e_max: i32,
+    n_e: i32,
+    checksum: String,
+    e_out: String,
+    ty: &'static str,
+    cty: &'static str,
+    entries: i64,
+    tables: Vec<Table>,
+}
+
+/// The tables of the activation exp of one width, with the checks of the ends of the range of exponents.
+fn generate_exp(s: &Shape, module: &'static str, ty: &'static str) -> ExpShape {
+    let all: Vec<(i64, Vec<i64>)> = (s.e.0..=s.e.1).map(|e| exp_activation(e, s.q)).collect();
+    for e in s.e.1 + 1..s.probe.end {
+        assert_eq!(&exp_activation(e, s.q), all.last().unwrap(), "exp: the table or the exponent of its output changes above E_MAX (e = {e})");
+    }
+    let tables: Vec<Vec<i64>> = all.iter().map(|(_, t)| t.clone()).collect();
+    let mut hashed = tables.clone();
+    hashed.push(all.iter().map(|(o, _)| *o).collect());
+    println!("act_tables_exp.rs ({}): exponents of the output {:?}", if module.is_empty() { "7 bits" } else { "10 bits" }, all.iter().map(|(o, _)| *o).collect::<Vec<_>>());
+    ExpShape {
+        module,
+        e_min: s.e.0,
+        e_max: s.e.1,
+        n_e: s.e.1 - s.e.0 + 1,
+        // (the entries, then the exponents of the outputs as 4 bytes each)
+        checksum: format!("0x{:016X}", fnv(&tables, s.entry_bytes) ^ fnv(&hashed[tables.len()..], 4)),
+        e_out: all.iter().map(|(o, _)| o.to_string()).collect::<Vec<_>>().join(", "),
+        ty,
+        cty: if ty == "i8" { "int8_t" } else { "int16_t" },
+        entries: 2 * s.q + 1,
+        tables: tables.iter().zip(s.e.0..).map(|(t, e)| Table { e, rows: rows(t, s.per_line, s.separator) }).collect(),
+    }
+}
+
 /// FNV-1a 64 of the entries, each as `bytes` little-endian bytes (two's complement).
 fn fnv(tables: &[Vec<i64>], bytes: u32) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
@@ -207,6 +269,22 @@ fn main() {
     env.set_keep_trailing_newline(true);
     env.add_template("act_tables.rs.j2", include_str!("../templates/act_tables.rs.j2")).unwrap();
     env.add_template("act_tables_wide.rs.j2", include_str!("../templates/act_tables_wide.rs.j2")).unwrap();
+    env.add_template("act_tables_exp.rs.j2", include_str!("../templates/act_tables_exp.rs.j2")).unwrap();
+    // the activation exp, both widths, in a file of its own (the exponents of the other tables)
+    let narrow = Shape { q: 127, e: (-3, 15), softmax_e: (0, 0), probe: -40..90, entry_bytes: 1, per_line: 20, separator: ", ", template: "", output: "" };
+    let wide = Shape { q: 1023, e: (-3, 21), softmax_e: (0, 0), probe: -12..40, entry_bytes: 2, per_line: 40, separator: ",", template: "", output: "" };
+    let shapes = vec![generate_exp(&narrow, "", "i8"), generate_exp(&wide, "wide", "i16")];
+    let text = env.get_template("act_tables_exp.rs.j2").unwrap().render(context! { shapes => shapes }).unwrap();
+    let path = format!("{}/../../lib/tt-zkml/src/air/act_tables_exp.rs", env!("CARGO_MANIFEST_DIR"));
+    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    // (the device has the same tables: the header of tt-core, from the same numbers)
+    env.add_template("activation_tables_exp.hpp.j2", include_str!("../templates/activation_tables_exp.hpp.j2")).unwrap();
+    let text = env.get_template("activation_tables_exp.hpp.j2").unwrap().render(context! { shapes => shapes }).unwrap();
+    let path = format!("{}/../../../tt-core/src/common/activation_tables_exp.hpp", env!("CARGO_MANIFEST_DIR"));
+    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    if std::env::var("ONLY_EXP").is_ok() {
+        return;
+    }
     // the 7-bit activations: every exponent from -40 to 89 is checked
     generate(
         &Shape { q: 127, e: (-3, 15), softmax_e: (-4, 21), probe: -40..90, entry_bytes: 1, per_line: 20, separator: ", ", template: "act_tables.rs.j2", output: "act_tables.rs" },

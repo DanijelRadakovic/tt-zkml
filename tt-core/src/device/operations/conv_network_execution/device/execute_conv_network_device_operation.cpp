@@ -80,6 +80,9 @@ std::vector<std::array<uint32_t, 3>> ExecuteConvNetworkOperation::circular_buffe
     if (s[cap_skip] != 0) {
         cbs.push_back({cv::c_skip, s[cap_skip], u8});
     }
+    if (s[lut_tiles] != 0) {
+        cbs.push_back({cv::c_lut, s[lut_tiles], u8});
+    }
     return cbs;
 }
 
@@ -152,13 +155,14 @@ ExecuteConvNetworkOperation::Program::cached_program_t ExecuteConvNetworkOperati
             program, all, CircularBufferConfig(cb.num_pages * cb.page_bytes, {{cb.index, format_of(cb.index)}}).set_page_size(cb.index, cb.page_bytes));
     }
 
-    std::vector<uint32_t> reader_ct = {L, s[g_tiles], s[cap_prev], s[cap_tab], s[cap_qw], s[cap_bf], s[cap_skip]};
+    std::vector<uint32_t> reader_ct = {L, s[g_tiles], s[cap_prev], s[cap_tab], s[cap_qw], s[cap_bf], s[cap_skip], s[lut_tiles]};
     TensorAccessorArgs(*t.store.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*t.g.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*t.tables.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*t.weights.front().buffer()).append_to(reader_ct);
     TensorAccessorArgs(*t.biases.front().buffer()).append_to(reader_ct);
     TensorAccessorArgs(*outputs[1].buffer()).append_to(reader_ct);
+    TensorAccessorArgs(*t.lut.buffer()).append_to(reader_ct);
     auto reader_config = ReaderDataMovementConfig(reader_ct);
     reader_config.compiler_include_paths = {kernel_include_dir()};
     const KernelHandle reader_id = CreateKernel(program, kernel_path(__FILE__, "kernels/dataflow/conv_reader.cpp"), all, reader_config);
@@ -184,7 +188,7 @@ ExecuteConvNetworkOperation::Program::cached_program_t ExecuteConvNetworkOperati
             .fp32_dest_acc_en = true,
             .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
             .math_approx_mode = false,
-            .compile_args = {s[g_tiles], s[cap_prev], s[cap_tab], s[cap_qw], s[cap_act], s[cap_bf], std::max<uint32_t>(s[cap_skip], 1), C},
+            .compile_args = {s[g_tiles], s[cap_prev], s[cap_tab], s[cap_qw], s[cap_act], s[cap_bf], std::max<uint32_t>(s[cap_skip], 1), C, s[lut_tiles]},
             .compiler_include_paths = {kernel_include_dir()},
         });
 
@@ -196,7 +200,7 @@ ExecuteConvNetworkOperation::Program::cached_program_t ExecuteConvNetworkOperati
         ca[2] = static_cast<uint32_t>(a.input_exponent);
         SetRuntimeArgs(program, compute_id, core, ca);
 
-        std::vector<uint32_t> ra = {t.x.buffer()->address(), t.store.buffer()->address(), t.g.buffer()->address(), t.tables.buffer()->address(), outputs[1].buffer()->address(), c};
+        std::vector<uint32_t> ra = {t.x.buffer()->address(), t.store.buffer()->address(), t.g.buffer()->address(), t.tables.buffer()->address(), outputs[1].buffer()->address(), c, t.lut.buffer()->address()};
         ra.insert(ra.end(), a.reader_args.begin(), a.reader_args.end());
         for (uint32_t l = 0; l < L; l++) {
             const uint32_t at = cv::reader_fixed_args + cv::reader_layer_args * l;
@@ -235,6 +239,7 @@ void ExecuteConvNetworkOperation::Program::override_runtime_arguments(
         ra[2] = t.g.buffer()->address();
         ra[3] = t.tables.buffer()->address();
         ra[4] = outputs[1].buffer()->address();
+        ra[6] = t.lut.buffer()->address();
         for (uint32_t l = 0; l < shared.layers; l++) {
             const uint32_t at = cv::reader_fixed_args + cv::reader_layer_args * l;
             const bool reads_x = shared.reads_x[l];

@@ -202,7 +202,9 @@ ALWI void matmul_stage_cm(uint32_t cb_a, uint32_t cb_b, uint32_t cb_acc, uint32_
 
 struct Layer {
     uint32_t Kt, Nt, lut_base, lut_count;
-    bool relu, lut_fixed, softmax;
+    bool relu;
+    uint32_t lut_fixed;  // the activation: what the exponent of the output follows from
+    bool softmax;
     bool bias;
     uint32_t skip, save;
     bool keeps_zero;  // the activation maps 0 to 0
@@ -358,7 +360,7 @@ void kernel_main() {
             lut_cursor.next(net::layer_arg_activation(w), WIDE),  // the same on the three RISC-Vs; the pack RISC-V uses it
             net::layer_arg_tables(w, WIDE),
             net::layer_arg_relu(w),
-            net::layer_arg_fixed(w),
+            net::layer_arg_activation(w),
             net::layer_arg_softmax(w),
             EXTRAS && net::layer_arg_bias(w),
             EXTRAS ? net::layer_arg_skip(w) : net::skip_none,

@@ -51,6 +51,7 @@ constexpr uint32_t c_mail = 20;      // the mailbox (multi_core_layout.hpp)
 constexpr uint32_t c_pin = 21;       // the writer's: the tiles a pooled tile is made from
 constexpr uint32_t c_pout = 22;      // the writer's: a pooled tile
 constexpr uint32_t c_hdr = 23;       // the reader's: a tile of band headers
+constexpr uint32_t c_lut = 24;       // the tables of the table activations, resident (activation_bank.hpp: a table a face)
 
 constexpr uint32_t max_cores = 16;
 constexpr uint32_t ring_pages = 8;   // of c_acc, c_accr, c_own
@@ -94,7 +95,11 @@ constexpr uint32_t window_ct(uint32_t w) { return w >> 8; }
 constexpr uint32_t scale_word(uint32_t input_of, uint32_t skip_of) { return input_of | (skip_of << 8); }
 constexpr uint32_t scale_input(uint32_t w) { return w & 0xff; }
 constexpr uint32_t scale_skip(uint32_t w) { return (w >> 8) & 0xff; }  // (1 + its scale index; 0: no skip connection)
-// word 5: the tile columns of the layer that are not padding
+/// word 5: the tile columns of the layer that are not padding, and its activation (network_layout.hpp: the numbers of the
+/// activations; ReLU is also the flag of word 0). The last layer has none here: the host requantizes and activates its output.
+constexpr uint32_t real_word(uint32_t real, uint32_t activation) { return real | (activation << 16); }
+constexpr uint32_t real_tiles(uint32_t w) { return w & 0xffff; }
+constexpr uint32_t real_activation(uint32_t w) { return w >> 16; }
 
 // ---- the writer: [0] scalers, [1] accumulators, [2] store address, [3] the core, [4] the nonce, then per layer ----
 constexpr uint32_t writer_fixed_args = 5;
@@ -110,7 +115,8 @@ constexpr bool writer_pool(uint32_t w) { return ((w >> 30) & 1) != 0; }
 // store; word 7: its tile rows | the most tiles a pooled tile is made from << 16
 
 // ---- the reader: [0] x, [1] store, [2] selection tiles, [3] tables, [4] accumulators (addresses), [5] the core, then per layer ----
-constexpr uint32_t reader_fixed_args = 6;
+// [6] the tables of the activations (an address)
+constexpr uint32_t reader_fixed_args = 7;
 constexpr uint32_t reader_layer_args = 12;
 // 0: weights address, 1: bias address, 2: `reader_word`, 3: `piece_word`, 4: tile rows, 5: tile columns that are not padding,
 // 6: first page in the accumulators, 7: address of the source (x, or the store), 8: its first page, 9: its tile rows | the tile

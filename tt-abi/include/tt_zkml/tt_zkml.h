@@ -87,7 +87,14 @@ typedef enum ttzk_activation {
     TTZK_ACT_GELU = 5,      /**< 0.5 x (1 + tanh(0.7978845608 x (1 + 0.044715 x^2))) */
     TTZK_ACT_LEAKY_RELU = 6, /**< x for x >= 0, leaky_slope * x otherwise */
     TTZK_ACT_SOFTMAX = 7,    /**< exp(x_j) / sum_k exp(x_k) over the output features of every row; at most 1024 features; e_out = 7 */
-    TTZK_ACT_RELU6 = 8       /**< min(max(x, 0), 6): the table min(max(r, 0), RNE(6 * 2^e)) on the requantized value */
+    TTZK_ACT_RELU6 = 8,      /**< min(max(x, 0), 6): the table min(max(r, 0), RNE(6 * 2^e)) on the requantized value */
+    TTZK_ACT_SQRT = 9,       /**< sqrt(x), 0 for a negative x; the exponent of the output is half that of the input */
+    TTZK_ACT_RSQRT = 10,     /**< 1 / sqrt(x): the largest value for 0, 0 for a negative x */
+    TTZK_ACT_EXP = 11,       /**< exp(x); for values below about 10 */
+    TTZK_ACT_POW2 = 12,      /**< x^2 */
+    TTZK_ACT_POW3 = 13,      /**< x^3 */
+    TTZK_ACT_POW4 = 14,      /**< x^4 */
+    TTZK_ACT_POW5 = 15       /**< x^5 */
 } ttzk_activation;
 
 /** A fully connected layer `y = activation(x @ W)` with `W` of shape `[in_features, out_features]`. Sizes are multiples of 32. */
@@ -141,20 +148,21 @@ typedef struct ttzk_conv_layer {
     uint32_t kind;
     uint32_t in_features;  /**< `c * kh * kw`, `h * w * c`, or the features of a fully connected layer */
     uint32_t out_features; /**< output channels (a pooling: `c`) */
-    uint32_t relu;         /**< 1: ReLU; 0: no activation */
+    uint32_t activation;   /**< a `ttzk_activation` (0: none, 1: ReLU, ...); a softmax only on the last layer */
     uint32_t bias;         /**< 1: the layer has a bias of `out_features` values */
     uint32_t h, w, c, kh, kw, stride, pad;
     int32_t skip_from;     /**< the earlier layer whose output is added before the activation, or `TTZK_NO_SKIP` */
     int32_t input_from;    /**< the earlier layer whose output the layer reads, if not the layer in front of it; else `TTZK_NO_SKIP` */
     uint32_t depthwise;    /**< 1: a convolution whose output channel j reads input channel j only (`in_features` is `kh * kw`) */
+    float leaky_slope;     /**< the slope of TTZK_ACT_LEAKY_RELU, in [0, 1]; ignored for the other activations */
 } ttzk_conv_layer;
 
 typedef struct ttzk_conv_model ttzk_conv_model;
 
 /**
  * A network of convolutions, 2 x 2 max poolings and fully connected layers that the device runs as one program: the cores build the
- * windows of the convolutions and pool between the layers themselves. `TTZK_ERR_UNSUPPORTED` (here, or from `ttzk_conv_model_forward`
- * for a number of images) if the program does not take it: such a model is run layer by layer with `ttzk_model_*`.
+ * windows of the convolutions, pool between the layers and apply the activations themselves. `TTZK_ERR_UNSUPPORTED` (here, or from
+ * `ttzk_conv_model_forward` for a number of images) if the program does not take the model: there is no other way to run it.
  */
 TTZK_API ttzk_status ttzk_conv_model_create(ttzk_device* device, const ttzk_conv_layer* layers, size_t n_layers, ttzk_dtype dtype, ttzk_conv_model** out_model);
 TTZK_API void ttzk_conv_model_destroy(ttzk_conv_model* model);

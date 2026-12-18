@@ -481,7 +481,8 @@ inline void begin(uint32_t cb_lut, uint32_t tiles) {
 // exponent from `e_min`, or 1), `fixed`: its output has the exponent 7, `softmax`: the tables are the softmax's tables of exp, two faces each. Also
 // moves the running exponent to the output of the layer. `keeps_zero`: the activation of the layer maps 0 to 0 (every one but the sigmoid
 // and the softmax), so that zero accumulators give an all-zero tensor of activations (`state.in_zero`).
-inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes, bool keeps_zero) {
+// `activation`: the number of the layer's activation (network_layout.hpp), which says what the exponent of its output is.
+inline void select(uint32_t base, uint32_t count, uint32_t activation, bool softmax, int32_t e_min, uint32_t no_lut, uint32_t lut_bytes, bool keeps_zero) {
     state.in_zero = state.last_zero && keeps_zero;
     // (a layer whose accumulators are all zero has the nominal exponent of an all-zero tensor of activations: `layer_exponent`)
     const int32_t e = state.last_zero ? static_cast<int32_t>(wide_act ? zkml::network::act_bits_wide : zkml::network::act_bits_narrow) : state.e + state.kw + state.last;
@@ -492,15 +493,10 @@ inline void select(uint32_t base, uint32_t count, bool fixed, bool softmax, int3
     if (base == no_lut) {
         return;
     }
-    uint32_t idx = 0;
-    if (count > 1) {
-        const int32_t e_max = e_min + static_cast<int32_t>(count) - 1;
-        idx = static_cast<uint32_t>((e < e_min ? e_min : (e > e_max ? e_max : e)) - e_min);
-    }
+    const uint32_t idx = zkml::network::activation_table_index(activation, e, count, e_min, wide_act);
     state.table = state.bank + lut_bytes * (base + (softmax && !wide_act ? 2 * idx : idx));
-    if (fixed) {
-        state.e = wide_act ? 10 : 7;  // sigmoid, tanh and softmax are in units of 1/128, or of 1/1024
-    }
+    // (sigmoid, tanh and softmax are in units of 1/128, or of 1/1024; a square root halves the exponent; ...)
+    state.e = zkml::network::activation_output_exponent(activation, e, wide_act);
 }
 
 // ---- bias and skip connections (network_layout.hpp; execute_network.hpp has the definitions) ----

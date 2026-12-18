@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// A network of convolutions, 2 x 2 max poolings and fully connected layers on the device, as ONE program
+// A network of convolutions, 2 x 2 max poolings and fully connected layers on the device, with any activation, as ONE program
 // (`zkml::prim::execute_conv_network`): the cores build the windows of every convolution and pool between the layers themselves.
 // The output of every layer is kept in DRAM and a layer is run in pieces that fit a core, so the sizes of the tensors and the
 // number of images do not matter, and a layer can read or add the output of any earlier layer (branches, skip connections).
@@ -33,7 +33,10 @@ struct ConvLayerSpec {
     Kind kind = Kind::Dense;
     uint32_t in_features = 0;   ///< `c * kh * kw`, `h * w * c`, or the features of a fully connected layer
     uint32_t out_features = 0;  ///< output channels (a pooling: `c`)
-    bool relu = false;
+    /// Any activation of a model (api/model.hpp). A table activation is applied by the cores to the requantized bytes of the
+    /// layer, as in a fully connected model; a softmax can only be the activation of the last layer (the host computes the
+    /// output of the network from its accumulators).
+    Activation activation = Activation::None;
     bool bias = false;
     uint32_t h = 0, w = 0, c = 0, kh = 0, kw = 0, stride = 1, pad = 0;
     /// A skip connection: the output of this earlier layer (after its activation) is added to the accumulator, before the
@@ -45,10 +48,13 @@ struct ConvLayerSpec {
     /// A convolution whose output channel j reads input channel j only (`out_features` is `c`, `in_features` is `kh * kw`,
     /// weight row `ky * kw + kx`): an average pooling is one, with the weights 1 / (kh * kw).
     bool depthwise = false;
+    /// The slope of a leaky ReLU, in [0, 1].
+    float leaky_slope = 0.01f;
 };
 
-/// A model, a batch or a run that this program does not take (the caller runs it layer by layer instead): the float type, a layer
-/// kind, or sizes that do not fit the memory of a core or the arguments of a kernel.
+/// A model, a batch or a run that this program does not take: a layer kind or an order of layers it does not have, or sizes
+/// that do not fit the memory of a core or the arguments of a kernel. (Until 2026-12-19 such a model was run layer by layer by
+/// the caller; that way of running a model is gone, and this is an error of the model.)
 struct ConvUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -80,6 +86,9 @@ private:
     uint32_t cores_ = 1;
     std::vector<std::array<uint32_t, 3>> dims_;        // per layer: the map behind it (h, w, c)
     std::vector<uint32_t> scale_;                      // per layer: whose scale its output has (1 + stage; a pooling: of its source)
+    bool bf16_ = false;                                // the floats of the model and of an input are rounded to bf16 first
+    std::shared_ptr<ttnn::Tensor> lut_;                // the tables of the table activations of the layers the cores activate
+    uint32_t lut_tiles_ = 0;
     std::map<uint32_t, std::unique_ptr<Plan>> plans_;  // by the number of images
 };
 

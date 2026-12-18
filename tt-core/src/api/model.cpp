@@ -43,6 +43,11 @@ ZKML_SAME_ACTIVATION(Gelu);
 ZKML_SAME_ACTIVATION(LeakyReLU);
 ZKML_SAME_ACTIVATION(Softmax);
 ZKML_SAME_ACTIVATION(ReLU6);
+ZKML_SAME_ACTIVATION(Sqrt);
+ZKML_SAME_ACTIVATION(Rsqrt);
+ZKML_SAME_ACTIVATION(Exp);
+ZKML_SAME_ACTIVATION(Pow2);
+ZKML_SAME_ACTIVATION(Pow5);
 #undef ZKML_SAME_ACTIVATION
 
 zkml::prim::Activation to_prim(Activation a) { return static_cast<zkml::prim::Activation>(static_cast<uint32_t>(a)); }
@@ -234,7 +239,7 @@ Model::Model(Device& device, std::vector<LayerSpec> layers, DataType dtype, uint
         if (l > 0 && layers_[l - 1].out_features != s.in_features) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": in_features does not match out_features of the previous layer");
         }
-        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::ReLU6)) {
+        if (static_cast<uint32_t>(s.activation) > static_cast<uint32_t>(Activation::Pow5)) {
             throw std::invalid_argument("layer " + std::to_string(l) + ": unknown activation");
         }
         if (s.activation == Activation::Softmax && s.out_features > zkml::activation::softmax_max_features) {
@@ -480,11 +485,12 @@ void Model::finish_into(Run run, TraceDest& dest) const {
                 " (a bias or a skip connection far above the layer's own values)");
         }
         // (all zero by the mark: zero accumulators, and an activation that maps 0 to 0, which the sigmoid and the softmax do not)
-        zero = marked(dest.scaler_out[l]) && layers_[l].activation != Activation::Sigmoid && layers_[l].activation != Activation::Softmax;
+        zero = marked(dest.scaler_out[l]) && zkml::network::activation_keeps_zero(static_cast<uint32_t>(layers_[l].activation));
         zero_out.push_back(zero);
-        const auto lut = zkml::prim::lut_of(to_prim(layers_[l].activation));
-        e = lut && zkml::activation::has_fixed_exponent(*lut) ? zkml::activation::fixed_exponent_of(activation_bits_)
-                                                              : zkml::network::layer_exponent(e + chain(dest.scaler_w[l]), std::ilogb(dest.scaler_out[l]), activation_bits_);
+        // the exponent of the requantized values, then what the activation makes of it (the bits of the activations after a sigmoid,
+        // a tanh or a softmax; half of it after a square root; ...)
+        e = zkml::network::layer_exponent(e + chain(dest.scaler_w[l]), std::ilogb(dest.scaler_out[l]), activation_bits_);
+        e = zkml::network::activation_output_exponent(static_cast<uint32_t>(layers_[l].activation), static_cast<int32_t>(std::clamp<int64_t>(e, -100000, 100000)), activation_bits_ == 10);
         out_e.push_back(e);
     }
     dest.output_exponent = static_cast<int32_t>(std::clamp<int64_t>(e, INT32_MIN, INT32_MAX));

@@ -48,7 +48,9 @@ cargo run --release --bin tt-zkml -- verify --proof /tmp/demo/proof.bin --commit
 A model is a directory with `model.json` (`{"dtype": "bf16", "layers": [{"in": 64, "out": 128, "activation": "relu", "weights": "w0.f32"}, ...]}`) and the weights
 as little-endian f32 (`[in, out]` row-major); the input is a little-endian f32 file (`[batch, in]` row-major). All sizes are multiples of 32.
 
-Activations of a layer: `"none"`, `"relu"`, `"relu6"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}` and `"softmax"`. The ReLU is exact on
+Activations of a layer: `"none"`, `"relu"`, `"relu6"`, `"sigmoid"`, `"tanh"`, `"swish"`, `"gelu"`, `{"leaky_relu": 0.01}`, `"softmax"`, and the
+element-wise functions `"sqrt"`, `"rsqrt"`, `"exp"` and `{"pow": 2}` (an integer power, 2 to 5). The device applies every one of them itself, in the
+program of a fully connected model (7 or 10 bits) and in the one program of a model with convolutions (7 bits; a softmax there on the last layer only). The ReLU is exact on
 the integer accumulator. The next five are lookup tables on the requantized int8 output of the layer, the same tables on the device (a pass over
 the output bytes in the kernel) and in the circuit (a lookup argument), so they are proven like everything else. The softmax works on each row of
 the batch (at most 1024 classes): a table of exp, an integer sum and a division, again the same integers on the device and in the circuit; its
@@ -100,10 +102,10 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   - A zero is `+0.0`. The integers are still available (`proof.quantized_output()`), derived from the floats.
 
 - **Convolutions.** A layer can be a convolution (stride 1, no padding), a 2 x 2 average pooling, or a fully connected layer on
-  a feature map: enough for the LeNet family (`Layer::conv2d`, `Layer::avg_pool2d`, `Layer::flat`). A 2 x 2 max pooling is a layer
+  a feature map: enough for the LeNet family (`Layer::conv2d`, `Layer::avg_pool2d`, `Layer::flat`; the weights of an average pooling, 1/4 each, are filled in: its tensor in a model is left empty and a model directory has no file for it). A 2 x 2 max pooling is a layer
   too (`Layer::max_pool2d`), and a convolution can have zero padding (`.with_padding(1)`): the layers of LeNet and of VGG.
   Such a model runs on the device like any other (`Model::new`, `Model::forward`), and its trace, that of the whole model, is
-  proven and verified like any other. An f32 model of convolutions (also depthwise ones: an average pooling), max poolings and
+  proven and verified like any other. A model of convolutions (also depthwise ones: an average pooling), max poolings and
   fully connected layers is ONE program of the device, whatever its size: a row of up to 16 cores, each with a slice of the
   output channels. The output of every layer is kept in DRAM, and a layer is run in pieces that fit the L1 of a core (bands of
   its rows, chunks of its columns), so neither the size of a tensor nor the number of images matters. A layer builds the windows
@@ -112,10 +114,10 @@ cargo run --release --bin tt-zkml -- example --out /tmp/demo3 --dims 64,64,64,64
   of a residual block); and it can add the output of an earlier layer (`Layer::with_skip`). VGG11 to VGG19 on a CIFAR-10 image
   take 1.8 to 3.2 ms that way, ResNet-18 3.8 ms (`tt-zkml/lib/tt-zkml/examples/vgg_device.rs`, `resnet_device.rs`). A fully
   connected model whose tensors do not fit the cores of the ordinary program runs as this program too (`Model::forward` goes
-  there by itself; `examples/modulus_large.rs`). What the program does not take (bf16, a table activation) runs layer by layer:
-  a device call per layer, the host building the windows and pooling between the calls. On the device a model with convolutions
-  has ReLU or no activation and 7-bit activations; `NetworkWitness::simulate_model` executes any of them on the CPU, with the
-  same integers.
+  there by itself; `examples/modulus_large.rs`). The cores apply every activation themselves (a softmax on the last layer
+  only), in f32 and bf16, and a max pooling can follow any layer. What the program does not take is an error (10-bit
+  activations with a convolution; a pooling as the first or last layer; sizes beyond the arguments of its kernels): there is
+  no execution layer by layer any more. `NetworkWitness::simulate_model` executes any model on the CPU, with the same integers.
 
 - **A batch that is all zero.** Every tensor gets its scale from its largest value, and a tensor of zeros has none. So that the
   layers after it still have a scale (a bias is quantized at it), an all-zero input is treated like an ordinary input of the range

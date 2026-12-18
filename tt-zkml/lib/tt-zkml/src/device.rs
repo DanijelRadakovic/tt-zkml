@@ -12,8 +12,6 @@ use std::ptr;
 
 use tt_zkml_sys as sys;
 
-#[path = "device_cnn.rs"]
-mod cnn;
 
 /// A call into the library failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +135,26 @@ pub struct Layer {
     pub input_from: Option<i32>,
 }
 
+/// The weight tensors of a model with those of its average poolings filled in: an average pooling ([`Layer::is_avg_pool2d`])
+/// may have an empty tensor in `weights`, which stands for its weights of 1/4; given, they must be exactly that (a layer
+/// of this shape with other weights is refused: it would be called a pooling and compute something else).
+/// Borrowed where nothing was missing. A list of another length than the layers is returned as it is (its user reports it).
+pub fn complete_weights<'a>(layers: &[Layer], weights: &'a [Vec<f32>]) -> std::result::Result<std::borrow::Cow<'a, [Vec<f32>]>, String> {
+    use std::borrow::Cow;
+    if weights.len() != layers.len() {
+        return Ok(Cow::Borrowed(weights));
+    }
+    let mut out = Cow::Borrowed(weights);
+    for (l, layer) in layers.iter().enumerate().filter(|(_, y)| y.is_avg_pool2d()) {
+        if weights[l].is_empty() {
+            out.to_mut()[l] = Layer::avg_pool_weights(layer.out_features);
+        } else if weights[l].len() == layer.weights() && weights[l].iter().any(|&v| v != 0.25) {
+            return Err(format!("layer {l}: an average pooling has the weights 1/4 (leave them out); a 2 x 2 depthwise convolution with other weights needs an activation or a bias to be told apart from it"));
+        }
+    }
+    Ok(out)
+}
+
 fn geo_is_dense(g: &Geo) -> bool {
     *g == Geo::Dense
 }
@@ -171,9 +189,15 @@ impl Layer {
         if matches!(self.geo, Geo::MaxPool { .. }) { 0 } else { self.in_features as usize * self.out_features as usize }
     }
 
-    /// The weights with which [`Layer::avg_pool2d`] is the average pooling.
+    /// The weights of [`Layer::avg_pool2d`]: 1/4 each. A model need not give them ([`complete_weights`]).
     pub fn avg_pool_weights(c: u32) -> Vec<f32> {
         vec![0.25; 4 * c as usize]
+    }
+
+    /// Whether the layer is the 2-D average pooling of [`Layer::avg_pool2d`]: the depthwise convolution 2 x 2 with stride 2,
+    /// without padding, activation, bias or skip connection. Its weights are not parameters of a model: they are 1/4.
+    pub fn is_avg_pool2d(&self) -> bool {
+        matches!(self.geo, Geo::Conv { kh: 2, kw: 2, stride: 2, depthwise: true, pad: 0, .. }) && self.activation == Activation::None && !self.bias && self.skip_from.is_none()
     }
 
     /// A fully connected layer on a feature map `h x w` with `c` channels (a flatten in front of it): the weights are
@@ -242,32 +266,28 @@ impl Drop for Device {
     }
 }
 
-/// The layers of a model with convolutions for the one-program path of the device, if every one of them is of a kind it has.
-fn conv_layers(layers: &[Layer]) -> Option<Vec<sys::ttzk_conv_layer>> {
+/// The layers of a model for the one program of the device that runs convolutions (`ttzk_conv_model`).
+fn conv_layers(layers: &[Layer]) -> Vec<sys::ttzk_conv_layer> {
     layers
         .iter()
         .map(|l| {
-            let relu = match l.activation {
-                Activation::Relu => 1,
-                Activation::None => 0,
-                _ => return None,
-            };
             let base = sys::ttzk_conv_layer {
                 in_features: l.in_features,
                 out_features: l.out_features,
-                relu,
+                activation: l.activation.abi_id(),
+                leaky_slope: l.activation.slope(),
                 bias: l.bias as u32,
                 stride: 1,
                 skip_from: l.skip_from.unwrap_or(sys::TTZK_NO_SKIP),
                 input_from: l.input_from.unwrap_or(sys::TTZK_NO_SKIP),
                 ..Default::default()
             };
-            Some(match l.geo {
+            match l.geo {
                 Geo::Dense => sys::ttzk_conv_layer { kind: sys::TTZK_LAYER_DENSE, ..base },
                 Geo::Conv { h, w, c, kh, kw, stride, pad, depthwise } => sys::ttzk_conv_layer { kind: sys::TTZK_LAYER_CONV, h, w, c, kh, kw, stride, pad, depthwise: depthwise as u32, ..base },
                 Geo::Flat { h, w, c } => sys::ttzk_conv_layer { kind: sys::TTZK_LAYER_FLAT, h, w, c, ..base },
                 Geo::MaxPool { h, w, c } => sys::ttzk_conv_layer { kind: sys::TTZK_LAYER_MAX_POOL, h, w, c, ..base },
-            })
+            }
         })
         .collect()
 }
@@ -284,20 +304,20 @@ fn conv_layers(layers: &[Layer]) -> Option<Vec<sys::ttzk_conv_layer>> {
 /// integers of [`crate::witness::NetworkWitness::simulate_model`], and a proof is made from it as from any other. Such a model
 /// has ReLU or no activation and 7-bit activations.
 pub struct Model<'d> {
-    /// (null for a model with convolutions: `conv`, or its layers as models of their own, in `cnn`)
+    /// (null for a model with convolutions: `conv`)
     raw: *mut sys::ttzk_model,
     /// A model with convolutions as ONE program of the device (the cores build the windows and pool themselves), if the program
-    /// takes the model; its parameters are kept for the batch sizes it does not take, which run layer by layer (`cnn`).
+    /// takes the model (a model, or a number of images, that it does not take is an error: until 2026-12-19 such a model ran
+    /// layer by layer, with the host between the layers).
     conv: std::cell::Cell<*mut sys::ttzk_conv_model>,
     /// A fully connected model that the one program can run if its tensors do not fit the cores of the ordinary program
-    /// (f32, 7-bit activations, ReLU or no activation, no skip connection from the input): its parameters are kept for that.
+    /// (7-bit activations, no skip connection from the input, a softmax only on the last layer): its parameters are kept for that.
     spill_ok: bool,
     kept: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
     /// How often the parameters were quantized and copied to the device ([`Model::parameter_uploads`]).
     uploads: u32,
     device: &'d Device,
     dtype: Dtype,
-    cnn: std::cell::RefCell<Option<cnn::Cnn<'d>>>,
     layers: Vec<Layer>,
     _device: PhantomData<&'d Device>,
 }
@@ -314,28 +334,22 @@ impl<'d> Model<'d> {
     /// a softmax are then in units of 1/1024 (output exponent 10). At most 2048 input features per layer.
     pub fn with_activation_bits(device: &'d Device, layers: &[Layer], dtype: Dtype, activation_bits: u32) -> Result<Model<'d>> {
         if layers.iter().any(|l| l.geo != Geo::Dense || l.input_from.is_some()) {
-            let model = Model { raw: ptr::null_mut(), conv: std::cell::Cell::new(ptr::null_mut()), spill_ok: false, kept: None, uploads: 0, device, dtype, cnn: std::cell::RefCell::new(None), layers: layers.to_vec(), _device: PhantomData };
-            // one program if the device takes the model that way (ZKML_CNN_ONE_PROGRAM=0: never), layer by layer otherwise
-            if activation_bits == 7 && std::env::var("ZKML_CNN_ONE_PROGRAM").map_or(true, |v| v != "0") {
-                if let Some(raw_layers) = conv_layers(layers) {
-                    let mut conv = ptr::null_mut();
-                    // SAFETY: the pointers are valid for the call; the library copies the layer descriptions.
-                    let status = unsafe { sys::ttzk_conv_model_create(device.raw, raw_layers.as_ptr(), raw_layers.len(), dtype.raw(), &mut conv) };
-                    if status == sys::TTZK_OK {
-                        model.conv.set(conv);
-                        return Ok(model);
-                    } else if status != sys::TTZK_ERR_UNSUPPORTED {
-                        check(status)?;
-                    }
-                }
+            // one program of the device: the cores build the windows of the convolutions, pool, and apply the activations
+            if activation_bits != 7 {
+                return Err(Error { status: sys::TTZK_ERR_INVALID_ARGUMENT, message: "a model with convolutions has 7-bit activations on the device".into() });
             }
-            *model.cnn.borrow_mut() = Some(cnn::Cnn::new(device, layers, dtype, activation_bits)?);
+            let model = Model { raw: ptr::null_mut(), conv: std::cell::Cell::new(ptr::null_mut()), spill_ok: false, kept: None, uploads: 0, device, dtype, layers: layers.to_vec(), _device: PhantomData };
+            let raw_layers = conv_layers(layers);
+            let mut conv = ptr::null_mut();
+            // SAFETY: the pointers are valid for the call; the library copies the layer descriptions.
+            check(unsafe { sys::ttzk_conv_model_create(device.raw, raw_layers.as_ptr(), raw_layers.len(), dtype.raw(), &mut conv) })?;
+            model.conv.set(conv);
             return Ok(model);
         }
         let raw_layers: Vec<sys::ttzk_layer> =
             layers
                 .iter()
-                .map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, activation: l.activation.id(), leaky_slope: l.activation.slope() })
+                .map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, activation: l.activation.abi_id(), leaky_slope: l.activation.slope() })
                 .collect();
         let options: Vec<sys::ttzk_layer_options> =
             layers.iter().map(|l| sys::ttzk_layer_options { bias: l.bias as u32, skip_from: l.skip_from.unwrap_or(sys::TTZK_NO_SKIP) }).collect();
@@ -344,8 +358,9 @@ impl<'d> Model<'d> {
         check(unsafe {
             sys::ttzk_model_create_with(device.raw, raw_layers.as_ptr(), options.as_ptr(), raw_layers.len(), dtype.raw(), activation_bits, &mut raw)
         })?;
-        let spill_ok = dtype == Dtype::F32 && activation_bits == 7 && layers.iter().all(|l| matches!(l.activation, Activation::Relu | Activation::None) && l.skip_from != Some(-1));
-        Ok(Model { raw, conv: std::cell::Cell::new(ptr::null_mut()), spill_ok, kept: None, uploads: 0, device, dtype, cnn: std::cell::RefCell::new(None), layers: layers.to_vec(), _device: PhantomData })
+        let last = layers.len() - 1;
+        let spill_ok = activation_bits == 7 && layers.iter().enumerate().all(|(l, y)| y.skip_from != Some(-1) && (y.activation != Activation::Softmax || l == last));
+        Ok(Model { raw, conv: std::cell::Cell::new(ptr::null_mut()), spill_ok, kept: None, uploads: 0, device, dtype, layers: layers.to_vec(), _device: PhantomData })
     }
 
     pub fn layers(&self) -> &[Layer] {
@@ -360,6 +375,9 @@ impl<'d> Model<'d> {
     /// [`Model::load_parameters`] with the biases: `biases[l]` is the bias of layer `l` (`out_features` values) if the layer has one,
     /// empty otherwise (`biases` may be empty if no layer has one).
     pub fn load_parameters_with(&mut self, weights: &[Vec<f32>], biases: &[Vec<f32>]) -> Result<()> {
+        // (the weights of an average pooling need not be given)
+        let weights = complete_weights(&self.layers, weights).map_err(|message| Error { status: sys::TTZK_ERR_INVALID_ARGUMENT, message })?;
+        let weights: &[Vec<f32>] = &weights;
         if !self.conv.get().is_null() {
             // The same parameters as those on the device, bit for bit: the quantized weights in the memory of the device are the
             // ones of this model, and they are used as they are (nothing is quantized or copied again).
@@ -371,11 +389,7 @@ impl<'d> Model<'d> {
             check(unsafe { sys::ttzk_conv_model_load_parameters(self.conv.get(), flat.as_ptr(), flat.len()) })?;
             self.kept = Some((weights.to_vec(), biases.to_vec()));
             self.uploads += 1;
-            *self.cnn.borrow_mut() = None;
             return Ok(());
-        }
-        if let Some(cnn) = self.cnn.borrow_mut().as_mut() {
-            return cnn.load(&self.layers, weights, biases);
         }
         if self.spill_ok {
             self.kept = Some((weights.to_vec(), biases.to_vec()));
@@ -390,25 +404,14 @@ impl<'d> Model<'d> {
     /// Runs the forward pass on `x` (`[batch, in_features]` row-major, `batch` a multiple of 32) and returns the execution trace.
     /// A model with convolutions: `x` is `[batch, h, w, c]` row-major, `batch` any number of images.
     pub fn forward(&self, x: &[f32], batch: u32) -> Result<Trace> {
-        if !self.conv.get().is_null() && self.cnn.borrow().is_none() {
+        if !self.conv.get().is_null() {
             let mut t = ptr::null_mut();
             // SAFETY: `x` is valid for `x.len()` floats; `t` is a valid out pointer.
-            let status = unsafe { sys::ttzk_conv_model_forward(self.conv.get(), x.as_ptr(), x.len(), batch, &mut t) };
-            if status != sys::TTZK_ERR_UNSUPPORTED {
-                check(status)?;
-                let trace = read_trace(t);
-                // SAFETY: the trace was created above and is released once, after it was copied.
-                unsafe { sys::ttzk_trace_destroy(t) };
-                return trace;
-            }
-            // this batch does not fit one program: from here on the model runs layer by layer
-            let (weights, biases) = self.kept.as_ref().ok_or_else(|| Error { status: sys::TTZK_ERR_INVALID_ARGUMENT, message: "forward: call load_parameters first".into() })?;
-            let mut cnn = cnn::Cnn::new(self.device, &self.layers, self.dtype, 7)?;
-            cnn.load(&self.layers, weights, biases)?;
-            *self.cnn.borrow_mut() = Some(cnn);
-        }
-        if let Some(cnn) = self.cnn.borrow().as_ref() {
-            return cnn.forward(&self.layers, x, batch);
+            check(unsafe { sys::ttzk_conv_model_forward(self.conv.get(), x.as_ptr(), x.len(), batch, &mut t) })?;
+            let trace = read_trace(t);
+            // SAFETY: the trace was created above and is released once, after it was copied.
+            unsafe { sys::ttzk_trace_destroy(t) };
+            return trace;
         }
         let mut t = ptr::null_mut();
         // SAFETY: `x` is valid for `x.len()` floats; `t` is a valid out pointer.
@@ -417,7 +420,7 @@ impl<'d> Model<'d> {
             // network of convolutions, which keeps the output of every layer in DRAM and takes a layer in pieces (a fully
             // connected layer is a convolution of a 1 x 1 map). From here on every forward pass of this model goes there.
             let Some((weights, biases)) = self.kept.as_ref().filter(|_| self.spill_ok && e.message.contains("of L1")) else { return Err(e) };
-            let Some(raw_layers) = conv_layers(&self.layers) else { return Err(e) };
+            let raw_layers = conv_layers(&self.layers);
             let mut conv = ptr::null_mut();
             // SAFETY: the pointers are valid for the call; the library copies the layer descriptions.
             if unsafe { sys::ttzk_conv_model_create(self.device.raw, raw_layers.as_ptr(), raw_layers.len(), self.dtype.raw(), &mut conv) } != sys::TTZK_OK {
@@ -449,19 +452,7 @@ impl Model<'_> {
     /// keep reading the quantized weights that are there. `None`: the model does not run that way (its float parameters are
     /// copied by every call).
     pub fn parameter_uploads(&self) -> Option<u32> {
-        (!self.conv.get().is_null() && self.cnn.borrow().is_none()).then_some(self.uploads)
-    }
-
-    /// [`Model::forward`] without the output of the last layer (`Trace::output` is empty): one read of the device less, for the
-    /// layers of a model with convolutions, whose accumulators the host requantizes.
-    pub(crate) fn forward_accumulators(&self, x: &[f32], batch: u32) -> Result<Trace> {
-        let mut t = ptr::null_mut();
-        // SAFETY: `x` is valid for `x.len()` floats; `t` is a valid out pointer.
-        check(unsafe { sys::ttzk_model_forward_accumulators(self.raw, x.as_ptr(), x.len(), batch, &mut t) })?;
-        let trace = read_trace(t);
-        // SAFETY: the trace was created above and is released once, after it was copied.
-        unsafe { sys::ttzk_trace_destroy(t) };
-        trace
+        (!self.conv.get().is_null()).then_some(self.uploads)
     }
 }
 
@@ -562,7 +553,7 @@ impl CardPool {
         let raw_layers: Vec<sys::ttzk_layer> =
             layers
                 .iter()
-                .map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, activation: l.activation.id(), leaky_slope: l.activation.slope() })
+                .map(|l| sys::ttzk_layer { in_features: l.in_features, out_features: l.out_features, activation: l.activation.abi_id(), leaky_slope: l.activation.slope() })
                 .collect();
         let options: Vec<sys::ttzk_layer_options> =
             layers.iter().map(|l| sys::ttzk_layer_options { bias: l.bias as u32, skip_from: l.skip_from.unwrap_or(sys::TTZK_NO_SKIP) }).collect();

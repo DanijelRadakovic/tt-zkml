@@ -96,6 +96,14 @@ constexpr uint32_t compute_nonce_arg(uint32_t layers) { return 1 + compute_args_
 constexpr uint32_t layer_arg_max_tiles = 4095;
 constexpr uint32_t layer_arg_max_n_tiles = 2047;
 constexpr uint32_t act_relu = 1, act_sigmoid = 2, act_tanh = 3, act_leaky = 6, act_softmax = 7, act_relu6 = 8;
+// sqrt, 1 / sqrt, exp, and the powers 2 .. 5 (a number each: the exponent of a power is `activation - act_pow_base`)
+constexpr uint32_t act_sqrt = 9, act_rsqrt = 10, act_exp = 11, act_pow2 = 12, act_pow5 = 15, act_pow_base = 10;
+constexpr bool act_is_pow(uint32_t a) { return a >= act_pow2 && a <= act_pow5; }
+// The exponents of the outputs of the activation exp, per exponent of its input from `lut_e_min` (activation_tables_exp.hpp,
+// `EXP_E_OUT`: tied in activation_bank.hpp; here for the kernels, which track the exponent of every layer).
+constexpr int32_t lut_e_min = -3;
+constexpr int16_t exp_e_out_narrow[19] = {-1459, -726, -360, -177, -85, -39, -16, -5, 1, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6};
+constexpr int16_t exp_e_out_wide[25] = {-11798, -5894, -2942, -1466, -728, -359, -175, -83, -37, -14, -2, 4, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
 /// The activations a layer word can name: 4 bits.
 constexpr uint32_t act_codes = 16;
 constexpr uint32_t lut_tables_per_activation = 19;  // one per exponent (activation_tables::N_E; tied in activation_bank.hpp)
@@ -209,7 +217,8 @@ constexpr int64_t layer_exponent(int64_t e_acc, int32_t ko, uint32_t activation_
 constexpr bool layer_arg_relu(uint32_t w) { return layer_arg_activation(w) == act_relu; }
 constexpr bool layer_arg_softmax(uint32_t w) { return layer_arg_activation(w) == act_softmax; }
 /// The activation of the layer maps 0 to 0: zero accumulators give an all-zero tensor (not after a sigmoid or a softmax).
-constexpr bool layer_arg_keeps_zero(uint32_t w) { return layer_arg_activation(w) != act_sigmoid && layer_arg_activation(w) != act_softmax; }
+constexpr bool activation_keeps_zero(uint32_t a) { return a != act_sigmoid && a != act_softmax && a != act_exp && a != act_rsqrt; }
+constexpr bool layer_arg_keeps_zero(uint32_t w) { return activation_keeps_zero(layer_arg_activation(w)); }
 /// The output of the layer's table activation has the fixed exponent 7.
 constexpr bool layer_arg_fixed(uint32_t w) {
     return layer_arg_activation(w) == act_sigmoid || layer_arg_activation(w) == act_tanh || layer_arg_activation(w) == act_softmax;
@@ -217,7 +226,8 @@ constexpr bool layer_arg_fixed(uint32_t w) {
 /// The number of tables of the layer's activation: one per exponent, one for a leaky ReLU, none without a table.
 constexpr uint32_t activation_tables_of(uint32_t activation, bool wide = false) {
     return activation <= act_relu ? 0u
-           : activation == act_leaky ? 1u
+           : activation == act_leaky || act_is_pow(activation) ? 1u
+           : activation == act_sqrt || activation == act_rsqrt ? 2u  // by the parity of the exponent
            : activation == act_softmax ? (wide ? lut_tables_softmax_wide : lut_tables_softmax)
            : (wide ? lut_tables_per_activation_wide : lut_tables_per_activation);
 }
@@ -226,6 +236,50 @@ static_assert(layer_arg_kt(layer_arg(4095, 1, 7)) == 4095 && layer_arg_nt(layer_
 static_assert(layer_arg_activation(layer_arg(4095, 2047, act_relu6)) == act_relu6 && layer_arg_nt(layer_arg(4095, 2047, 15)) == 2047 && (layer_arg(4095, 2047, 15) >> 27) == 0);
 static_assert(layer_arg_tables(layer_arg(1, 1, act_relu6)) == lut_tables_per_activation && !layer_arg_fixed(layer_arg(1, 1, act_relu6)) && layer_arg_keeps_zero(layer_arg(1, 1, act_relu6)));
 static_assert(layer_arg_softmax(layer_arg(1, 1, 7)) && layer_arg_fixed(layer_arg(1, 1, 3)) && !layer_arg_fixed(layer_arg(1, 1, 6)) && layer_arg_tables(layer_arg(1, 1, 6)) == 1);
+
+/// The index of the table of a layer's activation at the exponent `e` of its requantized values, among its `count` tables: by
+/// the parity that decides a square root, or the exponent clamped to the `count` exponents from `e_min`.
+constexpr uint32_t activation_table_index(uint32_t activation, int32_t e, uint32_t count, int32_t e_min, bool wide) {
+    const int32_t b = wide ? 10 : 7;
+    if (activation == act_sqrt) {
+        return static_cast<uint32_t>(e + b - 1) & 1u;
+    }
+    if (activation == act_rsqrt) {
+        return static_cast<uint32_t>(2 * b - 1 - e) & 1u;
+    }
+    if (count <= 1) {
+        return 0;
+    }
+    const int32_t e_max = e_min + static_cast<int32_t>(count) - 1;
+    return static_cast<uint32_t>((e < e_min ? e_min : (e > e_max ? e_max : e)) - e_min);
+}
+/// The exponent of the output of a layer whose requantized values have the exponent `e` (common/activation.hpp): the bits of the
+/// activations after a sigmoid, a tanh or a softmax; half of it after a square root; what was generated with its table after
+/// an exp; `e` itself after the others.
+constexpr int32_t activation_output_exponent(uint32_t activation, int32_t e, bool wide) {
+    const int32_t b = wide ? 10 : 7;
+    if (activation == act_sigmoid || activation == act_tanh || activation == act_softmax) {
+        return b;
+    }
+    if (activation == act_sqrt) {
+        return (e + b - 1) >> 1;  // (an arithmetic shift: the floor)
+    }
+    if (activation == act_rsqrt) {
+        return (2 * b - 1 - e) >> 1;
+    }
+    if (act_is_pow(activation)) {
+        const int32_t p = static_cast<int32_t>(activation - act_pow_base);
+        return p * e - (p - 1) * b;
+    }
+    if (activation == act_exp) {
+        const uint32_t i = activation_table_index(activation, e, wide ? 25 : 19, lut_e_min, wide);
+        return wide ? exp_e_out_wide[i] : exp_e_out_narrow[i];
+    }
+    return e;
+}
+static_assert(activation_output_exponent(act_sqrt, -3, false) == 1 && activation_output_exponent(act_sqrt, 7, false) == 6 && activation_output_exponent(act_rsqrt, 1, false) == 6);
+static_assert(activation_output_exponent(act_rsqrt, 14, false) == -1 && activation_output_exponent(act_pow2, 3, false) == -1 && activation_output_exponent(act_exp, 7, false) == 5);
+static_assert(activation_table_index(act_sqrt, -3, 2, 0, false) == 1 && activation_table_index(act_rsqrt, 0, 2, 0, false) == 1 && activation_table_index(act_exp, 99, 19, -3, false) == 18);
 
 /// Where the tables of the layers are in the bank, layer after layer: the layout of `LutLayout::make` (activation_bank.hpp), which the
 /// kernels replay so that it need not be an argument. An activation with a table per exponent has its tables once in the bank, at the place

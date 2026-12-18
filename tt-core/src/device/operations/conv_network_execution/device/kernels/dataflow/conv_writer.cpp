@@ -103,9 +103,15 @@ inline void go() {
     cb_push_back(cv::c_go, 1);
 }
 
-// The larger of two words of four bytes below 128 each (requantized values behind a ReLU: no sign bit), byte by byte.
+// The larger of two words of four sign-magnitude bytes (bit 7 the sign: an activation may give negative values), byte by byte.
+// A byte is compared by a key that is in the order of its value: `0x80 + magnitude` for a value that is not negative,
+// `0x7f - magnitude` for a negative one (so -0 is below +0, and the result of the two is +0).
+inline uint32_t order_key(uint32_t v) { return v ^ 0x80808080u ^ (((v >> 7) & 0x01010101u) * 0x7fu); }
 inline uint32_t max4(uint32_t a, uint32_t b) {
-    const uint32_t ge = ((a | 0x80808080u) - b) & 0x80808080u;  // bit 7 of a byte: a >= b
+    const uint32_t ka = order_key(a), kb = order_key(b);
+    // bit 7 of a byte: ka >= kb. The low seven bits by a subtraction that cannot borrow into the next byte, the top bits apart.
+    const uint32_t low = (ka | 0x80808080u) - (kb & 0x7f7f7f7fu);
+    const uint32_t ge = ((ka & ~kb) | (~(ka ^ kb) & low)) & 0x80808080u;
     const uint32_t mask = (ge >> 7) * 0xffu;
     return (a & mask) | (b & ~mask);
 }

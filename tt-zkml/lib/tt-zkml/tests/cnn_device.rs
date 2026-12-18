@@ -1,9 +1,8 @@
 //! Models with convolutions on the device (`Model::forward` of a model that is not all fully connected). Needs a card.
 //!
-//! Every model runs both ways: as ONE program of the device, in which the cores build the windows of the convolutions and pool
-//! themselves (where that program takes the model: f32, convolutions, max poolings and fully connected layers, a batch that fits
-//! the memory of a core), and layer by layer, the host building the windows between the calls (`ZKML_CNN_ONE_PROGRAM=0`, and
-//! whatever the one program does not take).
+//! A model with a convolution runs as ONE program of the device: the cores build the windows of the convolutions, pool, and apply
+//! the activations themselves, in f32 or bf16. (Until 2026-12-19 a model that program did not take ran layer by layer, with the
+//! host between the layers; that way is gone.)
 //!
 //! For every model: the trace of the device has the integers of the CPU execution (`NetworkWitness::simulate_model`: every
 //! accumulator, every output, the scalers), and `proof::prove` proves it for the verifier of the model.
@@ -49,15 +48,7 @@ fn model(layers: Vec<Layer>, seed: u64, dtype: Dtype) -> ModelFile {
 }
 
 fn run(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64) {
-    for one_program in [true, false] {
-        if one_program {
-            std::env::remove_var("ZKML_CNN_ONE_PROGRAM");
-        } else {
-            std::env::set_var("ZKML_CNN_ONE_PROGRAM", "0");
-        }
-        run_as(dev, &format!("{name}, {}", if one_program { "one program where it can be" } else { "layer by layer" }), m, images, seed);
-    }
-    std::env::remove_var("ZKML_CNN_ONE_PROGRAM");
+    run_as(dev, name, m, images, seed);
 }
 
 /// The device's trace of a model against the CPU execution, without the proof (for sizes whose proof takes minutes).
@@ -79,7 +70,7 @@ fn compare(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64, on
         assert!(lt.acc_values() == wit.acc[l], "{name}: the accumulators of layer {l}");
     }
     assert!(trace.output_values() == wit.output(), "{name}: the output");
-    assert_eq!(on_device.parameter_uploads().is_some(), one_program, "{name}: which way it ran");
+    assert_eq!(on_device.parameter_uploads().is_some(), one_program, "{name}: the program of the convolutions");
     println!("ok: {name} ({} layers, {images} images; one program, {ms:.1} ms, the first run {first_ms:.0} ms): the device's trace is the CPU's", m.layers.len());
 }
 
@@ -105,8 +96,8 @@ fn run_as(dev: &Device, name: &str, m: &ModelFile, images: usize, seed: u64) {
     assert_eq!(p.output, trace.dequantized_output(), "{name}: the proven output is the device's");
     // a second run gives the same trace
     assert!(on_device.forward(&x, images as u32).unwrap() == trace, "{name}: a second run");
-    // (which way it ran: `parameter_uploads` counts for a model that runs as one program only)
-    let how = if on_device.parameter_uploads().is_some() { "ran as one program" } else { "ran layer by layer" };
+    // (`parameter_uploads` counts for the program of the convolutions only; a fully connected model has the program of its own)
+    let how = if on_device.parameter_uploads().is_some() { "the one program of the convolutions" } else { "the program of the fully connected layers" };
     println!("ok: {name} ({} layers, {images} images; {how}): the device's trace is the CPU's, proven and verified", m.layers.len());
 }
 
@@ -127,6 +118,40 @@ fn main() {
     ];
     run(&dev, "a small VGG", &model(vgg.clone(), 11, Dtype::F32), 2, 21);
     run(&dev, "a small VGG, one image", &model(vgg.clone(), 12, Dtype::F32), 1, 22);
+    // sqrt, 1 / sqrt, exp and powers, whose output has an exponent of its own: on a fully connected model and behind a convolution
+    for act in [Sqrt, Rsqrt, Exp, Pow(2), Pow(3)] {
+        // (a fully connected model is the single program of the device: features and batch in multiples of 32)
+        let dense = vec![Layer::new(64, 96, act), Layer::new(96, 64, Relu), Layer::new(64, 32, act), Layer::new(32, 32, None)];
+        // (exp is for small values: of a value of 10 or more it leaves every exponent a later layer can have, and with a
+        // negative largest value all its results are 0. Its models have weights of a twentieth.)
+        let scaled = |mut m: ModelFile| {
+            if act == Exp {
+                m.weights.iter_mut().flatten().for_each(|w| *w *= 0.05);
+            }
+            m
+        };
+        run(&dev, &format!("a fully connected model with {act:?}"), &scaled(model(dense, 41, Dtype::F32)), 32, 51);
+        let conv = vec![Layer::conv2d(8, 8, 3, 3, 8, act).with_padding(1), Layer::max_pool2d(8, 8, 8), Layer::flat(4, 4, 8, 16, act), Layer::new(16, 10, None)];
+        run(&dev, &format!("a convolution with {act:?}"), &scaled(model(conv, 42, Dtype::Bf16)), 2, 52);
+    }
+    // Every table activation in the one program: between convolutions, in front of a max pooling (tanh, swish, gelu, a leaky ReLU
+    // and an odd power give negative values: the pooling compares values with a sign), on a layer whose output a later layer
+    // adds, and on the last layer, where the host applies it; in f32 and bf16.
+    for (i, act) in [Sigmoid, Tanh, Swish, Gelu, LeakyRelu(0.2), Relu6, Pow(3), Softmax].into_iter().enumerate() {
+        // (a power on every layer multiplies the exponent from layer to layer, out of the range of a float: on the first one;
+        // a softmax is the activation of the last layer only)
+        let inner = if matches!(act, Softmax | Pow(_)) { Tanh } else { act };
+        let layers = vec![
+            Layer::conv2d(8, 8, 3, 3, 8, if matches!(act, Pow(_)) { act } else { inner }).with_padding(1),
+            Layer::conv2d(8, 8, 8, 3, 8, inner).with_padding(1).with_skip(0),
+            Layer::max_pool2d(8, 8, 8),
+            Layer::conv2d(4, 4, 8, 3, 40, inner).with_padding(1),
+            Layer::flat(4, 4, 40, 32, inner),
+            Layer::new(32, 10, if matches!(act, Pow(_)) { None } else { act }),
+        ];
+        let dtype = if i % 2 == 0 { Dtype::F32 } else { Dtype::Bf16 };
+        run(&dev, &format!("convolutions with {act:?} ({dtype:?})"), &model(layers, 44 + i as u64, dtype), 2, 54 + i as u64);
+    }
     // the same with ReLU6 (the activation of the MobileNets): the host cuts the requantized values of a layer at 6
     let relu6: Vec<Layer> = vgg.iter().map(|l| if l.activation == Relu { Layer { activation: Relu6, ..l.clone() } } else { l.clone() }).collect();
     run(&dev, "a small VGG with ReLU6", &model(relu6, 14, Dtype::F32), 2, 24);
@@ -156,7 +181,7 @@ fn main() {
     run(&dev, "a stride of 2 and an odd map", &model(odd, 20, Dtype::F32), 3, 30);
 
     // Skip connections: residual blocks `relu(conv(conv(x)) + x)`, a layer that adds the layer in front of it, two saved outputs
-    // at a time, and blocks behind a pooling. (The output of a pooling as the source runs layer by layer only.)
+    // at a time, and blocks behind a pooling.
     let residual = vec![
         Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1),              // 0
         Layer::conv2d(8, 8, 8, 3, 8, Relu).with_padding(1),              // 1
@@ -207,7 +232,7 @@ fn main() {
     run(&dev, "a ResNet-20-like network (identity blocks)", &model(resnet, 56, Dtype::F32), 1, 57);
 
     // A projection shortcut: `relu(conv(conv(x)) + proj(x))`, the projection a 1 x 1 convolution with the stride 2 that reads
-    // what the block's first convolution reads (a branch: such a model runs layer by layer).
+    // what the block's first convolution reads (a branch).
     let conv = |h: u32, c: u32, k: u32, stride: u32, pad: u32, n: u32, act| Layer { geo: Geo::Conv { h, w: h, c, kh: k, kw: k, stride, depthwise: false, pad }, ..Layer::new(c * k * k, n, act) };
     let projection = vec![
         conv(8, 3, 3, 1, 1, 8, Relu),
@@ -237,6 +262,11 @@ fn main() {
     run(&dev, "LeNet-5 with max pooling", &model(lenet(true), 14, Dtype::F32), 3, 24);
     // the average pooling: a depthwise convolution with the weights 1/4
     run(&dev, "LeNet-5 with average pooling", &model(lenet(false), 15, Dtype::F32), 1, 25);
+    // (the weights of an average pooling left out of the model: filled in where the model is loaded and where it is proven)
+    let mut left_out = model(lenet(false), 15, Dtype::F32);
+    left_out.layers.iter().zip(left_out.weights.iter_mut()).filter(|(l, _)| l.is_avg_pool2d()).for_each(|(_, w)| w.clear());
+    assert!(left_out.weights.iter().filter(|w| w.is_empty()).count() == 2);
+    run(&dev, "LeNet-5 with average pooling, its weights left out", &left_out, 1, 25);
 
     // a convolution with 1152 input features: run in two parts of them, the host adds the accumulators
     let wide = vec![
@@ -288,9 +318,9 @@ fn main() {
         // back to the first ones
         on.load_parameters_with(&m.weights, &m.biases).unwrap();
         assert!(on.forward(&x, 1).unwrap() == first);
-        // a model that runs layer by layer has no such count
-        let avg = model(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu).with_padding(1), Layer::avg_pool2d(8, 8, 8), Layer::flat(4, 4, 8, 10, None)], 43, Dtype::Bf16);
-        assert_eq!(Model::new(&dev, &avg.layers, avg.dtype).unwrap().parameter_uploads(), Option::None);
+        // a fully connected model, which has the program of its own, has no such count
+        let fc = vec![Layer::new(32, 32, Relu), Layer::new(32, 32, None)];
+        assert_eq!(Model::new(&dev, &fc, Dtype::Bf16).unwrap().parameter_uploads(), Option::None);
         println!("ok: the same parameters are loaded once; changed parameters replace them");
     }
 
@@ -315,8 +345,9 @@ fn main() {
 
     // what such a model cannot have on the device
     let refused = |layers: Vec<Layer>, bits: u32| Model::with_activation_bits(&dev, &layers, Dtype::F32, bits).is_err();
-    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Sigmoid)], 7), "a table activation");
     assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu)], 10), "10-bit activations");
     assert!(refused(vec![Layer::max_pool2d(8, 8, 3), Layer::flat(4, 4, 3, 10, None)], 7), "a pooling first");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Softmax), Layer::flat(6, 6, 8, 10, None)], 7), "a softmax that is not on the last layer");
+    assert!(refused(vec![Layer::conv2d(8, 8, 3, 3, 8, Relu), Layer::max_pool2d(6, 6, 8)], 7), "a pooling as the last layer");
     println!("ok: refused what a model with convolutions cannot have on the device");
 }

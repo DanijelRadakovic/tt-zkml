@@ -117,7 +117,7 @@ ALWI void save_end(uint32_t slot, uint32_t tiles) {
 // activation buffer, or the output ring when `last`).
 ALWI void run_layer(
     uint32_t l,
-    uint32_t cb_in, uint32_t cb_next, uint32_t Kt, uint32_t Nt, bool relu, uint32_t lut_base, uint32_t lut_count, bool lut_fixed, bool softmax, bool last,
+    uint32_t cb_in, uint32_t cb_next, uint32_t Kt, uint32_t Nt, bool relu, uint32_t lut_base, uint32_t lut_count, uint32_t lut_fixed, bool softmax, bool last,
     bool bias, uint32_t skip, uint32_t save, bool keeps_zero) {
 #ifdef PROFILE_KERNEL
     {  // profiling only: how long compute waits for the first tile of this layer's weights (the reader is behind)
@@ -248,7 +248,7 @@ void kernel_main() {
         const bool relu = net::layer_arg_relu(w);
         const uint32_t lut_base = lut_cursor.next(net::layer_arg_activation(w), WIDE);  // the same on the three RISC-Vs; the pack RISC-V uses it
         const uint32_t lut_count = net::layer_arg_tables(w, WIDE);
-        const bool lut_fixed = net::layer_arg_fixed(w);
+        const uint32_t lut_fixed = net::layer_arg_activation(w);  // (the activation: what the exponent of the output follows from)
         const bool softmax = net::layer_arg_softmax(w);
         const bool odd = (l & 1) != 0;
         run_layer(

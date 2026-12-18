@@ -527,6 +527,10 @@ fn float_forward(net: &Network) -> Vec<f32> {
                 Activation::Gelu => 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044715 * *v * *v)).tanh()),
                 Activation::LeakyRelu(slope) => if *v >= 0.0 { *v } else { slope * *v },
                 Activation::Relu6 => v.clamp(0.0, 6.0),
+                Activation::Sqrt => v.max(0.0).sqrt(),
+                Activation::Rsqrt => if *v > 0.0 { 1.0 / v.sqrt() } else { 0.0 },
+                Activation::Exp => v.exp(),
+                Activation::Pow(p) => v.powi(p as i32),
                 Activation::Softmax => *v, // row-wise: below
             }
         });

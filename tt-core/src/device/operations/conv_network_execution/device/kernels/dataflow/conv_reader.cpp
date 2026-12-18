@@ -35,6 +35,7 @@ constexpr uint32_t CAP_TAB = get_compile_time_arg_val(3);
 constexpr uint32_t CAP_QW = get_compile_time_arg_val(4);
 constexpr uint32_t CAP_BF = get_compile_time_arg_val(5);
 constexpr uint32_t CAP_SKIP = get_compile_time_arg_val(6);
+constexpr uint32_t LUT_TILES = get_compile_time_arg_val(7);  // the tables of the table activations (0: none)
 constexpr uint32_t BATCH = 8;  // tiles per barrier
 constexpr uint32_t f32_tile = 4096, u8_tile = 1024, word_tile = 4096;
 
@@ -64,12 +65,13 @@ inline void wait_go() {
 
 void kernel_main() {
     const uint32_t col = get_arg_val<uint32_t>(5);
-    constexpr auto act_args = TensorAccessorArgs<7>();
+    constexpr auto act_args = TensorAccessorArgs<8>();
     constexpr auto g_args = TensorAccessorArgs<act_args.next_compile_time_args_offset()>();
     constexpr auto tab_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<tab_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto acc_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
+    constexpr auto lut_args = TensorAccessorArgs<acc_args.next_compile_time_args_offset()>();
     const auto store = TensorAccessor(act_args, get_arg_val<uint32_t>(1), u8_tile);
     const auto tables = TensorAccessor(tab_args, get_arg_val<uint32_t>(3), word_tile);
     const auto accs = TensorAccessor(acc_args, get_arg_val<uint32_t>(4), word_tile);
@@ -78,6 +80,11 @@ void kernel_main() {
     if constexpr (G_TILES != 0) {
         const auto g = TensorAccessor(g_args, get_arg_val<uint32_t>(2), u8_tile);
         fill(cv::c_g, G_TILES, G_TILES, u8_tile, [&](uint32_t t) { return g.get_noc_addr(t); });
+    }
+    // the tables of the activations: resident for the whole program (the pack RISC-V of the core waits for them, act_lut.hpp)
+    if constexpr (LUT_TILES != 0) {
+        const auto lut = TensorAccessor(lut_args, get_arg_val<uint32_t>(6), u8_tile);
+        fill(cv::c_lut, LUT_TILES, LUT_TILES, u8_tile, [&](uint32_t t) { return lut.get_noc_addr(t); });
     }
     const uint32_t hdr_addr = get_write_ptr(cv::c_hdr);
     volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdr_addr);

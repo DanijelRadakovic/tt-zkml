@@ -34,6 +34,15 @@ enum class Activation : uint32_t {
     Softmax = 7,
     /// `min(max(x, 0), 6)`: the table `min(max(r, 0), RNE(6 * 2^e))` at the exponent e of the layer; the output keeps the exponent.
     ReLU6 = 8,
+    /// Four functions whose output has an exponent that follows from that of the input (common/activation.hpp): the square root
+    /// (0 for a negative value), its inverse (the largest value for 0), exp, and the powers 2 to 5.
+    Sqrt = 9,
+    Rsqrt = 10,
+    Exp = 11,
+    Pow2 = 12,
+    Pow3 = 13,
+    Pow4 = 14,
+    Pow5 = 15,
 };
 
 /**

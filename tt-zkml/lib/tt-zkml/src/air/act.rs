@@ -38,6 +38,10 @@ use super::spec::Activation;
 pub mod tables;
 #[path = "act_tables_wide.rs"]
 pub mod wide_tables;
+#[path = "act_tables_exp.rs"]
+pub mod exp_tables;
+// (the activation exp has a table for the exponents the other generated tables have: one index for all of them)
+const _: () = assert!(exp_tables::E_MIN == tables::E_MIN && exp_tables::N_E == tables::N_E && exp_tables::wide::E_MIN == wide_tables::E_MIN && exp_tables::wide::N_E == wide_tables::N_E);
 use super::spec::BITS_WIDE;
 
 /// Entries of a table for activations of `bits` bits: `r` in `-qmax ..= qmax`.
@@ -116,6 +120,50 @@ pub fn relu6_level(e: i64) -> i32 {
     ((v + (1u64 << (s - 1)) - 1 + ((v >> s) & 1)) >> s) as i32
 }
 
+fn isqrt(n: u128) -> u128 {
+    let mut y = (n as f64).sqrt() as u128;
+    while y * y > n {
+        y -= 1;
+    }
+    while (y + 1) * (y + 1) <= n {
+        y += 1;
+    }
+    y
+}
+
+/// `RNE(sqrt(num / den))`, exactly (`den > 0`): the floor of the root, one more if the value is above its half step
+/// (`4 num > (2 y + 1)^2 den`), and on the half step itself the even one.
+pub fn round_sqrt(num: u128, den: u128) -> i32 {
+    let y = isqrt(num / den);
+    let (lhs, rhs) = (4 * num, (2 * y + 1) * (2 * y + 1) * den);
+    (if lhs > rhs || (lhs == rhs && y % 2 == 1) { y + 1 } else { y }) as i32
+}
+
+/// The square root: table `index` (0 or 1) for activations of `bits` bits. With `e_out = floor((e + bits - 1) / 2)` the value
+/// `sqrt(r * 2^-e) * 2^e_out` is `sqrt(r * 2^(bits - 1 - index))`, `index` the parity of `e + bits - 1`: at most
+/// `sqrt(2^(bits - 1) * Q) < Q`. 0 for `r <= 0`.
+fn sqrt_entry(r: i32, index: usize, bits: u32) -> i32 {
+    if r <= 0 { 0 } else { round_sqrt((r as u128) << (bits as usize - 1 - index), 1) }
+}
+
+/// The inverse square root: with `e_out = floor((2 bits - 1 - e) / 2)` the value `2^e_out / sqrt(r * 2^-e)` is
+/// `sqrt(2^(2 bits - 1 - index) / r)`, `index` the parity of `2 bits - 1 - e`: at most `sqrt(2^(2 bits - 1)) < Q`. The largest
+/// value for `r = 0` (the limit), 0 for a negative `r`.
+fn rsqrt_entry(r: i32, index: usize, bits: u32) -> i32 {
+    match r {
+        0 => qmax_of(bits),
+        r if r < 0 => 0,
+        r => round_sqrt(1u128 << (2 * bits as usize - 1 - index), r as u128),
+    }
+}
+
+/// The power `p`: `RNE(r^p / 2^((p - 1) bits))` with the sign of `r^p`; below `Q` in magnitude, since `|r| < 2^bits`.
+fn pow_entry(r: i32, p: u32, bits: u32) -> i32 {
+    let (mag, s) = ((r.unsigned_abs() as u128).pow(p), (p - 1) * bits);
+    let q = ((mag + (1u128 << (s - 1)) - 1 + ((mag >> s) & 1)) >> s) as i32;
+    if r < 0 && p % 2 == 1 { -q } else { q }
+}
+
 /// The ReLU6 of the requantized value `r` at the exponent of the table `index` of activations of `bits` bits.
 fn relu6(r: i32, index: usize, bits: u32) -> i32 {
     let e_min = if bits == BITS_WIDE { wide_tables::E_MIN } else { tables::E_MIN };
@@ -136,13 +184,13 @@ impl Activation {
 
     /// Whether the activation is a lookup table on the requantized value (everything but none and ReLU).
     pub fn is_table(&self) -> bool {
-        self.per_exponent() || matches!(self, Activation::LeakyRelu(_))
+        self.per_exponent() || matches!(self, Activation::LeakyRelu(_) | Activation::Sqrt | Activation::Rsqrt | Activation::Pow(_))
     }
 
     /// A table activation with a table per exponent of the generated range: the generated ones, and the ReLU6, whose tables
     /// are computed ([`relu6_level`]).
     fn per_exponent(&self) -> bool {
-        self.generated().is_some() || *self == Activation::Relu6
+        self.generated().is_some() || matches!(self, Activation::Relu6 | Activation::Exp)
     }
 
     /// Whether the activation needs a table component in the circuit: a table activation, or the softmax (its table of exp).
@@ -159,7 +207,9 @@ impl Activation {
     pub fn n_tables_bits(&self, bits: u32) -> usize {
         let wide = bits == BITS_WIDE;
         match self {
-            Activation::LeakyRelu(_) => 1,
+            Activation::LeakyRelu(_) | Activation::Pow(_) => 1,
+            // (the parity of the exponent decides)
+            Activation::Sqrt | Activation::Rsqrt => 2,
             Activation::Softmax => if wide { wide_tables::SOFTMAX_N_E } else { tables::SOFTMAX_N_E },
             a if a.per_exponent() => if wide { wide_tables::N_E } else { tables::N_E },
             _ => 0,
@@ -177,6 +227,8 @@ impl Activation {
         match (self, bits == BITS_WIDE) {
             (Activation::Softmax, false) => softmax_exponent_index(e),
             (Activation::Softmax, true) => clamp(wide_tables::SOFTMAX_E_MIN, wide_tables::SOFTMAX_E_MAX),
+            (Activation::Sqrt, _) => (e + bits as i64 - 1).rem_euclid(2) as usize,
+            (Activation::Rsqrt, _) => (2 * bits as i64 - 1 - e).rem_euclid(2) as usize,
             (a, false) if a.per_exponent() => exponent_index(e),
             (a, true) if a.per_exponent() => clamp(wide_tables::E_MIN, wide_tables::E_MAX),
             _ => 0,
@@ -204,6 +256,16 @@ impl Activation {
 
     /// Table `index` of a table activation for activations of `bits` bits: `T[r + qmax]`. `None` as [`Activation::table`].
     pub fn table_bits(&self, index: usize, bits: u32) -> Option<Vec<i32>> {
+        let q = qmax_of(bits);
+        match self {
+            Activation::Sqrt if index < 2 => return Some((-q..=q).map(|r| sqrt_entry(r, index, bits)).collect()),
+            Activation::Rsqrt if index < 2 => return Some((-q..=q).map(|r| rsqrt_entry(r, index, bits)).collect()),
+            Activation::Pow(p) if index == 0 && self.validate().is_ok() => return Some((-q..=q).map(|r| pow_entry(r, *p, bits)).collect()),
+            Activation::Exp if bits == BITS_WIDE => return exp_tables::wide::EXP_TABLES.get(index).map(|t| t.iter().map(|&v| v as i32).collect()),
+            Activation::Exp => return exp_tables::EXP_TABLES.get(index).map(|t| t.iter().map(|&v| v as i32).collect()),
+            Activation::Sqrt | Activation::Rsqrt | Activation::Pow(_) => return None,
+            _ => {}
+        }
         if bits != BITS_WIDE {
             return self.table(index).map(|t| t.iter().map(|&v| v as i32).collect());
         }
@@ -236,7 +298,19 @@ impl Activation {
 
     /// [`Activation::output_exponent`] for activations of `bits` bits: sigmoid, tanh and softmax are in units of `2^-bits`.
     pub fn output_exponent_bits(&self, e: i64, bits: u32) -> i64 {
-        if matches!(self, Activation::Sigmoid | Activation::Tanh | Activation::Softmax) { if bits == BITS_WIDE { BITS_WIDE as i64 } else { FIXED_EXPONENT } } else { e }
+        let b = bits as i64;
+        match self {
+            Activation::Sigmoid | Activation::Tanh | Activation::Softmax => if bits == BITS_WIDE { BITS_WIDE as i64 } else { FIXED_EXPONENT },
+            Activation::Sqrt => (e + b - 1).div_euclid(2),
+            Activation::Rsqrt => (2 * b - 1 - e).div_euclid(2),
+            Activation::Pow(p) => *p as i64 * e - (*p as i64 - 1) * b,
+            // (the exponent that was generated with the table of `e`)
+            Activation::Exp => {
+                let index = self.table_index_bits(e, bits);
+                (if bits == BITS_WIDE { exp_tables::wide::EXP_E_OUT[index] } else { exp_tables::EXP_E_OUT[index] }) as i64
+            }
+            _ => e,
+        }
     }
 
     /// [`Activation::apply`] for activations of `bits` bits.
@@ -267,6 +341,12 @@ impl Activation {
 
     /// Table `index` of a table activation: `T[r + 127]`. `None` for a leaky ReLU whose slope is not valid.
     pub fn table(&self, index: usize) -> Option<[i8; TABLE_LEN]> {
+        if matches!(self, Activation::Sqrt | Activation::Rsqrt | Activation::Exp | Activation::Pow(_)) {
+            let rows = self.table_bits(index, 7)?;
+            let mut t = [0i8; TABLE_LEN];
+            t.iter_mut().zip(&rows).for_each(|(a, &v)| *a = v as i8);
+            return Some(t);
+        }
         match self {
             Activation::LeakyRelu(slope) if index == 0 && self.validate().is_ok() => {
                 let mut t = [0i8; TABLE_LEN];
@@ -288,7 +368,7 @@ impl Activation {
 
     /// The exponent of the output of a layer whose requantized values have the exponent `e`.
     pub fn output_exponent(&self, e: i64) -> i64 {
-        if matches!(self, Activation::Sigmoid | Activation::Tanh | Activation::Softmax) { FIXED_EXPONENT } else { e }
+        self.output_exponent_bits(e, 7)
     }
 
     /// The activation of the requantized value `r` at the exponent `e`. Not a table activation: `r` itself (the ReLU is applied to the accumulator,
@@ -470,6 +550,76 @@ mod tests {
         assert_eq!(Activation::Sigmoid.output_exponent(-5), 7);
         assert_eq!(Activation::Swish.output_exponent(-5), -5);
         assert_eq!(Activation::Relu.apply(0, -9), Some(-9));
+    }
+
+    #[test]
+    fn sqrt_rsqrt_exp_and_pow_are_their_definitions() {
+        use Activation::*;
+        // What a table means: the entry of r at the exponent e, in units of 2^-e_out, is f(r * 2^-e) rounded: within half a unit
+        // (and a little for the floats of this test). For every entry of every table of both widths.
+        let f = |act: &Activation, x: f64| -> f64 {
+            match act {
+                Sqrt => x.max(0.0).sqrt(),
+                Rsqrt => if x > 0.0 { 1.0 / x.sqrt() } else { 0.0 },
+                Exp => x.exp(),
+                Pow(p) => x.powi(*p as i32),
+                _ => unreachable!(),
+            }
+        };
+        for bits in [7u32, 10] {
+            let q = qmax_of(bits);
+            for act in [Sqrt, Rsqrt, Exp, Pow(2), Pow(3), Pow(4), Pow(5)] {
+                assert!(act.is_table() && act.has_table() && act.validate().is_ok());
+                // (exp: the exponents of its tables; outside them the table of the nearest one is used, with its exponent)
+                let range: Vec<i64> = if act == Exp { (tables::E_MIN as i64..=if bits == 10 { wide_tables::E_MAX } else { tables::E_MAX } as i64).collect() } else { (-9..=24).collect() };
+                for e in range {
+                    let e_out = act.output_exponent_bits(e, bits);
+                    let rows = act.table_rows_bits(act.table_index_bits(e, bits), bits).unwrap();
+                    assert_eq!(rows.len(), 2 * q as usize + 1);
+                    let mut largest = 0;
+                    for (r, t) in rows {
+                        assert_eq!(act.apply_bits(e, r, bits), Some(t));
+                        assert!(t.abs() <= q, "{act:?} {bits} bits e {e} r {r}: {t}");
+                        largest = largest.max(t.abs());
+                        // (the two values this file defines: 1 / sqrt(0) is the largest value, of a negative number 0)
+                        if act == Rsqrt && r == 0 {
+                            assert_eq!(t, q);
+                            continue;
+                        }
+                        let x = r as f64 * 2f64.powi(-e as i32);
+                        // (exp at a small exponent: e^1000 * 2^-1459, in one exponential)
+                        let want = if act == Exp { (x + e_out as f64 * std::f64::consts::LN_2).exp() } else { f(&act, x) * 2f64.powf(e_out as f64) };
+                        assert!((t as f64 - want).abs() <= 0.5 + 1e-6 * want.abs().max(1.0), "{act:?} {bits} bits e {e} r {r}: {t}, the function gives {want} (e_out {e_out})");
+                    }
+                    // the exponent of the output is the largest that fits: the largest entry is in the upper half of the range
+                    // (a power p loses up to p - 1 of the bits by the choice of 2^bits for Q; 1 / sqrt has its largest at r = 1)
+                    let floor = match act { Pow(p) => q - (p as i32 - 1) * q / 100 - p as i32, _ => q / 2 };
+                    assert!(largest >= floor, "{act:?} {bits} bits e {e}: the largest entry is {largest}");
+                }
+            }
+        }
+        // the exponents of the outputs
+        assert_eq!([Sqrt.output_exponent_bits(8, 7), Sqrt.output_exponent_bits(7, 7), Sqrt.output_exponent_bits(-3, 7), Sqrt.output_exponent_bits(7, 10)], [7, 6, 1, 8]);
+        assert_eq!([Rsqrt.output_exponent_bits(0, 7), Rsqrt.output_exponent_bits(1, 7), Rsqrt.output_exponent_bits(2, 7), Rsqrt.output_exponent_bits(0, 10)], [6, 6, 5, 9]);
+        assert_eq!([Pow(2).output_exponent_bits(7, 7), Pow(2).output_exponent_bits(3, 7), Pow(3).output_exponent_bits(7, 7), Pow(2).output_exponent_bits(10, 10)], [7, -1, 7, 10]);
+        assert_eq!([Exp.output_exponent_bits(7, 7), Exp.output_exponent_bits(15, 7), Exp.output_exponent_bits(99, 7), Exp.output_exponent_bits(-3, 7), Exp.output_exponent_bits(-99, 7)], [5, 6, 6, -1459, -1459]);
+        // some entries by hand: sqrt(49 / 128) * 64 = 39.6; 1 / sqrt(4 / 128) * 8 = 45.25; (100 / 128)^2 * 128 = 78.1; exp(0) * 2^5 = 32
+        assert_eq!((Sqrt.apply(7, 49), Rsqrt.apply(7, 4), Pow(2).apply(7, 100), Exp.apply(7, 0)), (Some(40), Some(45), Some(78), Some(32)));
+        assert_eq!((Sqrt.apply(7, -5), Rsqrt.apply(7, -5), Pow(3).apply(7, -100), Pow(2).apply(7, -100)), (Some(0), Some(0), Some(-61), Some(78)));
+        // exact roots and ties of the rounding: sqrt(2^12 / 4) = 32, sqrt(1 / 4) = 0.5 -> 0 (even), sqrt(9 / 4) = 1.5 -> 2
+        assert_eq!([round_sqrt(4096, 4), round_sqrt(1, 4), round_sqrt(9, 4), round_sqrt(2, 1), round_sqrt(3, 1), round_sqrt(1 << 60, 1)], [32, 0, 2, 1, 2, 1 << 30]);
+        // what is not a power, and the ids and names
+        assert!(Pow(1).validate().is_err() && Pow(6).validate().is_err() && Pow(6).table_bits(0, 7).is_none() && Sqrt.table_bits(2, 7).is_none());
+        assert_eq!([Sqrt.id(), Rsqrt.id(), Exp.id(), Pow(4).id()], [9, 10, 11, 12]);
+        assert_eq!([Sqrt.abi_id(), Exp.abi_id(), Pow(2).abi_id(), Pow(5).abi_id()], [9, 11, 12, 15]);
+        assert!(Pow(2) != Pow(3) && Pow(2) == Pow(2) && Pow(4).param_bits() == 4);
+        assert_eq!(serde_json::to_string(&[Sqrt, Rsqrt, Exp, Pow(2)]).unwrap(), r#"["sqrt","rsqrt","exp",{"pow":2}]"#);
+        assert!(!Exp.keeps_zero() && !Rsqrt.keeps_zero() && Sqrt.keeps_zero() && Pow(3).keeps_zero());
+        // the generated tables of exp are the generated ones (their checksum: the entries, then the exponents of the outputs)
+        let fnv = |values: &mut dyn Iterator<Item = (i64, u32)>| values.fold(0xCBF2_9CE4_8422_2325u64, |h, (v, bytes)| (0..bytes).fold(h, |h, b| (h ^ ((v as u64 >> (8 * b)) & 0xFF)).wrapping_mul(0x0100_0000_01B3)));
+        let narrow = fnv(&mut exp_tables::EXP_TABLES.iter().flatten().map(|&v| (v as i64, 1))) ^ fnv(&mut exp_tables::EXP_E_OUT.iter().map(|&v| (v as i64, 4)));
+        let wide = fnv(&mut exp_tables::wide::EXP_TABLES.iter().flatten().map(|&v| (v as i64, 2))) ^ fnv(&mut exp_tables::wide::EXP_E_OUT.iter().map(|&v| (v as i64, 4)));
+        assert_eq!((narrow, wide), (exp_tables::CHECKSUM, exp_tables::wide::CHECKSUM));
     }
 
     #[test]

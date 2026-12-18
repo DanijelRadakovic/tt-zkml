@@ -786,3 +786,63 @@ fn vgg11_and_vgg16_at_full_size() {
         println!("{name}: verified in {:.1} s (with the key of the model built for it)", t.elapsed().as_secs_f64());
     }
 }
+
+/// The weights of an average pooling are not parameters of a model: left out (an empty tensor) they are filled in as 1/4, in
+/// the execution, the commitment and the proof alike; given, they must be 1/4. A model directory has no file for them, nor for
+/// a max pooling.
+#[test]
+fn the_weights_of_an_average_pooling_are_filled_in() {
+    let given = model(lenet5_with(16, 1, false), 31, true);
+    let pools: Vec<usize> = given.layers.iter().enumerate().filter(|(_, l)| l.is_avg_pool2d()).map(|(i, _)| i).collect();
+    assert_eq!(pools.len(), 2, "LeNet-5 has two poolings");
+    assert!(pools.iter().all(|&l| given.weights[l] == Layer::avg_pool_weights(given.layers[l].out_features)));
+    let mut left_out = given.clone();
+    pools.iter().for_each(|&l| left_out.weights[l].clear());
+    assert_eq!(left_out.completed().unwrap().weights, given.weights);
+    assert!(matches!(given.completed().unwrap(), std::borrow::Cow::Borrowed(_)), "nothing to fill in: no copy");
+
+    let x = lcg(7, 2 * 256, 0.0, 1.0);
+    let (a, b) = (NetworkWitness::simulate_model(&given, 2, &x).unwrap(), NetworkWitness::simulate_model(&left_out, 2, &x).unwrap());
+    assert!(a.acc == b.acc && a.out == b.out && a.q_w == b.q_w && a.specs == b.specs, "the same execution");
+    // one model: the same commitment, of either kind, and a proof of one verifies against the other
+    let (pa, pb) = (PublicInputs::new(&given, &x).unwrap(), PublicInputs::new(&left_out, &x).unwrap());
+    assert_eq!(pa.model, pb.model);
+    assert_eq!(proof::ModelCommitment::new_quantized(&given).unwrap(), proof::ModelCommitment::new_quantized(&left_out).unwrap());
+    let p = prove_witness(&b).unwrap();
+    proof::verify(&p, &pa).unwrap();
+
+    // other weights in a layer of this shape: refused wherever a model enters
+    let mut wrong = given.clone();
+    wrong.weights[pools[0]][3] = 0.5;
+    assert!(wrong.completed().is_err());
+    let e = NetworkWitness::simulate_model(&wrong, 2, &x).unwrap_err().to_string();
+    assert!(e.contains("an average pooling has the weights 1/4"), "{e}");
+    assert!(PublicInputs::new(&wrong, &x).is_err() && proof::ModelCommitment::new_quantized(&wrong).is_err());
+    // (a tensor of another size is not filled in or judged here: the shapes are checked where they always were)
+    let mut short = given.clone();
+    short.weights[pools[0]].pop();
+    assert!(short.completed().is_ok() && NetworkWitness::simulate_model(&short, 2, &x).is_err());
+    // a depthwise 2 x 2 convolution with a bias (or an activation) is not a pooling: it keeps its own weights
+    let mut learned = given.clone();
+    learned.layers[pools[0]].bias = true;
+    learned.biases.resize(learned.layers.len(), Vec::new());
+    learned.biases[pools[0]] = vec![0.0; learned.layers[pools[0]].out_features as usize];
+    learned.weights[pools[0]][3] = 0.5;
+    assert!(!learned.layers[pools[0]].is_avg_pool2d() && learned.completed().is_ok());
+    assert_ne!(NetworkWitness::simulate_model(&learned, 2, &x).unwrap().out, a.out);
+
+    // a model directory: no file of weights for a pooling (average or max), and the model read back is the model
+    for (name, m) in [("avg", &left_out), ("max", &model(lenet5_with(16, 1, true), 32, true))] {
+        let dir = std::env::temp_dir().join(format!("tt_zkml_pool_weights_{}_{name}", std::process::id()));
+        tt_zkml::modelfile::save_model(&dir, m).unwrap();
+        let back = tt_zkml::modelfile::load_model(&dir).unwrap();
+        let want = m.completed().unwrap();
+        assert!(back.layers == want.layers && back.weights == want.weights && back.biases == want.biases, "{name}: the model read back");
+        for (l, layer) in m.layers.iter().enumerate() {
+            let pooling = layer.is_avg_pool2d() || layer.weights() == 0;
+            assert_eq!(dir.join(format!("w{l}.f32")).exists(), !pooling, "{name}: the file of layer {l}");
+        }
+        assert_eq!(NetworkWitness::simulate_model(&back, 2, &x).unwrap().out, NetworkWitness::simulate_model(m, 2, &x).unwrap().out);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

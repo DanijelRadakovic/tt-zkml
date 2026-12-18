@@ -591,6 +591,10 @@ With $x = r dot 2^(-e)$ and $op("rne")$ = round half to even, the tables are:
   [swish (SiLU)], [$op("rne")(r dot sigma(x))$], [$e$],
   [gelu], [$op("rne")(r dot (1 + tanh(0.7978845608 dot x dot (1 + 0.044715 dot x^2))) slash 2)$ (the tanh form of luminal / LuminAIR)], [$e$],
   [leaky ReLU], [$r$ for $r >= 0$, $-op("rne")(|r| dot "slope")$ otherwise, $"slope" in [0, 1]$ a float of the model ($-0$ is refused)], [$e$],
+  [sqrt], [$op("rne")(sqrt(r dot 2^(b - 1 - i)))$ for $r > 0$, $0$ otherwise; $b$ the bits of the activations, $i in {0, 1}$ the parity of $e + b - 1$ (two tables)], [$floor((e + b - 1) slash 2)$],
+  [rsqrt], [$op("rne")(sqrt(2^(2 b - 1 - i) slash r))$ for $r > 0$, the largest value $Q$ for $r = 0$, $0$ for $r < 0$; $i$ the parity of $2 b - 1 - e$ (two tables)], [$floor((2 b - 1 - e) slash 2)$],
+  [exp], [$op("rne")(exp(r dot 2^(-e)) dot 2^(e'))$, generated with 1400 bits for every exponent of the range of the other generated tables], [$e' = floor(log_2 (Q slash exp(Q dot 2^(-e))))$, generated with the table: 5 at $e = 7$, 6 from $e = 8$ on (7 bits)],
+  [power $p$], [$op("rne")(r^p slash 2^((p - 1) b))$ with the sign of $r^p$; $p in [2, 5]$ an integer of the model (one table, not depending on $e$)], [$p e - (p - 1) b$],
   [ReLU6], [$0$ for $r <= 0$, $min(r, op("rne")(6 dot 2^e))$ otherwise: the value 6 in the units of the layer is the level a larger value is cut to (3 at $e = -1$,
     2 at $-2$, 1 at $-3$; from $e = 5$ on, $e = 8$ with 10 bits, it is above every value and the table is the ReLU). A table per exponent, computed, not generated], [$e$],
   [none, ReLU], [$r$ (no table)], [$e$],
@@ -603,6 +607,15 @@ rounding: each function approaches its limit from one side, so the rounding at t
 integers from the bits of the slope. The ReLU6 has a table for the same exponents, with the same clamp; the one place where its table
 is not the formula is below the range: for $e <= -4$ the formula's level is 0 and the table keeps the level 1 of $e = -3$ (one unit is then 16 or
 more: such a layer has accumulators a thousand times the 6 it cuts at). The device applies the same tables to its requantized bytes.
+
+*sqrt, rsqrt, exp and powers* differ from the other table activations in one thing: the exponent of their output is neither that of their input nor a fixed
+one, but the function of $e$ in the last column, chosen as the largest exponent at which the largest result still fits (so the entry of $r$, in units of
+$2^(-e')$, is the function of $r dot 2^(-e)$ rounded: within half a unit, for every entry). sqrt, rsqrt and the powers are computed in integers, exactly
+(a root by its integer part and one comparison, which also decides a tie); exp is generated. The circuit is unchanged: the `Act` lookup into the table of the
+activation, and the chain of exponents takes $e'$ from the activation. exp is meant for small values: of a value of 10 or more it leaves every exponent a later
+layer or the float output can have, and such a run is refused; below the range of its tables ($e < -3$) the table and the exponent of $e = -3$ are used. The
+device applies them like the other tables; its kernels follow the exponent of every layer, and have the four rules of the last column (the exponents of the
+outputs of exp as a small table of their own).
 
 *What a ReLU6 costs in precision.* The exponent of a layer is chosen for its largest accumulator, before the cut: a layer whose values reach 48 has 6 at
 the level 16 of 127, four bits of the seven. The 10-bit activations give three bits more; an exponent chosen for the range $[0, 6]$ (a requantization that

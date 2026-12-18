@@ -28,6 +28,7 @@ ConvNetworkResult execute_conv_network(
     const ttnn::Tensor& g,
     const ttnn::Tensor& tables,
     const std::vector<ttnn::Tensor>& weights,
-    const std::vector<ttnn::Tensor>& biases);
+    const std::vector<ttnn::Tensor>& biases,
+    const ttnn::Tensor& lut);
 
 }  // namespace zkml::prim
