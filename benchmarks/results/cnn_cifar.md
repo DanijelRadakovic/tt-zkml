@@ -2,7 +2,7 @@
 
 - **Machine**: AMD EPYC 8124P 16-Core Processor (16 cores, 32 threads), 503 GiB of memory; Blackhole p150b (one card is used); load 0.54 1.20 5.77, 2026-12-19T16:42Z. 1 image(s) per pass, loops of 4 s.
 - **The networks** have random weights (uniform, the scale of a layer from its inputs) and a bias in every layer with weights. LeNet-5 with
-  max pooling; ResNet-20 with its 1 x 1 shortcuts; VGG16; ResNet-50 with the bottleneck blocks 3-4-6-3 (the pooling behind its first
+  max pooling; ResNet-20 with its 1 x 1 shortcuts; VGG16 and VGG19; ResNet-50 with the bottleneck blocks 3-4-6-3 (the pooling behind its first
   convolution is the library's 2 x 2 max pooling, not 3 x 3 with the stride 2). An average over a map is a depthwise convolution.
 - **CPU**: the SAME quantized network the card runs (7-bit weights and activations, int32 accumulators), its products with
   `VPDPBUSD` (AVX-512 VNNI), with 1 thread and with a thread per core; the mean of a loop. Straightforward code, not a tuned library.

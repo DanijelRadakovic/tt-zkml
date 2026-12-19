@@ -89,6 +89,13 @@
 #let cnn_cifar_size = [44.3~MiB to 89.2~MiB]
 #let cnn_cifar_commit = [66.4~s to 142.7~s]
 #let cnn_cifar_verify_key = [444~ms to 965~ms]
+#let cnn_cifar_of = (
+  "vgg11-cifar": (forward: [779~µs], prove: [2.07~s], memory: [2.0~GiB], size: [44.3~MiB], commit: [66.4~s], commit_memory: [17.7~GiB], verify_first: [3.07~s], verify_key: [444~ms], error: [4.2~%]),
+  "vgg13-cifar": (forward: [938~µs], prove: [2.09~s], memory: [2.3~GiB], size: [47.6~MiB], commit: [66.8~s], commit_memory: [17.3~GiB], verify_first: [2.78~s], verify_key: [478~ms], error: [3.3~%]),
+  "vgg16-cifar": (forward: [1.07~ms], prove: [3.07~s], memory: [3.0~GiB], size: [68.4~MiB], commit: [104.7~s], commit_memory: [18.4~GiB], verify_first: [4.52~s], verify_key: [715~ms], error: [2.5~%]),
+  "vgg19-cifar": (forward: [1.21~ms], prove: [3.70~s], memory: [3.7~GiB], size: [89.2~MiB], commit: [142.7~s], commit_memory: [19.3~GiB], verify_first: [5.90~s], verify_key: [965~ms], error: [2.8~%]),
+  "resnet18": (forward: [1.36~ms], prove: [2.93~s], memory: [3.3~GiB], size: [62.6~MiB], commit: [76.8~s], commit_memory: [17.5~GiB], verify_first: [3.52~s], verify_key: [652~ms], error: [2.5~%]),
+)
 #let cnn_cifar_machine = [AMD EPYC 8124P 16-Core Processor (16 cores, 32 threads), 503 GiB of memory, Blackhole p150b, 2026-12-19]
 #let cnn_cifar_cpu_watt = [7.8 W each, at most 125 W]
 #let cnn_cifar_faster = [3.5 to 6.0]

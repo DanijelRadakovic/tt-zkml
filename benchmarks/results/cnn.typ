@@ -93,6 +93,14 @@
 #let cnn_size = [2.7~MiB to 166.2~MiB]
 #let cnn_commit = [935~ms to 654.8~s]
 #let cnn_verify_key = [25.5~ms to 3.34~s]
+#let cnn_of = (
+  "lenet5": (forward: [234~µs], prove: [190~ms], memory: [273~MiB], size: [2.7~MiB], commit: [935~ms], commit_memory: [466~MiB], verify_first: [82.0~ms], verify_key: [25.5~ms], error: [3.1~%]),
+  "resnet20": (forward: [889~µs], prove: [652~ms], memory: [873~MiB], size: [13.6~MiB], commit: [4.14~s], commit_memory: [1.0~GiB], verify_first: [421~ms], verify_key: [128~ms], error: [1.1~%]),
+  "vgg16-cifar": (forward: [1.07~ms], prove: [2.88~s], memory: [3.1~GiB], size: [68.4~MiB], commit: [103.7~s], commit_memory: [18.6~GiB], verify_first: [4.39~s], verify_key: [721~ms], error: [2.5~%]),
+  "vgg16-imagenet": (forward: [11.7~ms], prove: [51.9~s], memory: [58.7~GiB], size: [138.6~MiB], commit: [605.2~s], commit_memory: [74.5~GiB], verify_first: [23.4~s], verify_key: [1.78~s], error: [4.4~%]),
+  "vgg19-imagenet": (forward: [12.5~ms], prove: [55.9~s], memory: [62.4~GiB], size: [159.4~MiB], commit: [654.8~s], commit_memory: [75.4~GiB], verify_first: [25.3~s], verify_key: [2.06~s], error: [4.5~%]),
+  "resnet50": (forward: [8.43~ms], prove: [26.2~s], memory: [33.8~GiB], size: [166.2~MiB], commit: [135.4~s], commit_memory: [18.7~GiB], verify_first: [11.8~s], verify_key: [3.34~s], error: [2.5~%]),
+)
 #let cnn_machine = [AMD EPYC 8124P 16-Core Processor (16 cores, 32 threads), 503 GiB of memory, Blackhole p150b, 2026-12-19]
 #let cnn_cpu_watt = [7.8 W each, at most 125 W]
 #let cnn_faster = [3.5 to 5.4]

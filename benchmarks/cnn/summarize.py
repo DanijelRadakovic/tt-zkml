@@ -274,6 +274,13 @@ def typst(path, prefix, raw, head, rs, power, cores, package, cpu_w):
         L.append(f'#let {prefix}_size = [{ty(size(min(r["proof_kib"] for r in rs)))} to {ty(size(max(r["proof_kib"] for r in rs)))}]')
         L.append(f'#let {prefix}_commit = [{ty(rngt(lambda r: r["commit_ms"]))}]')
         L.append(f'#let {prefix}_verify_key = [{ty(rngt(lambda r: r["verify_key_ms"]))}]')
+    # a network by its name, for the text of other sections: #cnn_of.at("resnet50").prove
+    if all("prove_total_ms" in r for r in rs):
+        L.append(f"#let {prefix}_of = (")
+        for r in rs:
+            L.append(f'  "{r["model"]}": (forward: [{ty(t(r["device_ms"]))}], prove: [{ty(t(r["post_ms"] + r["prove_rest_ms"]))}], memory: [{ty(mem(r["prove_peak_mib"]))}], size: [{ty(size(r["proof_kib"]))}], '
+                     f'commit: [{ty(t(r["commit_ms"]))}], commit_memory: [{ty(mem(r["commit_peak_mib"]))}], verify_first: [{ty(t(r["verify_first_ms"]))}], verify_key: [{ty(t(r["verify_key_ms"]))}], error: [{r["rel_rms_err"] * 100:.1f}~%]),')
+        L.append(")")
     # the numbers of the text
     big = [r for r in rs if r["macs"] >= 10e6]  # (every network but LeNet-5)
     ratio = lambda r: best(r) / r["device_ms"]

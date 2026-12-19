@@ -358,6 +358,7 @@ The peak memory is the largest resident memory of the process over the post-proc
   [VGG], [VGG11, VGG13, VGG16 and VGG19 on CIFAR-10: convolutions and max pooling], [this section],
   [ResNet-18], [On CIFAR-10: residual blocks with identity and projection shortcuts, an average pooling], [this section],
   [Networks of convolutions, all the way], [LeNet-5, ResNet-20, VGG16 on CIFAR-10, VGG16, VGG19 and ResNet-50 on ImageNet: the CPU against the card, the proof, the verifier], [@cnn],
+  [Other zkML tools], [EZKL, zkml, zkCNN, DeepProve, zkGPT, zkLLM, ZKTorch: their published numbers, not run here], [@others],
 )
 
 = Against ordinary float execution with tt-metal <float>
@@ -506,6 +507,105 @@ The commitment with its certificate is made once per model and kept by the prove
 ]
 
 #note[The CPU code was written for this benchmark (as in @cpu): no cache blocking, no code per shape; a tuned int8 inference library may be faster. The CPU's power is an estimate. The networks are not the trained ones: the times, the memory and the sizes do not depend on the values, the error a little. The peak memory of the verifier is not measured.]
+
+= Next to other zkML tools <others>
+
+How tt-zkml stands next to the other tools that prove the inference of a neural network, from what their authors publish. *None of the rows of the other tools was run here.*
+
+#warn[*Published numbers, not a benchmark.* Every tool was measured by its own authors, on its own machine, with its own quantization, its own security level, and its own statement (what the proof says differs: @statement). The times can be compared in order of magnitude, not in percent. The column "Read" says how the number got here: *table*: read in the paper's or the repository's own table; *abstract*: from the abstract only; *summary*: from an extraction of the page by a program, not checked against the table by eye. The papers of Modulus Labs (@modulus has them) and of Polyhedra's zkPyTorch could not be fetched for this section, and no tool below publishes the time of the execution itself apart from the proof.]
+
+== The tools
+
+#{
+  show table: set text(size: 7.8pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (1.9cm, 2.9cm, 3.5cm, 1.5cm, 2.3cm, 1.5cm, 1fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: left,
+  table.header([*Tool*], [*Networks*], [*A published result*], [*Proof*], [*Machine*], [*NVIDIA GPU*], [*Read*]),
+  [*tt-zkml* (here)], [Fully connected and convolutional (any stride, depthwise, skip connections, branches, 2 #sym.times 2 max pooling), 8-bit; table activations, softmax], [VGG16, CIFAR-10: #cnn_of.at("vgg16-cifar").prove. ResNet-50, ImageNet: #cnn_of.at("resnet50").prove. VGG16, ImageNet: #cnn_of.at("vgg16-imagenet").prove], [#cnn_of.at("lenet5").size to #cnn_of.at("resnet50").size], [16 cores (@cnn); the execution on a Blackhole card], [no: the prover is on the CPU], [measured here],
+  [DeepProve (Lagrange)], [Language models (GPT-2, Gemma 3, Llama 2); also dense, convolution, pooling], [GPT-2, 512 tokens: 7.6 min, verified in 1.3 s], [10.7 MiB], [24 cores, 504 GB, no GPU in the published runs], [optional (CUDA)], [table (README)],
+  [EZKL], [Any ONNX graph: MLP, CNN, trees, small transformers], [Dense 784-56-10: 2.7 s in its fast mode, 38 s in its exact mode (ZKML-Benchmark, @zkb)], [kilobytes (Halo2)], [not stated], [optional (Icicle, for the MSMs)], [table (third party)],
+  [zkml (Kang et al.)], [TFLite models: CNNs, recommenders, a distilled GPT-2, a diffusion model], [VGG16, CIFAR-10: 637 s. ResNet-18 (0.28 M parameters): 53 s. MobileNet, ImageNet: 1226 s. Distilled GPT-2: 3652 s], [6.5 to 29 KB], [AWS EC2, CPU], [no], [table (paper)],
+  [zkCNN], [CNNs: convolution, ReLU, max pooling, dense], [VGG16, CIFAR-10: 88.3 s, verified in 59 ms], [341 KB (LeNet: 71 KB)], [CPU], [no], [abstract],
+  [zkGPT], [GPT-2], [21.8 s with 32 threads, verified in 0.35 s], [101 KB], [16 cores, 200 GB], [no], [table (paper)],
+  [zkLLM], [Language models up to 13 billion parameters (OPT, LLaMA-2)], [LLaMA-2-13B: 803 s. OPT-125M: 74 s. (A sequence of 2048 tokens)], [141 to 188 KB], [12 cores and one NVIDIA A100], [required (CUDA)], [summary],
+  [ZKTorch], [The MLPerf inference suite: BERT, ResNet-50, LLaMA-2-7B, SDXL, ...], [ResNet-50, ImageNet: 6270 s. LLaMA-2-7B, one token: 2645 s], [85 KB to 146 MB], [64 threads, 4 TB], [no], [summary],
+  [LuminAIR (Giza)], [General tensor graphs], [None published; measured here in @forward to @modulus], [-], [CPU], [none mentioned], [measured here],
+  )
+}
+
+#v(2pt)
+Sources: DeepProve: `github.com/Lagrange-Labs/deep-prove` (README and `zkml/README.md`), and eprint 2026/1112. EZKL: `github.com/zkonduit/ezkl`. zkml: Chen, Waiwitlikhit, Stoica, Kang, "ZKML: An Optimizing System for ML Inference in Zero-Knowledge Proofs", EuroSys 2024 (tables 6 and 7: its KZG backend here). zkCNN: Liu, Xie, Zhang, CCS 2021 (eprint 2021/673; an earlier version of that paper has 163 s and 230 KB for VGG16). zkGPT: Qu et al., USENIX Security 2025 (table 3). zkLLM: Sun, Li, Zhang, CCS 2024 (arXiv 2404.16109, table 1). ZKTorch: Chen, Tang, Kang (arXiv 2507.07031, table 4). Read on 2026-12-19.
+
+== DeepProve on GPT-2
+
+The one tool with a published sweep of a language model. From the table of its repository (`zkml/README.md`): a 24-core AMD EPYC 9254 with 504 GB, without a GPU.
+
+#table(columns: (1fr, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  [*Sequence*], [*Proving*], [*Verification*], [*Proof size*], [*Tokens per minute*],
+  [64 tokens], [2.35 min], [1.25 s], [7.95 MiB], [27],
+  [128 tokens], [3.02 min], [1.14 s], [8.82 MiB], [42],
+  [256 tokens], [4.60 min], [1.24 s], [9.77 MiB], [56],
+  [512 tokens], [7.64 min], [1.33 s], [10.71 MiB], [67],
+)
+
+#v(2pt)
+- *The forward pass is not published.* The output of its benchmark has a column for the time of the inference and one for the peak memory; no values of them are given.
+- *Its paper has a higher number:* about 174 tokens per minute for GPT-2 and 86 for Gemma 3, and 1855 with the proof distributed over several machines (the abstract of eprint 2026/1112; the machine behind it was not read, and why it differs from the 67 of the repository is not known here).
+- *A GPU:* a build for NVIDIA cards exists (the commitment and the inference on the GPU) and is called the fastest path; no numbers with it are published.
+- *The proof system:* sum-check and GKR with lookups, HyperKZG commitments over BN254, which its README puts at about 100 bits of security; the code is marked as not audited.
+- tt-zkml cannot be put next to this: it has no attention, no layer normalization and no embedding, so it does not run a language model.
+
+== Does the tool commit to the model?
+
+A commitment to the model is what lets a verifier say "this output came from *that* model" over many proofs without being given the weights each time. What the sources say (read on 2026-12-19; "not stated": the pages that could be read do not say, which is not "no"):
+
+#{
+  show table: set text(size: 7.8pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (1.8cm, 3.6cm, 2.5cm, 2.3cm, 2.6cm, 1fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: left,
+  table.header([*Tool*], [*Commitment to the model*], [*Kind*], [*Weights hidden?*], [*Its cost*], [*Read*]),
+  [*tt-zkml* (here)], [Yes, once per model: to the *float* weights, with a certificate that the quantized weights the proofs use are their quantization. The verifier holds a 32-byte root and the architecture], [Merkle trees (the hash-based commitment of stwo)], [No: bound, not hidden (the proof is not zero knowledge)], [#cnn_of.at("lenet5").commit to #cnn_of.at("vgg19-imagenet").commit, up to #cnn_of.at("vgg19-imagenet").commit_memory (@cnn)], [measured here],
+  [zkLLM], [Yes: "the prover commits to the model parameters", and publishes the commitment], [Hyrax (Pedersen-based, no trusted setup)], [Yes: "binding and hiding"; the privacy of the parameters is a stated goal], [12 s to 1270 s, 1 to 11 MB (OPT-125M to OPT-13B)], [text: paper; cost: summary],
+  [zkGPT], [Yes: "the commitment to weight is done once in preprocessing and reused across all users"], [Hyrax], [The weights are in the witness of the proof], [not read], [paper],
+  [DeepProve], [Yes: the model is pre-processed once into a proving and a verifying context, "committed to with a polynomial commitment scheme"; a context is for one quantization of the model], [HyperKZG (a trusted setup, or a public ceremony)], [not stated], ["the most expensive one-off step"; no number], [README],
+  [zkml (Kang et al.)], [The paper's aim: the provider can "commit to a fixed model and prove that an output was generated from that fixed model". How the verifier gets the commitment was not read], [Halo2 with KZG or IPA], [The weights are known to the prover only (knowledge soundness is stated)], [not read], [paper, in part],
+  [ZKTorch], [not stated. The prover commits to the input, the output and the activations; the weights are "known at compile time" and processed in the setup], [KZG], [The abstract: "without revealing the weights of the model to the user"], [not stated], [paper, in part],
+  [EZKL], [Its documentation speaks of proofs "for the committed model"; the options for it were not found on the pages that could be read], [Halo2], [Its examples: a "private neural network" on public data], [not stated], [docs, in part],
+  [zkCNN], [not stated in the repository; the paper could not be fetched], [Hyrax over BLS12-381], [Its repository: "this version doesn't add complete zero-knowledge property"], [not stated], [README only],
+  [LuminAIR (Giza)], [not stated in its documentation. As read from its source for @statement: the verifier takes the commitment of the constant tables from the proof], [stwo (hash-based)], [not stated], [-], [docs; source],
+  )
+}
+
+#v(2pt)
+- *Most of the tools for language models commit to the model once* (zkLLM, zkGPT, DeepProve), as tt-zkml does, and pay for it once: zkLLM up to about 20 minutes for 13 billion parameters, tt-zkml #cnn_of.at("vgg16-imagenet").commit for the 138 million of VGG16.
+- *What is committed differs.* tt-zkml commits to the floats and certifies their quantization; DeepProve's context is of one quantization of the model. For the others it was not read whether the commitment is to the floats or to the quantized weights.
+- *Hiding differs.* zkLLM states a hiding commitment and a private model. tt-zkml's commitment binds the model and does not hide it.
+
+== Where tt-zkml is stronger, and where it is weaker
+
+#good[
+  *Stronger.*
+  - *Proving time for convolutional networks.* VGG16 on CIFAR-10 in #cnn_of.at("vgg16-cifar").prove, against 88 s (zkCNN) and 637 s (zkml); ResNet-50 on ImageNet in #cnn_of.at("resnet50").prove, against 6270 s (ZKTorch). No published proof of VGG16 or VGG19 at the size of ImageNet was found for another tool; here they take #cnn_of.at("vgg16-imagenet").prove and #cnn_of.at("vgg19-imagenet").prove.
+  - *The execution is measured, and fast:* a forward pass on the card in milliseconds (#cnn_of.at("resnet50").forward for ResNet-50), given apart from the proof. No other tool above publishes it.
+  - *The statement covers the quantization:* the proof starts at the float input and the committed float weights, and the output is bound to it. In several of the others the conversion to fixed point is outside the proof.
+  - *No trusted setup:* a hash-based STARK over M31. EZKL, zkml with KZG and DeepProve need a setup over BN254 (about 100 bits; the public repository of EZKL has a notice of deprecation for that reason).
+  - *The parameters are stated:* blow-up 4, 118 queries, 16 bits of proof of work.
+]
+
+#warn[
+  *Weaker.*
+  - *Proof size:* #cnn_of.at("lenet5").size (LeNet-5) to #cnn_of.at("resnet50").size (ResNet-50) for the convolutional networks, #cnn_of.at("vgg16-cifar").size for VGG16 on CIFAR-10, against kilobytes (zkml, zkCNN, zkGPT, zkLLM) and about 10 MiB (DeepProve). Not for a verifier on a chain.
+  - *Memory:* #cnn_of.at("resnet50").memory to #cnn_of.at("vgg19-imagenet").memory to prove one image of ImageNet, and up to #cnn_of.at("vgg19-imagenet").commit_memory once per model for the commitment with its certificate, which takes #cnn_of.at("vgg16-imagenet").commit to #cnn_of.at("vgg19-imagenet").commit for the VGG networks.
+  - *The networks:* no attention, no layer normalization, no embedding: no transformer and no language model, which is what DeepProve, zkGPT, zkLLM and ZKTorch are made for. The pooling is 2 #sym.times 2 max pooling; a map has at most two convolutions or poolings that read it.
+  - *Precision:* activations of 7 bits and a sign in a network of convolutions (10 bits only in fully connected ones): #cnn_of.at("resnet20").error to #cnn_of.at("vgg19-imagenet").error away from the float network with generated weights; the accuracy of a trained network of ImageNet's size was not measured.
+  - *No model import:* a network is written with the library's layers. EZKL reads ONNX, zkml TFLite, DeepProve ONNX, GGUF and SafeTensors.
+  - *Hardware:* the execution measured here needs a Tenstorrent card, and the prover has no GPU path. EZKL and DeepProve can use an NVIDIA GPU; zkLLM needs one.
+  - *Verification:* #cnn_of.at("resnet20").verify_key to #cnn_of.at("resnet50").verify_key with the key, #cnn_of.at("vgg16-cifar").verify_first to #cnn_of.at("vgg19-imagenet").verify_first the first time for the larger networks. zkCNN and zkml verify in milliseconds, DeepProve in about a second.
+  - *Not zero knowledge:* the proof is a proof of integrity (stwo does not blind the trace). The verifier is not given the weights, only their commitment, but nothing hides them in the cryptographic sense. Several of the others are built to keep the model private.
+  - *One implementation, measured by its authors,* as most of the others; EZKL and zkml have users and benchmarks from outside.
+]
+
+In short: tt-zkml is a fast prover of one family of networks (fully connected and convolutional, 8-bit) with a wide statement and no setup, at the price of large proofs and much memory, and without transformers. For a verifier on a chain, for language models, or for a private model, the other tools fit better today; for proving the inference of a convolutional network quickly at stated parameters, tt-zkml is ahead on the numbers above.
 
 = What the two proofs say <statement>
 
