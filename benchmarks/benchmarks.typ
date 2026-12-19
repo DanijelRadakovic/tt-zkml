@@ -13,6 +13,7 @@
 #import "results/float_vs_zk.typ": *
 #import "results/cpu_vs_zk.typ": *
 #import "results/cnn.typ": *
+#import "results/cnn_cifar.typ": *
 // the tables of text in this file: left-aligned (the generated tables of numbers have their own `tbl`)
 #let tbl(cols, ..args) = table(columns: cols, inset: 4pt, stroke: 0.4pt + luma(170), align: left, ..args)
 
@@ -39,7 +40,7 @@ This document is the result of running both on the same networks. Every number i
   - on *trained* networks (MNIST, @mnist) tt-zkml keeps the accuracy of the float network up to 32 layers (within 0.06 points) and nearly to 128 (0.4 points), and loses it at 512 and 1000 layers; LuminAIR stays within 0.01 points wherever it could be run;
   - on the networks of two *published benchmarks*, which have a bias on every layer: the three dense MNIST networks of ZKML-Benchmark (@zkb) are proven for 32 images in 0.11 to 0.48 s with the class of 0.3 to 0.9 % of the images changed (0.07 to 0.6 % with 10-bit activations); of the 26 MLPs of Modulus Labs' "The Cost of Intelligence" (@modulus) tt-zkml proves 21 on this machine (24 with 10-bit activations: every network the device runs, up to 500 layers and 11 million parameters), 6 to 13 times faster than LuminAIR for the same 32 inputs, but it has no batch below 32 and has to pad the widths, so for a _single_ input of the larger networks a LuminAIR proof is finished sooner, and LuminAIR proves all 26 that way.
   - against *ordinary float execution* with tt-metal on the same card (@float): tt-zkml's forward pass alone takes #fvz_execute.min to #fvz_execute.max of the float one (median #fvz_execute.median); with the proof, #fvz_total.min to #fvz_total.max (median #fvz_total.median).
-  - *networks of convolutions* (@cnn, on another machine): VGG16 and ResNet-50 at the size of ImageNet run on the card #cnn_faster times faster than the same quantized network on the CPU with AVX-512 VNNI (the transfers between the host and the card included), and their executions are proven in under a minute.
+  - *networks of convolutions* (@cnn, on another machine): VGG16, VGG19 and ResNet-50 at the size of ImageNet run on the card #cnn_faster times faster than the same quantized network on the CPU with AVX-512 VNNI (the transfers between the host and the card included), and their executions are proven in under a minute.
 ]
 
 #outline(depth: 1, indent: 1em)
@@ -320,41 +321,30 @@ The paper gives its results as charts of proving time and memory. The proving ti
 
 = Convolutional networks: VGG and ResNet-18 on CIFAR-10 <vgg>
 
-#note[The numbers of this section are of 2026-12-17. Since then the prover checks the products of a layer with a random combination, the model has a commitment of its quantized weights with a certificate, and the device runs a network of convolutions as another program (the windows read in place, a grid of cores per layer): proofs are far smaller in time and memory, and the networks of ImageNet's size are in reach. @cnn has the networks of convolutions measured again that way, with VGG16 and ResNet-50 on ImageNet.]
-
-The networks above are fully connected. tt-zkml also runs and proves convolutional networks; the four VGG networks, at the size zkCNN runs them, and ResNet-18 are the ones measured. LuminAIR is not part of this section: these networks were run with tt-zkml only.
+The networks above are fully connected. tt-zkml also runs and proves convolutional networks; the four VGG networks, at the size zkCNN runs them, and ResNet-18 are measured here. LuminAIR is not part of this section: these networks were run with tt-zkml only. Generated from `benchmarks/results/cnn_cifar_raw.txt` (`NAME=cnn_cifar MODELS="vgg11-cifar vgg13-cifar vgg16-cifar vgg19-cifar resnet18" cnn/run.sh`); one run per network. @cnn has the same measurements with more columns, for networks up to the size of ImageNet.
 
 #tbl((auto, 1fr),
   [*VGG*], [VGG11, VGG13, VGG16 and VGG19 for CIFAR-10: 3 #sym.times 3 convolutions with the padding 1 (8, 10, 13 and 16 of them, 64 to 512 channels), a 2 #sym.times 2 max pooling behind each of the five groups, then fully connected layers 512 - 512 - 10.],
-  [*ResNet-18*], [The network of He et al. as it is used for 32 #sym.times 32 images: a 3 #sym.times 3 convolution of 64 channels, four groups of two residual blocks of 64, 128, 256 and 512 channels, a 4 #sym.times 4 average pooling and a fully connected layer of 10 outputs. A block is $"relu"("conv"("relu"("conv"(x))) + "shortcut"(x))$; the shortcut is $x$, and where a group halves the map and doubles the channels a *projection*, a 1 #sym.times 1 convolution with the stride 2. The batch normalization is folded into the weights and the bias of its convolution, as it is for inference.],
-  [*Both*], [A bias on every layer, ReLU on all but the last. *The weights are generated here*, like those of @setup; the image is 32 #sym.times 32 #sym.times 3 values uniform in \[0, 1).],
+  [*ResNet-18*], [The network of He et al. as it is used for 32 #sym.times 32 images: a 3 #sym.times 3 convolution of 64 channels, four groups of two residual blocks of 64, 128, 256 and 512 channels, an average over the 4 #sym.times 4 map and a fully connected layer of 10 outputs. A block is $"relu"("conv"("relu"("conv"(x))) + "shortcut"(x))$; the shortcut is $x$, and where a group halves the map and doubles the channels a 1 #sym.times 1 convolution with the stride 2 that reads what the block's first convolution reads. The average is a depthwise convolution with the weights 1/16.],
+  [*Both*], [A bias on every layer with weights, ReLU on all but the last. *The weights are generated here*, like those of @setup; the image is 32 #sym.times 32 #sym.times 3 values uniform in \[0, 1).],
   [*One image per proof*], [Not a batch of 32: a row of the execution is an output position of the image, and a 32 #sym.times 32 map has 1024 of them. (The device takes several images at once; the proofs here are of one.)],
-  [*On the device*], [The whole network is one program on a row of 16 cores, each with a slice of the output channels of every layer. The output of every layer is kept in DRAM, and a layer is run in pieces that fit a core. The cores build the windows of a convolution from the output of the layer it reads (the layer in front, or an earlier one: the projection of a residual block and the block's first convolution read the same tensor), add the output of an earlier layer where a block has a shortcut, and pool. The host quantizes the weights when the model is loaded and the image when it is run, by the rule the device uses, builds the windows of the first layer and reads the accumulators back. 7-bit activations, f32.],
-  [*On the CPU*], [VGG only: the same integers with a threaded integer matmul (96 threads) written for this comparison: the windows of every layer, the products, and nothing else. It is not a tuned implementation (the AVX-512 VNNI one of @cpu needs instructions this processor does not have), so the factor against the device is an upper bound.],
-  [*What is checked*], [Every scaler, every accumulator of every layer and the output of the device against the execution of the library on the CPU (`NetworkWitness::simulate_model`): no difference in any of the five. The proof is made from the device's trace and verified; the proven output is the device's.],
-  [*The machine*], [Another one than in the other sections: two AMD EPYC 7352 (96 threads), 503 GiB of memory, shared with other users; one Blackhole p150b. 2026-12-17. One run of the proof per network, the best of 10 to 20 forward passes. `tt-zkml/lib/tt-zkml/examples/vgg_device.rs`, `resnet_device.rs`.],
+  [*On the device*], [The whole network is one program on a grid of cores, chosen for the network (the rows of positions and the columns of output channels of every layer are split over them). The output of every layer is kept in DRAM as a map, a row per position; a convolution reads its windows from that map in place, a layer that reads or adds an earlier layer (the shortcuts) reads that layer's map, and a layer is run in pieces that fit a core. The accumulators of every layer are read back for the proof.],
+  [*On the CPU*], [The same integers with AVX-512 VNNI (`VPDPBUSD`), with 1 thread and with a thread per core: the code of @cnn. It was written for this comparison and is not a tuned implementation.],
+  [*What is checked*], [Every scaler, every accumulator of every layer and the output of the device against the CPU's: no difference in any of the five. The proof is made from the device's trace and verified; the proven output is the device's.],
+  [*The proof*], [Against the certified commitment of the model: the committed quantized weights, with the certificate that they are the quantization of the committed floats, made once per model. The products of a layer are checked with a random combination.],
+  [*The machine*], [Another one than in the sections with LuminAIR: #cnn_cifar_machine (one of its four cards is used). `tt-zkml-bench cnn`.],
 )
 
-#table(columns: (4.4cm, 1fr, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  [], [*VGG11*], [*VGG13*], [*VGG16*], [*VGG19*], [*ResNet-18*],
-  [Layers (with the poolings)], [16], [18], [21], [24], [22],
-  [Parameters], [9.75 M], [9.94 M], [15.25 M], [20.55 M], [11.18 M],
-  [Multiply-adds, one image], [153 M], [229 M], [314 M], [399 M], [555 M],
-  [Forward pass on the device], [1.8 ms], [2.2 ms], [2.7 ms], [3.2 ms], [3.8 ms],
-  [The same on the CPU], [30 ms], [43 ms], [54 ms], [60 ms], [-],
-  [Differences device / CPU], [0], [0], [0], [0], [0],
-  [Proving], [117 s], [149 s], [193 s], [287 s], [269 s],
-  [Peak memory], [59 GiB], [63 GiB], [96 GiB], [119 GiB], [105 GiB],
-  [Proof size], [65.3 MiB], [70.7 MiB], [104.3 MiB], [138.0 MiB], [95.2 MiB],
-  [Verification], [2.4 s], [2.5 s], [3.6 s], [4.7 s], [3.1 s],
-)
+#table_cnn_cifar_summary
 
 #v(2pt)
-The peak memory of VGG11 and VGG16 was measured when the same execution was proven from the CPU's witness; that of the others is of the whole run from the device's trace. The proving times are single runs on a shared machine (ResNet-18 took 330 s in a run next to another job).
+The peak memory is the largest resident memory of the process over the post-processing and the proof. "Post-processing": the witness out of the trace and the columns of the proof, as in @cnn.
 
-- *The forward pass* is one launch of the device, 1.8 to 3.8 ms, of which about 1.5 ms is the cores computing (VGG16) and the rest the host reading the accumulators and assembling the trace.
-- *Proving is the cost:* 2 to 5 minutes and 59 to 119 GiB for one image. The circuit commits to both operands of every product, about 6 cells per multiply-add; the proofs, 65 to 138 MiB, are not succinct. ResNet-18 has more multiply-adds than VGG19 and a smaller proof: more of them are in layers of few rows.
-- *Limits.* A layer has at most 8192 inputs in a proof, and the memory above is for 32 #sym.times 32 images: VGG and ResNet at ImageNet's size are out of reach (VGG: 25,088 inputs into its first fully connected layer, about 15 billion multiply-adds). On the device, a network of convolutions has ReLU or no activation and 7-bit activations; a bf16 model runs layer by layer, a device call per layer (VGG16: 12 ms).
+- *The forward pass* is one launch of the device, #cnn_cifar_forward, of which #cnn_cifar_program is the program on the card; the rest is the input sent to the card, the accumulators read back and copied into the trace, and the poolings of the host. The card is #cnn_cifar_faster times faster than the CPU's best run.
+- *Proving* takes #cnn_cifar_prove (the post-processing and the proof) and #cnn_cifar_memory for one image; the proofs, #cnn_cifar_size, are not succinct. ResNet-18 has more multiply-adds than VGG19 and a smaller proof: more of them are in layers of few rows.
+- *Once per model:* the commitment with its certificate, #cnn_cifar_commit and 17 to 19 GiB, which is more than a proof needs. A verification with the key the verifier keeps takes #cnn_cifar_verify_key (the first one checks the certificate too).
+- *Against the first measurement of these networks* (2026-12-17, on another machine, before the products were checked with a random combination, before the commitment of the quantized weights, and with the device's first program for convolutions): the forward pass took 1.8 to 3.8 ms, proving 2 to 5 minutes and 59 to 119 GiB, the proofs were 65 to 138 MiB, and the networks of ImageNet's size were out of reach. They are in @cnn now.
+- *Limits.* A network of convolutions has 7-bit activations on the device, one image is one proof, and a bf16 model runs with its floats rounded on the host.
 
 == The models of this document
 
@@ -367,7 +357,7 @@ The peak memory of VGG11 and VGG16 was measured when the same execution was prov
   [Modulus Labs], [The 26 MLPs of "The Cost of Intelligence": 49 thousand to 18 million parameters, 3 to 500 layers], [@modulus],
   [VGG], [VGG11, VGG13, VGG16 and VGG19 on CIFAR-10: convolutions and max pooling], [this section],
   [ResNet-18], [On CIFAR-10: residual blocks with identity and projection shortcuts, an average pooling], [this section],
-  [Networks of convolutions, all the way], [LeNet-5, ResNet-20, VGG16 on CIFAR-10 and on ImageNet, ResNet-50 on ImageNet: the CPU against the card, the proof, the verifier], [@cnn],
+  [Networks of convolutions, all the way], [LeNet-5, ResNet-20, VGG16 on CIFAR-10, VGG16, VGG19 and ResNet-50 on ImageNet: the CPU against the card, the proof, the verifier], [@cnn],
 )
 
 = Against ordinary float execution with tt-metal <float>
@@ -468,11 +458,11 @@ The names are the numbers of parameters.
 
 = Networks of convolutions, all the way: the CPU, the card, the proof <cnn>
 
-@cpu asks whether the card is worth it for fully connected networks, and @vgg has the first proofs of convolutional ones. This section takes networks of convolutions, up to VGG16 and ResNet-50 at the size of ImageNet, all the way: the same quantized network on the CPU and on the card (time, power, energy, and what the transfers between the host and the card cost), then the proof of the card's execution (the post-processing on the host, the proof, its memory and size) and the verifier. Generated from `benchmarks/results/cnn_raw.txt` (`cnn/run.sh`); one run per network, one image per pass.
+@cpu asks whether the card is worth it for fully connected networks, and @vgg has VGG and ResNet-18 on CIFAR-10. This section takes networks of convolutions, up to VGG16, VGG19 and ResNet-50 at the size of ImageNet, all the way: the same quantized network on the CPU and on the card (time, power, energy, and what the transfers between the host and the card cost), then the proof of the card's execution (the post-processing on the host, the proof, its memory and size) and the verifier. Generated from `benchmarks/results/cnn_raw.txt` (`cnn/run.sh`); one run per network, one image per pass (VGG19 was run on its own, an hour after the others).
 
 #tbl((auto, 1fr),
   [*The machine*], [Another one than in the sections with LuminAIR: #cnn_machine. One of its four cards is used.],
-  [*The networks*], [LeNet-5 with max pooling (28 #sym.times 28); ResNet-20 (32 #sym.times 32: three groups of three basic blocks, 1 #sym.times 1 shortcuts with the stride 2); VGG16 for CIFAR-10 (512 - 512 - 10 behind the convolutions) and for ImageNet (224 #sym.times 224, 4096 - 4096 - 1000); ResNet-50 for ImageNet (bottleneck blocks 3 - 4 - 6 - 3, the stride on the 3 #sym.times 3 convolution, projections). *The weights are generated* (as in @setup), with a bias in every layer with weights. Two things are not the original ResNet-50: the pooling behind its first convolution is the library's 2 #sym.times 2 max pooling (not 3 #sym.times 3 with the stride 2), and an average over a map is a depthwise convolution with the weights 1 / positions.],
+  [*The networks*], [LeNet-5 with max pooling (28 #sym.times 28); ResNet-20 (32 #sym.times 32: three groups of three basic blocks, 1 #sym.times 1 shortcuts with the stride 2); VGG16 for CIFAR-10 (512 - 512 - 10 behind the convolutions) and for ImageNet (224 #sym.times 224, 4096 - 4096 - 1000), and VGG19 for ImageNet; ResNet-50 for ImageNet (bottleneck blocks 3 - 4 - 6 - 3, the stride on the 3 #sym.times 3 convolution, projections). *The weights are generated* (as in @setup), with a bias in every layer with weights. Two things are not the original ResNet-50: the pooling behind its first convolution is the library's 2 #sym.times 2 max pooling (not 3 #sym.times 3 with the stride 2), and an average over a map is a depthwise convolution with the weights 1 / positions.],
   [*CPU*], [The same quantized network the card runs (`tt-zkml-bench/src/vgg.rs`): weights and activations of 7 bits and a sign, int32 accumulators, the products with `VPDPBUSD` (AVX-512 VNNI), the rows of a map on the threads; skip connections, branches, the scalers, the rounding and the ReLU are the library's own code. With 1 thread and with a thread per core. Its result is what the card's trace is: the scalers, the accumulators of every layer, the output; no step of the prover is in its time or in the card's.],
   [*The card*], [`Model::forward`, the mean of a loop of 4 seconds: the input quantized and sent, the program on the card, the accumulators of every layer read back into the trace. The integers of the CPU and of the card are compared, all of them: they are the same on every network.],
   [*Power, energy*], [The CPU: an estimate, its busy cores at #cnn_cpu_watt (the package limit over the cores; nothing measures it here). The card: read from the sensors of the cards during the loop, plus the host's CPU at the same estimate. The energy of a pass is the power times its time.],
@@ -507,10 +497,10 @@ The commitment with its certificate is made once per model and kept by the prove
 == What it shows
 
 #good[
-  - *The same result.* The integers of the CPU and of the card are equal on all five networks: the scalers, the accumulators of every layer, the output.
-  - *Execution.* The card is #cnn_faster times faster than the CPU's best run on every network but LeNet-5, where the two take the same time (a pass is a quarter of a millisecond). On the three large networks a pass of the card takes a fifth to a third of the CPU's energy; on the two small ones it takes 2 to 6 times more: the card draws about 60 W whether it computes or not, and the CPU runs them on one core.
-  - *The transfers do not take the advantage away.* Sending the input and getting the trace back is #cnn_transfers of a pass of the card (the trace alone #cnn_trace_back). Without them the card would be #cnn_faster_bare times faster than the CPU on the four larger networks.
-  - *The proof is what a verified result costs:* fractions of a second to a minute, against fractions of a millisecond to 12 ms for the forward pass. The post-processing on the host is #cnn_post of it. VGG16 and ResNet-50 at the size of ImageNet are proven, in under a minute and under 60 GiB.
+  - *The same result.* The integers of the CPU and of the card are equal on all six networks: the scalers, the accumulators of every layer, the output.
+  - *Execution.* The card is #cnn_faster times faster than the CPU's best run on every network but LeNet-5, where the two take the same time (a pass is a quarter of a millisecond). On the four large networks a pass of the card takes a fifth to a third of the CPU's energy; on the two small ones it takes 2 to 6 times more: the card draws about 60 W whether it computes or not, and the CPU runs them on one core.
+  - *The transfers do not take the advantage away.* Sending the input and getting the trace back is #cnn_transfers of a pass of the card (the trace alone #cnn_trace_back). Without them the card would be #cnn_faster_bare times faster than the CPU on the five larger networks.
+  - *The proof is what a verified result costs:* fractions of a second to a minute, against fractions of a millisecond to 13 ms for the forward pass. The post-processing on the host is #cnn_post of it. VGG16, VGG19 and ResNet-50 at the size of ImageNet are proven, each in under a minute and in 34 to 62 GiB.
   - *The commitment with its certificate is the largest single cost, once per model:* minutes and tens of GiB for the networks of ImageNet.
   - *The verifier:* the first verification checks the certificate too; with the key it keeps, a verification of the networks of ImageNet takes seconds, of the others under a second.
 ]

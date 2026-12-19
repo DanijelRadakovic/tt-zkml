@@ -6,7 +6,7 @@
 set -u
 cd "$(dirname "$0")/.."
 export PATH=$HOME/.cargo/bin:$PATH TT_LOGGER_LEVEL=${TT_LOGGER_LEVEL:-error}
-MODELS=${MODELS:-"lenet5 resnet20 vgg16-cifar vgg16-imagenet resnet50"}
+MODELS=${MODELS:-"lenet5 resnet20 vgg16-cifar vgg16-imagenet vgg19-imagenet resnet50"}
 IMAGES=${IMAGES:-1}
 export POWER_SECS=${POWER_SECS:-4}
 (cd tt-zkml-bench && cargo build --release) || exit 1

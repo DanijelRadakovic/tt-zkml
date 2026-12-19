@@ -1,5 +1,5 @@
-//! Generates the lookup tables of the activation functions for the circuit, once: `lib/tt-zkml/src/air/act_tables.rs` and
-//! `act_tables_wide.rs`. (The device has the same tables in C++, from a generator of its own: `tt-core/bin/gen_activation_tables`. The
+//! Generates the lookup tables of the activation functions for the circuit, once: `lib/tt-zkml/src/air/act_tables.rs`,
+//! `act_tables_wide.rs` and `act_tables_exp.rs` (the activation exp, both widths). It writes Rust files only. (The device has the same tables in C++, from a generator of its own: `tt-core/bin/gen_activation_tables`. The
 //! two are written and run independently; `lib/tt-zkml/tests/r11_tables.rs` compares their results entry for entry.)
 //!
 //! ```text
@@ -133,7 +133,6 @@ struct ExpShape {
     checksum: String,
     e_out: String,
     ty: &'static str,
-    cty: &'static str,
     entries: i64,
     tables: Vec<Table>,
 }
@@ -157,7 +156,6 @@ fn generate_exp(s: &Shape, module: &'static str, ty: &'static str) -> ExpShape {
         checksum: format!("0x{:016X}", fnv(&tables, s.entry_bytes) ^ fnv(&hashed[tables.len()..], 4)),
         e_out: all.iter().map(|(o, _)| o.to_string()).collect::<Vec<_>>().join(", "),
         ty,
-        cty: if ty == "i8" { "int8_t" } else { "int16_t" },
         entries: 2 * s.q + 1,
         tables: tables.iter().zip(s.e.0..).map(|(t, e)| Table { e, rows: rows(t, s.per_line, s.separator) }).collect(),
     }
@@ -276,11 +274,6 @@ fn main() {
     let shapes = vec![generate_exp(&narrow, "", "i8"), generate_exp(&wide, "wide", "i16")];
     let text = env.get_template("act_tables_exp.rs.j2").unwrap().render(context! { shapes => shapes }).unwrap();
     let path = format!("{}/../../lib/tt-zkml/src/air/act_tables_exp.rs", env!("CARGO_MANIFEST_DIR"));
-    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{path}: {e}"));
-    // (the device has the same tables: the header of tt-core, from the same numbers)
-    env.add_template("activation_tables_exp.hpp.j2", include_str!("../templates/activation_tables_exp.hpp.j2")).unwrap();
-    let text = env.get_template("activation_tables_exp.hpp.j2").unwrap().render(context! { shapes => shapes }).unwrap();
-    let path = format!("{}/../../../tt-core/src/common/activation_tables_exp.hpp", env!("CARGO_MANIFEST_DIR"));
     std::fs::write(&path, text).unwrap_or_else(|e| panic!("{path}: {e}"));
     if std::env::var("ONLY_EXP").is_ok() {
         return;

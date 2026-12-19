@@ -1,7 +1,7 @@
 // A network of convolutions, all the way: the quantized network on the CPU (AVX-512 VNNI, src/vgg.rs) against the card, then
 // the proof of the card's execution and its verification (../cnn/README.md).
 //
-//     tt-zkml-bench cnn <lenet5|resnet20|resnet18|vgg11-cifar|vgg13-cifar|vgg16-cifar|vgg19-cifar|vgg16-imagenet|resnet50> [images]
+//     tt-zkml-bench cnn <lenet5|resnet20|resnet18|vgg11-cifar|vgg13-cifar|vgg16-cifar|vgg19-cifar|vgg16-imagenet|vgg19-imagenet|resnet50> [images]
 //
 // POWER_SECS=<seconds>   how long each loop of forward passes runs (default 4)
 // COMMITMENT=certified|quantized   the commitment of the model the proof is made against (default certified: the quantized
@@ -92,8 +92,13 @@ fn resnet20() -> ModelFile {
 
 /// A VGG network for 32 x 32 images (CIFAR-10): 3 x 3 convolutions with the padding 1 (`0`: a 2 x 2 max pooling), then 512 - 512 - 10.
 fn vgg_cifar(config: &[u32], seed: u64) -> ModelFile {
+    vgg(config, 32, 512, 10, seed)
+}
+
+/// ... for images of `side` x `side`, with `hidden` - `hidden` - `classes` behind the convolutions (ImageNet: 224, 4096, 1000).
+fn vgg(config: &[u32], side: u32, hidden: u32, classes: u32, seed: u64) -> ModelFile {
     use Activation::{None, Relu};
-    let (mut side, mut c) = (32u32, 3u32);
+    let (mut side, mut c) = (side, 3u32);
     let mut layers = Vec::new();
     for &ch in config {
         if ch == 0 {
@@ -104,7 +109,7 @@ fn vgg_cifar(config: &[u32], seed: u64) -> ModelFile {
             c = ch;
         }
     }
-    layers.extend([Layer::flat(side, side, c, 512, Relu).with_bias(), Layer::new(512, 512, Relu).with_bias(), Layer::new(512, 10, None).with_bias()]);
+    layers.extend([Layer::flat(side, side, c, hidden, Relu).with_bias(), Layer::new(hidden, hidden, Relu).with_bias(), Layer::new(hidden, classes, None).with_bias()]);
     with_parameters(layers, seed)
 }
 
@@ -141,6 +146,10 @@ fn model_of(name: &str) -> Option<(ModelFile, &'static str)> {
         "vgg13-cifar" => (vgg_cifar(&[64, 64, 0, 128, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], 5077), "VGG13 (CIFAR-10, 32 x 32)"),
         "vgg19-cifar" => (vgg_cifar(&[64, 64, 0, 128, 128, 0, 256, 256, 256, 256, 0, 512, 512, 512, 512, 0, 512, 512, 512, 512, 0], 6077), "VGG19 (CIFAR-10, 32 x 32)"),
         "resnet18" => (resnet18(), "ResNet-18 (CIFAR-10, 32 x 32)"),
+        "vgg19-imagenet" => (
+            vgg(&[64, 64, 0, 128, 128, 0, 256, 256, 256, 256, 0, 512, 512, 512, 512, 0, 512, 512, 512, 512, 0], 224, 4096, 1000, 7077),
+            "VGG19 (ImageNet, 224 x 224)",
+        ),
         "lenet5" => (lenet5(), "LeNet-5 (MNIST, 28 x 28)"),
         "resnet20" => (resnet20(), "ResNet-20 (CIFAR-10, 32 x 32)"),
         "vgg16-cifar" => (vgg::vgg16(32), "VGG16 (CIFAR-10, 32 x 32)"),
@@ -233,7 +242,7 @@ fn reset_peak() {
 
 pub fn main(args: &[String]) {
     let Some((model, title)) = args.first().and_then(|a| model_of(a)) else {
-        eprintln!("usage: tt-zkml-bench cnn <lenet5|resnet20|resnet18|vgg11-cifar|vgg13-cifar|vgg16-cifar|vgg19-cifar|vgg16-imagenet|resnet50> [images]");
+        eprintln!("usage: tt-zkml-bench cnn <lenet5|resnet20|resnet18|vgg11-cifar|vgg13-cifar|vgg16-cifar|vgg19-cifar|vgg16-imagenet|vgg19-imagenet|resnet50> [images]");
         std::process::exit(2);
     };
     let images: usize = args.get(1).map_or(1, |a| a.parse().expect("images"));

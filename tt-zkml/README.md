@@ -4,11 +4,11 @@
 lib/tt-zkml-sys/   raw bindings to the C ABI (tt-abi/include/tt_zkml/tt_zkml.h); links libtt_zkml_abi.so
 lib/tt-zkml/       library: device (safe Device / Model / Trace), modelfile (model directory format), air (constraints), witness, proof (prove / verify with stwo)
 bin/tt-zkml/       the CLI (package tt-zkml-cli, binary tt-zkml)
-bin/gen-act-tables/  writes lib/tt-zkml/src/air/act_tables.rs and act_tables_wide.rs (the lookup tables of the activations); not in the workspace
+bin/gen-act-tables/  writes lib/tt-zkml/src/air/act_tables.rs, act_tables_wide.rs and act_tables_exp.rs (the lookup tables of the activations); not in the workspace
 ```
 
 The tables of the activations are generated and committed. To write them again: `cargo run --release` in `bin/gen-act-tables/` (rug
-computes the entries with 1400 bits, the layout of the two files is in minijinja templates; the first build compiles GMP and MPFR,
+computes the entries with 1400 bits, the layout of the files is in minijinja templates; the first build compiles GMP and MPFR,
 which takes a minute and needs `m4`). It writes the Rust files only: the device's headers come from `tt-core/bin/gen_activation_tables`,
 and `tests/r11_tables.rs` compares the two results entry for entry.
 

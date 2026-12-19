@@ -2,7 +2,7 @@
 
 - **Machine**: AMD EPYC 8124P 16-Core Processor (16 cores, 32 threads), 503 GiB of memory; Blackhole p150b (one card is used); load 0.60 1.15 5.17, 2026-12-19T16:09Z. 1 image(s) per pass, loops of 4 s.
 - **The networks** have random weights (uniform, the scale of a layer from its inputs) and a bias in every layer with weights. LeNet-5 with
-  max pooling; ResNet-20 with its 1 x 1 shortcuts; VGG16; ResNet-50 with the bottleneck blocks 3-4-6-3 (the pooling behind its first
+  max pooling; ResNet-20 with its 1 x 1 shortcuts; VGG16 and VGG19; ResNet-50 with the bottleneck blocks 3-4-6-3 (the pooling behind its first
   convolution is the library's 2 x 2 max pooling, not 3 x 3 with the stride 2). An average over a map is a depthwise convolution.
 - **CPU**: the SAME quantized network the card runs (7-bit weights and activations, int32 accumulators), its products with
   `VPDPBUSD` (AVX-512 VNNI), with 1 thread and with a thread per core; the mean of a loop. Straightforward code, not a tuned library.
@@ -21,6 +21,7 @@
 | ResNet-20 (CIFAR-10, 32 x 32) | 275,786 | 40.8 M | 3.08 ms | 4.40 ms | 10 W | 32.1 mJ | 889 us | 248 us | 71 W | 62.7 mJ | 0.29x | 1.95x | 1.14 % | the same |
 | VGG16 (CIFAR-10, 32 x 32) | 15,245,130 | 313.7 M | 6.75 ms | 4.52 ms | 82 W | 372 mJ | 1.07 ms | 242 us | 71 W | 76.0 mJ | 0.24x | 0.20x | 2.50 % | the same |
 | VGG16 (ImageNet, 224 x 224) | 138,357,544 | 15,470.3 M | 302 ms | 49.3 ms | 71 W | 3.49 J | 11.7 ms | 3.12 ms | 97 W | 1.13 J | 0.24x | 0.32x | 4.36 % | the same |
+| VGG19 (ImageNet, 224 x 224) | 143,667,240 | 19,632.1 M | 348 ms | 58.2 ms | 72 W | 4.20 J | 12.5 ms | 3.43 ms | 97 W | 1.22 J | 0.22x | 0.29x | 4.52 % | the same |
 | ResNet-50 (ImageNet, 224 x 224) | 25,630,824 | 4,089.3 M | 135 ms | 45.8 ms | 77 W | 3.52 J | 8.43 ms | 2.58 ms | 89 W | 747 mJ | 0.18x | 0.21x | 2.46 % | the same |
 
 The power and the energy of the CPU are those of its faster run (1 thread or a thread per core). Card / CPU below 1: the card is faster, or needs less energy.
@@ -44,6 +45,7 @@ The last columns: the pass of the card without its two transfers against the CPU
 | ResNet-20 (CIFAR-10, 32 x 32) | 3.08 ms | 889 us | 57 us | 563 us | **248 us** | 62 us + 186 us | 4 us | 784 KiB | 34 % | 0.19x | 0.29x |
 | VGG16 (CIFAR-10, 32 x 32) | 4.52 ms | 1.07 ms | 55 us | 642 us | **242 us** | 75 us + 167 us | 116 us | 1.2 MiB | 28 % | 0.17x | 0.24x |
 | VGG16 (ImageNet, 224 x 224) | 49.3 ms | 11.7 ms | 877 us | 4.74 ms | **3.12 ms** | 1.66 ms + 1.47 ms | 2.45 ms | 57.6 MiB | 34 % | 0.16x | 0.24x |
+| VGG19 (ImageNet, 224 x 224) | 58.2 ms | 12.5 ms | 827 us | 5.28 ms | **3.43 ms** | 1.78 ms + 1.64 ms | 2.45 ms | 62.5 MiB | 34 % | 0.14x | 0.22x |
 | ResNet-50 (ImageNet, 224 x 224) | 45.8 ms | 8.43 ms | 823 us | 4.15 ms | **2.58 ms** | 1.48 ms + 1.10 ms | 636 us | 43.2 MiB | 40 % | 0.11x | 0.18x |
 
 (The parts are measured inside the library and summed over the loop; a pass has a little more than their sum, the call itself.)
@@ -62,6 +64,7 @@ Peak memory: the largest resident memory of the process during the post-processi
 | ResNet-20 (CIFAR-10, 32 x 32) | 889 us | 21.1 ms | 631 ms | 653 ms | 873 MiB | 13.6 MiB | 81.48 J (125 W) |
 | VGG16 (CIFAR-10, 32 x 32) | 1.07 ms | 266 ms | 2.62 s | 2.88 s | 3.1 GiB | 68.4 MiB | 305 J (106 W) |
 | VGG16 (ImageNet, 224 x 224) | 11.7 ms | 5.88 s | 46.0 s | 51.9 s | 58.7 GiB | 138.6 MiB | 6487 J (125 W) |
+| VGG19 (ImageNet, 224 x 224) | 12.5 ms | 5.69 s | 50.2 s | 55.9 s | 62.4 GiB | 159.4 MiB | 6988 J (125 W) |
 | ResNet-50 (ImageNet, 224 x 224) | 8.43 ms | 1.36 s | 24.8 s | 26.2 s | 33.8 GiB | 166.2 MiB | 3272 J (125 W) |
 
 ## Once per model, and the verifier
@@ -78,4 +81,5 @@ is the last column.
 | ResNet-20 (CIFAR-10, 32 x 32) | 4.14 s | 1.0 GiB | 10.2 MiB | 421 ms | 284 ms | 128 ms |
 | VGG16 (CIFAR-10, 32 x 32) | 103.7 s | 18.6 GiB | 18.9 MiB | 4.39 s | 3.50 s | 721 ms |
 | VGG16 (ImageNet, 224 x 224) | 605.2 s | 74.5 GiB | 38.4 MiB | 23.4 s | 21.7 s | 1.78 s |
+| VGG19 (ImageNet, 224 x 224) | 654.8 s | 75.4 GiB | 43.0 MiB | 25.3 s | 23.2 s | 2.06 s |
 | ResNet-50 (ImageNet, 224 x 224) | 135.4 s | 18.7 GiB | 79.9 MiB | 11.8 s | 8.41 s | 3.34 s |

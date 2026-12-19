@@ -6,10 +6,12 @@ energy), then what a proof of the card's execution costs (the post-processing on
 what the verifier does (the first time, and with what it keeps). Results: `../results/cnn.md` (from `../results/cnn_raw.txt`).
 
 ```bash
-cnn/run.sh                                     # the five networks: about 40 minutes, about 80 GiB of memory
+cnn/run.sh                                     # the six networks: about 55 minutes, about 80 GiB of memory
 MODELS="lenet5 resnet20 vgg16-cifar" cnn/run.sh
 MODELS=resnet50 IMAGES=4 APPEND=1 cnn/run.sh   # (APPEND: the raw file is kept, the lines are added)
 COMMITMENT=quantized cnn/run.sh                # without the certificate (see below)
+NAME=cnn_cifar MODELS="vgg11-cifar vgg13-cifar vgg16-cifar vgg19-cifar resnet18" cnn/run.sh
+                                               # another set: ../results/cnn_cifar_raw.txt, .md, .typ (section 11 of the report)
 NO_PROVE=1 cnn/run.sh                          # the executions only
 ../tt-zkml-bench/target/release/tt-zkml-bench cnn resnet50 1
 ```
@@ -20,8 +22,11 @@ NO_PROVE=1 cnn/run.sh                          # the executions only
 |---|---|---|
 | `lenet5` | LeNet-5 with max pooling: 2 convolutions 5 x 5, 3 fully connected layers | 28 x 28 x 1 (MNIST) |
 | `resnet20` | ResNet-20: 3 groups of 3 basic blocks (16, 32, 64 channels), 1 x 1 shortcuts with the stride 2 | 32 x 32 x 3 (CIFAR-10) |
+| `vgg11-cifar`, `vgg13-cifar`, `vgg19-cifar` | the other VGG networks for CIFAR-10 (not in the default set) | 32 x 32 x 3 |
+| `resnet18` | ResNet-18 for 32 x 32 images: 4 groups of 2 basic blocks, 64 to 512 channels (not in the default set) | 32 x 32 x 3 |
 | `vgg16-cifar` | VGG16 with 512 - 512 - 10 behind the convolutions | 32 x 32 x 3 (CIFAR-10) |
 | `vgg16-imagenet` | VGG16 with 4096 - 4096 - 1000 | 224 x 224 x 3 (ImageNet) |
+| `vgg19-imagenet` | VGG19 (16 convolutions) with 4096 - 4096 - 1000 | 224 x 224 x 3 (ImageNet) |
 | `resnet50` | ResNet-50: bottleneck blocks 3 - 4 - 6 - 3, the stride on the 3 x 3 convolution, projections | 224 x 224 x 3 (ImageNet) |
 
 Random weights (uniform in +-sqrt(6 / inputs of the layer), so the values keep their size from layer to layer) and a bias in

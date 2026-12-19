@@ -2094,7 +2094,8 @@ fully connected model. Now the two programs of the device run every activation, 
   one of two tables by a parity. The powers have a number each on the device (12 to 15 for the exponents 2 to 5), so the
   exponent of a power is 2 to 5 everywhere (it was 2 to 8 for a day, in the prover only).
 * **The program of a fully connected model** (`execute_network`): the tables of the four in the bank (computed in C++ as in
-  Rust; the tables of exp from the same generated numbers, `activation_tables_exp.hpp`), 7 and 10 bits.
+  Rust; the tables of exp from the same generated numbers, `activation_tables_exp.hpp`; since 2026-12-19 that header is written by the C++
+  generator `tt-core/bin/gen_activation_tables`, not by the Rust one any more, and `tests/r11_tables.rs` compares the two), 7 and 10 bits.
 * **The one program of a model with convolutions** (`execute_conv_network`, `ConvModel`): the bank of tables as a resident
   buffer of every core (`c_lut`); after the requantization of a block the three RISC-Vs replace its bytes by their table
   entries, as in the other program; the activation of a layer is in a word of its arguments. The last layer's activation,

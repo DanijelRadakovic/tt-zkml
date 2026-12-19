@@ -10,6 +10,7 @@
   [ResNet-20 (CIFAR-10)], [0.28 M], [40.8 M], [3.08~ms], [4.40~ms], [10~W], [32.1~mJ], [889~µs], [248~µs], [71~W], [62.7~mJ], [*0.29 x*], [1.95 x], [1.14~%],
   [VGG16 (CIFAR-10)], [15.25 M], [313.7 M], [6.75~ms], [4.52~ms], [82~W], [372~mJ], [1.07~ms], [242~µs], [71~W], [76.0~mJ], [*0.24 x*], [0.20 x], [2.50~%],
   [VGG16 (ImageNet)], [138.36 M], [15,470.3 M], [302~ms], [49.3~ms], [71~W], [3.49~J], [11.7~ms], [3.12~ms], [97~W], [1.13~J], [*0.24 x*], [0.32 x], [4.36~%],
+  [VGG19 (ImageNet)], [143.67 M], [19,632.1 M], [348~ms], [58.2~ms], [72~W], [4.20~J], [12.5~ms], [3.43~ms], [97~W], [1.22~J], [*0.22 x*], [0.29 x], [4.52~%],
   [ResNet-50 (ImageNet)], [25.63 M], [4,089.3 M], [135~ms], [45.8~ms], [77~W], [3.52~J], [8.43~ms], [2.58~ms], [89~W], [747~mJ], [*0.18 x*], [0.21 x], [2.46~%],
   )
 }
@@ -24,6 +25,7 @@
   [ResNet-20 (CIFAR-10)], [3.08~ms], [889~µs], [57~µs], [563~µs], [*248~µs*], [62~µs], [186~µs], [4~µs], [784~KiB], [34~%], [0.19 x], [0.29 x],
   [VGG16 (CIFAR-10)], [4.52~ms], [1.07~ms], [55~µs], [642~µs], [*242~µs*], [75~µs], [167~µs], [116~µs], [1.2~MiB], [28~%], [0.17 x], [0.24 x],
   [VGG16 (ImageNet)], [49.3~ms], [11.7~ms], [877~µs], [4.74~ms], [*3.12~ms*], [1.66~ms], [1.47~ms], [2.45~ms], [57.6~MiB], [34~%], [0.16 x], [0.24 x],
+  [VGG19 (ImageNet)], [58.2~ms], [12.5~ms], [827~µs], [5.28~ms], [*3.43~ms*], [1.78~ms], [1.64~ms], [2.45~ms], [62.5~MiB], [34~%], [0.14 x], [0.22 x],
   [ResNet-50 (ImageNet)], [45.8~ms], [8.43~ms], [823~µs], [4.15~ms], [*2.58~ms*], [1.48~ms], [1.10~ms], [636~µs], [43.2~MiB], [40~%], [0.11 x], [0.18 x],
   )
 }
@@ -38,6 +40,7 @@
   [ResNet-20 (CIFAR-10)], [889~µs], [21.1~ms], [631~ms], [*653~ms*], [873~MiB], [13.6~MiB], [81.48~J],
   [VGG16 (CIFAR-10)], [1.07~ms], [266~ms], [2.62~s], [*2.88~s*], [3.1~GiB], [68.4~MiB], [305~J],
   [VGG16 (ImageNet)], [11.7~ms], [5.88~s], [46.0~s], [*51.9~s*], [58.7~GiB], [138.6~MiB], [6487~J],
+  [VGG19 (ImageNet)], [12.5~ms], [5.69~s], [50.2~s], [*55.9~s*], [62.4~GiB], [159.4~MiB], [6988~J],
   [ResNet-50 (ImageNet)], [8.43~ms], [1.36~s], [24.8~s], [*26.2~s*], [33.8~GiB], [166.2~MiB], [3272~J],
   )
 }
@@ -52,42 +55,43 @@
   [ResNet-20 (CIFAR-10)], [4.14~s], [1.0~GiB], [10.2~MiB], [421~ms], [284~ms], [128~ms],
   [VGG16 (CIFAR-10)], [103.7~s], [18.6~GiB], [18.9~MiB], [4.39~s], [3.50~s], [721~ms],
   [VGG16 (ImageNet)], [605.2~s], [74.5~GiB], [38.4~MiB], [23.4~s], [21.7~s], [1.78~s],
+  [VGG19 (ImageNet)], [654.8~s], [75.4~GiB], [43.0~MiB], [25.3~s], [23.2~s], [2.06~s],
   [ResNet-50 (ImageNet)], [135.4~s], [18.7~GiB], [79.9~MiB], [11.8~s], [8.41~s], [3.34~s],
   )
 }
 
 #let table_cnn_summary = {
   show table: set par(justify: false)
-  table(columns: (5.4cm, 1fr, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  [], [*LeNet-5*], [*ResNet-20*], [*VGG16*], [*VGG16*], [*ResNet-50*],
-  [Layers (with the poolings)], [7], [23], [21], [21], [56],
-  [Parameters], [0.06 M], [0.28 M], [15.25 M], [138.36 M], [25.63 M],
-  [Multiply-adds, one image], [0 M], [41 M], [314 M], [15470 M], [4089 M],
-  [CPU, AVX-512 VNNI: 1 thread], [253~µs], [3.08~ms], [6.75~ms], [302~ms], [135~ms],
-  [CPU, AVX-512 VNNI: 16 threads], [474~µs], [4.40~ms], [4.52~ms], [49.3~ms], [45.8~ms],
-  [Forward pass on the card], [*234~µs*], [*889~µs*], [*1.07~ms*], [*11.7~ms*], [*8.43~ms*],
-  [of it: the program on the card], [139~µs], [563~µs], [642~µs], [4.74~ms], [4.15~ms],
-  [of it: the trace to the host], [36~µs], [248~µs], [242~µs], [3.12~ms], [2.58~ms],
-  [Card over the CPU's best run], [0.92 x], [0.29 x], [0.24 x], [0.24 x], [0.18 x],
-  [Differences card / CPU], [0], [0], [0], [0], [0],
-  [Error against the floats], [3.12~%], [1.14~%], [2.50~%], [4.36~%], [2.46~%],
-  [Commitment with its certificate (once)], [935~ms], [4.14~s], [103.7~s], [605.2~s], [135.4~s],
-  [its peak memory], [466~MiB], [1.0~GiB], [18.6~GiB], [74.5~GiB], [18.7~GiB],
-  [Host: post-processing], [5.49~ms], [21.1~ms], [266~ms], [5.88~s], [1.36~s],
-  [Proof], [*184~ms*], [*631~ms*], [*2.62~s*], [*46.0~s*], [*24.8~s*],
-  [Peak memory of the two], [*273~MiB*], [*873~MiB*], [*3.1~GiB*], [*58.7~GiB*], [*33.8~GiB*],
-  [Proof~size], [2.7~MiB], [13.6~MiB], [68.4~MiB], [138.6~MiB], [166.2~MiB],
-  [Verification: the first time], [82.0~ms], [421~ms], [4.39~s], [23.4~s], [11.8~s],
-  [Verification with the key], [25.5~ms], [128~ms], [721~ms], [1.78~s], [3.34~s],
+  table(columns: (5.4cm, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  [], [*LeNet-5*], [*ResNet-20*], [*VGG16*], [*VGG16*], [*VGG19*], [*ResNet-50*],
+  [Layers (with the poolings)], [7], [23], [21], [21], [24], [56],
+  [Parameters], [0.06 M], [0.28 M], [15.25 M], [138.36 M], [143.67 M], [25.63 M],
+  [Multiply-adds, one image], [0 M], [41 M], [314 M], [15470 M], [19632 M], [4089 M],
+  [CPU, AVX-512 VNNI: 1 thread], [253~µs], [3.08~ms], [6.75~ms], [302~ms], [348~ms], [135~ms],
+  [CPU, AVX-512 VNNI: 16 threads], [474~µs], [4.40~ms], [4.52~ms], [49.3~ms], [58.2~ms], [45.8~ms],
+  [Forward pass on the card], [*234~µs*], [*889~µs*], [*1.07~ms*], [*11.7~ms*], [*12.5~ms*], [*8.43~ms*],
+  [of it: the program on the card], [139~µs], [563~µs], [642~µs], [4.74~ms], [5.28~ms], [4.15~ms],
+  [of it: the trace to the host], [36~µs], [248~µs], [242~µs], [3.12~ms], [3.43~ms], [2.58~ms],
+  [Card over the CPU's best run], [0.92 x], [0.29 x], [0.24 x], [0.24 x], [0.22 x], [0.18 x],
+  [Differences card / CPU], [0], [0], [0], [0], [0], [0],
+  [Error against the floats], [3.12~%], [1.14~%], [2.50~%], [4.36~%], [4.52~%], [2.46~%],
+  [Commitment with its certificate (once)], [935~ms], [4.14~s], [103.7~s], [605.2~s], [654.8~s], [135.4~s],
+  [its peak memory], [466~MiB], [1.0~GiB], [18.6~GiB], [74.5~GiB], [75.4~GiB], [18.7~GiB],
+  [Host: post-processing], [5.49~ms], [21.1~ms], [266~ms], [5.88~s], [5.69~s], [1.36~s],
+  [Proof], [*184~ms*], [*631~ms*], [*2.62~s*], [*46.0~s*], [*50.2~s*], [*24.8~s*],
+  [Peak memory of the two], [*273~MiB*], [*873~MiB*], [*3.1~GiB*], [*58.7~GiB*], [*62.4~GiB*], [*33.8~GiB*],
+  [Proof~size], [2.7~MiB], [13.6~MiB], [68.4~MiB], [138.6~MiB], [159.4~MiB], [166.2~MiB],
+  [Verification: the first time], [82.0~ms], [421~ms], [4.39~s], [23.4~s], [25.3~s], [11.8~s],
+  [Verification with the key], [25.5~ms], [128~ms], [721~ms], [1.78~s], [2.06~s], [3.34~s],
   )
 }
 
-#let cnn_forward = [234~µs to 11.7~ms]
-#let cnn_program = [139~µs to 4.74~ms]
-#let cnn_prove = [190~ms to 51.9~s]
-#let cnn_memory = [273~MiB to 58.7~GiB]
+#let cnn_forward = [234~µs to 12.5~ms]
+#let cnn_program = [139~µs to 5.28~ms]
+#let cnn_prove = [190~ms to 55.9~s]
+#let cnn_memory = [273~MiB to 62.4~GiB]
 #let cnn_size = [2.7~MiB to 166.2~MiB]
-#let cnn_commit = [935~ms to 605.2~s]
+#let cnn_commit = [935~ms to 654.8~s]
 #let cnn_verify_key = [25.5~ms to 3.34~s]
 #let cnn_machine = [AMD EPYC 8124P 16-Core Processor (16 cores, 32 threads), 503 GiB of memory, Blackhole p150b, 2026-12-19]
 #let cnn_cpu_watt = [7.8 W each, at most 125 W]

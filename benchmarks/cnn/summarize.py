@@ -78,7 +78,7 @@ def main():
       f"Blackhole {head.get('card', '?')} (one card is used); load {head.get('load', '?')}, {head.get('date', '?')}. "
       f"{head.get('images', '1')} image(s) per pass, loops of {head.get('power_secs', '?')} s.")
     w("- **The networks** have random weights (uniform, the scale of a layer from its inputs) and a bias in every layer with weights. LeNet-5 with")
-    w("  max pooling; ResNet-20 with its 1 x 1 shortcuts; VGG16; ResNet-50 with the bottleneck blocks 3-4-6-3 (the pooling behind its first")
+    w("  max pooling; ResNet-20 with its 1 x 1 shortcuts; VGG16 and VGG19; ResNet-50 with the bottleneck blocks 3-4-6-3 (the pooling behind its first")
     w("  convolution is the library's 2 x 2 max pooling, not 3 x 3 with the stride 2). An average over a map is a depthwise convolution.")
     w("- **CPU**: the SAME quantized network the card runs (7-bit weights and activations, int32 accumulators), its products with")
     w("  `VPDPBUSD` (AVX-512 VNNI), with 1 thread and with a thread per core; the mean of a loop. Straightforward code, not a tuned library.")

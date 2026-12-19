@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Generates the lookup tables of the activation functions for the device, once: src/common/activation_tables.hpp and
-// activation_tables_wide.hpp. (The circuit has the same tables in Rust, from a generator of its own: tt-zkml/bin/gen-act-tables. The
+// Generates the lookup tables of the activation functions for the device, once: src/common/activation_tables.hpp,
+// activation_tables_wide.hpp and activation_tables_exp.hpp. (The circuit has the same tables in Rust, from a generator of its own: tt-zkml/bin/gen-act-tables. The
 // two are written and run independently; tt-zkml/lib/tt-zkml/tests/r11_tables.rs compares their results entry for entry.)
 //
 //     bin/gen_activation_tables.sh            (from tt-core; needs cmake, a C++20 compiler, libmpfr-dev, and the network once, for inja)
@@ -41,7 +41,13 @@
 //     softmax   E_j = WIDE_SOFTMAX_TABLES[e][d_j] = RNE(4096 * exp(-d_j * 2^-e)),  d_j in [0, 2046]
 //               out_j = min(1023, floor((2048 * E_j + S) / (2 * S)))               its exponent is 10
 //
-// The layout of the two files is in templates/ (inja); this program computes the numbers.
+// The activation exp (not the exp of the softmax) has tables of its own for both widths, activation_tables_exp.hpp: an exponent
+// of the output per exponent of the input,
+//
+//     e_out = floor(log2(Q / exp(Q * 2^-e)))                 the largest at which exp of the largest value still fits (Q = 127, 1023)
+//     exp     out = RNE(exp(r * 2^-e) * 2^e_out)             its exponent is e_out
+//
+// The layout of the files is in templates/ (inja); this program computes the numbers.
 
 #include <mpfr.h>
 
@@ -51,6 +57,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <inja/inja.hpp>
@@ -139,6 +146,31 @@ std::vector<long> exp_table(int e, long n) {
         out.push_back(rne(scaled(exp(neg(scaled(Real(d), -e))), SOFTMAX_BITS)));
     }
     return out;
+}
+
+// The activation exp at the exponent e for r in [-q, q]: the exponent of its output, and the table RNE(exp(r * 2^-e) * 2^e_out).
+std::pair<long, std::vector<long>> exp_activation(int e, long q) {
+    static const Real margin("1e-60"), nothing("1e-30");
+    // log2(q) - x_max / ln 2: not near an integer (then no rounding of the arithmetic decides its floor)
+    Real log2_q, ln2, f, below, above;
+    mpfr_log2(log2_q.v, Real(q).v, MPFR_RNDN);
+    mpfr_log(ln2.v, Real(2).v, MPFR_RNDN);
+    const Real v = log2_q - scaled(Real(q), -e) / ln2;
+    mpfr_floor(f.v, v.v);
+    mpfr_sub(below.v, v.v, f.v, MPFR_RNDN);
+    mpfr_sub(above.v, (f + Real(1)).v, v.v, MPFR_RNDN);
+    require(mpfr_cmp(below.v, margin.v) > 0 && mpfr_cmp(above.v, margin.v) > 0, "exp: the exponent of the output is too close to an integer");
+    const long e_out = mpfr_get_si(f.v, MPFR_RNDN);
+    std::vector<long> out;
+    for (long r = -q; r <= q; r++) {
+        const Real y = scaled(exp(scaled(Real(r), -e)), e_out);
+        // (far below one half: 0, without asking for the distance to a tie of a number of a thousand binary digits)
+        const long value = mpfr_cmp(y.v, nothing.v) < 0 ? 0 : rne(y);
+        require(0 <= value && value <= q, "exp: an entry is outside the range of the activations");
+        out.push_back(value);
+    }
+    require(out.back() > q / 2, "exp: the largest value does not use the upper half of the range");
+    return {e_out, out};
 }
 
 // FNV-1a 64 of the entries, each as `bytes` little-endian bytes (two's complement).
@@ -260,6 +292,39 @@ void generate(const Shape& s, inja::Environment& env) {
         s.s_max - s.s_min + 1);
 }
 
+// The tables of the activation exp of one width (`ns`: its namespace, `type`: of an entry), with the check above E_MAX.
+inja::json generate_exp(const Shape& s, const char* ns, const char* type) {
+    std::vector<std::vector<long>> tables;
+    std::vector<long> e_out;
+    for (int e = s.e_min; e <= s.e_max; e++) {
+        auto [o, t] = exp_activation(e, s.q);
+        e_out.push_back(o);
+        tables.push_back(std::move(t));
+    }
+    for (int e = s.e_max + 1; e < s.probe_hi; e++) {
+        const auto [o, t] = exp_activation(e, s.q);
+        require(o == e_out.back() && t == tables.back(), "exp: the table or the exponent of its output changes above E_MAX");
+    }
+    inja::json d;
+    d["ns"] = ns;
+    d["type"] = type;
+    d["n_e"] = s.e_max - s.e_min + 1;
+    d["entries"] = 2 * s.q + 1;
+    // (the entries, then the exponents of the outputs as 4 bytes each)
+    d["checksum"] = hex(fnv(tables, s.entry_bytes) ^ fnv({e_out}, 4));
+    std::string list;
+    for (const long o : e_out) {
+        list += (list.empty() ? "" : ", ") + std::to_string(o);
+    }
+    d["e_out"] = list;
+    d["tables"] = inja::json::array();
+    for (size_t i = 0; i < tables.size(); i++) {
+        d["tables"].push_back({{"e", s.e_min + static_cast<int>(i)}, {"rows", rows(tables[i], s.per_line, s.separator)}});
+    }
+    std::printf("activation_tables_exp.hpp (%s): checksum %s, exponents of the output %s\n", type, d["checksum"].get<std::string>().c_str(), list.c_str());
+    return d;
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +336,15 @@ int main() {
         generate({127, -3, 15, -4, 21, -40, 90, 1, 20, ", ", "activation_tables.hpp.inja", "activation_tables.hpp"}, env);
         // the 10-bit activations (the range checked is narrower: beyond it the argument is the same, and the tables are 8 times larger)
         generate({1023, -3, 21, -4, 24, -12, 40, 2, 40, ",", "activation_tables_wide.hpp.inja", "activation_tables_wide.hpp"}, env);
+        // the activation exp, both widths, in a file of its own (the exponents of the other tables)
+        inja::json data;
+        data["shapes"] = inja::json::array();
+        data["shapes"].push_back(generate_exp({127, -3, 15, 0, 0, -40, 90, 1, 20, ", ", "", ""}, "zkml::activation_tables", "int8_t"));
+        data["shapes"].push_back(generate_exp({1023, -3, 21, 0, 0, -12, 40, 2, 40, ",", "", ""}, "zkml::activation_tables::wide", "int16_t"));
+        const std::string path = std::string(GEN_OUTPUT_DIR) + "/activation_tables_exp.hpp";
+        std::ofstream out(path, std::ios::binary);
+        out << env.render_file(std::string(GEN_TEMPLATES_DIR) + "/activation_tables_exp.hpp.inja", data);
+        require(out.good(), path + " could not be written");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "gen_activation_tables: %s\n", e.what());
         return 1;

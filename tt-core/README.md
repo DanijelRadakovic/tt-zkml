@@ -42,11 +42,12 @@ ctest --test-dir .build/default --output-on-failure
 the softmax, for 7-bit and 10-bit activations) are generated and committed. To write them again:
 
 ```bash
-bin/gen_activation_tables.sh      # builds bin/gen_activation_tables (C++) in its own directory and runs it: about 15 s
+bin/gen_activation_tables.sh      # builds bin/gen_activation_tables (C++) in its own directory and runs it: about 35 s
 ```
 
 The generator is a small project of its own (`bin/gen_activation_tables/`: it needs neither tt-metal nor a card): MPFR computes the
-entries with 1400 bits, and the layout of the two headers is in inja templates (`templates/*.inja`; inja is fetched by CMake). It needs
+entries with 1400 bits, and the layout of the three headers (`activation_tables.hpp`, `activation_tables_wide.hpp`, and
+`activation_tables_exp.hpp` for the activation exp) is in inja templates (`templates/*.inja`; inja is fetched by CMake). It needs
 `libmpfr-dev`. It writes the C++ headers only: the circuit's copy of the tables in Rust has its own generator, `tt-zkml/bin/gen-act-tables`,
 and a test of the Rust crate (`tests/r11_tables.rs`) compares the two results entry for entry.
 

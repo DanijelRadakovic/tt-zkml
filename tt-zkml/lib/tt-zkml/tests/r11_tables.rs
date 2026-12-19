@@ -1,6 +1,7 @@
 //! Review round 11, scope: the generated activation tables and the leaky ReLU. No device.
 //!
-//! The tables have two generators since 2026-12-16, written and run independently: `tt-core/bin/gen_activation_tables` (C++, MPFR)
+//! (Since 2026-12-19 also the tables of the activation exp, `activation_tables_exp.hpp`: until then the Rust generator wrote that
+//! header too.) The tables have two generators since 2026-12-16, written and run independently: `tt-core/bin/gen_activation_tables` (C++, MPFR)
 //! writes the headers of the device, `tt-zkml/bin/gen-act-tables` (Rust, rug) the files of this crate. The comparison below, entry for
 //! entry, is what says that the two agree. (At the time of the review one Python script wrote both.)
 //!
@@ -68,6 +69,39 @@ fn rust_and_cpp_tables_are_identical() {
     let rust: Vec<i64> = wide_tables::SOFTMAX_TABLES.iter().flatten().map(|&v| v as i64).collect();
     assert_eq!(rust.len(), 29 * 2047);
     assert!(a[1].1 == rust, "wide SOFTMAX_TABLES differ");
+}
+
+/// The activation exp: the header of the device (from the C++ generator) has the tables and the exponents of the output that the
+/// circuit has (from the Rust generator), for both widths: the checksums, the exponents, every entry.
+#[test]
+fn rust_and_cpp_exp_tables_are_identical() {
+    use tt_zkml::air::act::exp_tables;
+    let (_, a) = parse_cpp("activation_tables_exp.hpp");
+    let names: Vec<&str> = a.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["EXP_E_OUT", "EXP_TABLES", "EXP_E_OUT", "EXP_TABLES"]);
+    // (the exponents and the checksums are on one line each, in the order of the two namespaces: 7 bits, then 10)
+    let path = format!("{}/../../../tt-core/src/common/activation_tables_exp.hpp", env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(&path).unwrap();
+    let e_out: Vec<Vec<i64>> = src
+        .lines()
+        .filter(|l| l.starts_with("inline constexpr") && l.contains(" EXP_E_OUT["))
+        .map(|l| l.split('{').nth(1).unwrap().split('}').next().unwrap().split(',').map(|v| v.trim().parse().unwrap()).collect())
+        .collect();
+    let checksums: Vec<u64> = src
+        .lines()
+        .filter(|l| l.starts_with("constexpr") && l.contains(" EXP_CHECKSUM = "))
+        .map(|l| u64::from_str_radix(l.split("0x").nth(1).unwrap().trim_end_matches(';').trim_end_matches("ull"), 16).unwrap())
+        .collect();
+    assert_eq!(checksums, [exp_tables::CHECKSUM, exp_tables::wide::CHECKSUM]);
+    assert_eq!(e_out.len(), 2);
+    assert_eq!(e_out[0], exp_tables::EXP_E_OUT.iter().map(|&v| v as i64).collect::<Vec<_>>());
+    assert_eq!(e_out[1], exp_tables::wide::EXP_E_OUT.iter().map(|&v| v as i64).collect::<Vec<_>>());
+    let narrow: Vec<i64> = exp_tables::EXP_TABLES.iter().flatten().map(|&v| v as i64).collect();
+    assert_eq!(narrow.len(), 19 * 255);
+    assert!(a[1].1 == narrow, "the 7-bit tables of exp differ");
+    let wide: Vec<i64> = exp_tables::wide::EXP_TABLES.iter().flatten().map(|&v| v as i64).collect();
+    assert_eq!(wide.len(), 25 * 2047);
+    assert!(a[3].1 == wide, "the 10-bit tables of exp differ");
 }
 
 /// What the circuit and the chain of exponents rely on, on the rows the table component is built from (`table_rows_bits`).
