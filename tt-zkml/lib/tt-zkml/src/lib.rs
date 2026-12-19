@@ -15,4 +15,4 @@ pub mod profile;
 pub mod proof;
 pub mod witness;
 
-pub use device::{Activation, CardPool, Device, Dtype, Error, Layer, LayerTrace, Model, Trace};
+pub use device::{Activation, CardPool, Device, Dtype, Error, ForwardTiming, Layer, LayerTrace, Model, Trace};

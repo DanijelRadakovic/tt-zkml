@@ -406,11 +406,34 @@ impl<'d> Model<'d> {
     pub fn forward(&self, x: &[f32], batch: u32) -> Result<Trace> {
         if !self.conv.get().is_null() {
             let mut t = ptr::null_mut();
-            // SAFETY: `x` is valid for `x.len()` floats; `t` is a valid out pointer.
-            check(unsafe { sys::ttzk_conv_model_forward(self.conv.get(), x.as_ptr(), x.len(), batch, &mut t) })?;
-            let trace = read_trace(t);
+            // (ZKML_CONV_PROFILE=1: the time of the steps of this call, a line on stderr, as the C++ side prints its own)
+            let profile = std::env::var_os("ZKML_CONV_PROFILE").is_some();
+            let t0 = std::time::Instant::now();
+            // The accumulators of the trace: memory of this side, which the library fills straight out of the tiles of the device
+            // (no trace of the library that is copied afterwards). The memory is not zeroed first (zeroing 40 MiB costs more than
+            // the copy this saves): the library writes every word of every layer, and the vectors get their length after it has.
+            let mut words = vec![0usize; self.layers.len()];
+            // SAFETY: `words` has an entry per layer of the model.
+            check(unsafe { sys::ttzk_conv_model_trace_sizes(self.conv.get(), batch, words.as_mut_ptr(), words.len()) })?;
+            let mut acc: Vec<Vec<u32>> = words.iter().map(|&n| Vec::with_capacity(n)).collect();
+            let to: Vec<*mut u32> = acc.iter_mut().map(|a| a.as_mut_ptr()).collect();
+            // SAFETY: `x` is valid for `x.len()` floats; `to[l]` for `words[l]` words (the capacity of `acc[l]`), which the
+            // library writes during the call only; `t` is a valid out pointer.
+            check(unsafe { sys::ttzk_conv_model_forward_into(self.conv.get(), x.as_ptr(), x.len(), batch, to.as_ptr(), words.as_ptr(), words.len(), &mut t) })?;
+            for (a, &n) in acc.iter_mut().zip(&words) {
+                // SAFETY: the call succeeded: the library has written all `n` words of the layer (`ttzk_conv_model_forward_into`),
+                // and `n` is the capacity.
+                unsafe { a.set_len(n) };
+            }
+            let t1 = std::time::Instant::now();
+            let trace = read_trace(t, Some(acc));
+            let t2 = std::time::Instant::now();
             // SAFETY: the trace was created above and is released once, after it was copied.
             unsafe { sys::ttzk_trace_destroy(t) };
+            if profile {
+                let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
+                eprintln!("zkml_conv_profile_rust library_call={:.6} copy_trace={:.6} release_trace={:.6}", ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now()));
+            }
             return trace;
         }
         let mut t = ptr::null_mut();
@@ -433,7 +456,7 @@ impl<'d> Model<'d> {
             loaded?;
             return self.forward(x, batch);
         }
-        let trace = read_trace(t);
+        let trace = read_trace(t, None);
         // SAFETY: the trace was created above and is released once, after it was copied.
         unsafe { sys::ttzk_trace_destroy(t) };
         trace
@@ -446,6 +469,18 @@ fn same_bits(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
 }
 
 impl Model<'_> {
+    /// Where the time of the last forward pass went; `None` if the model does not run as one program (see
+    /// [`Model::parameter_uploads`]).
+    pub fn last_timing(&self) -> Option<ForwardTiming> {
+        if self.conv.get().is_null() {
+            return None;
+        }
+        let mut t = sys::ttzk_conv_timing::default();
+        // SAFETY: the model is live, `t` a valid out pointer.
+        check(unsafe { sys::ttzk_conv_model_last_timing(self.conv.get(), &mut t) }).ok()?;
+        Some(ForwardTiming { input_ms: t.input_ms, program_ms: t.program_ms, read_ms: t.read_ms, copy_ms: t.copy_ms, host_ms: t.host_ms })
+    }
+
     /// How often the parameters of a model that runs as one program (a model with convolutions, see [`Model`]) were quantized
     /// and copied to the memory of the device. [`Model::load_parameters_with`] does that for the first parameters and for
     /// parameters that differ from the ones on the device in any bit; for the same ones it does nothing, and the forward passes
@@ -468,6 +503,21 @@ impl Drop for Model<'_> {
         // SAFETY: `raw` came from ttzk_model_create and is destroyed once.
         unsafe { sys::ttzk_model_destroy(self.raw) }
     }
+}
+
+/// Where the time of a forward pass of a model that runs as one program went ([`Model::last_timing`]), in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ForwardTiming {
+    /// The input: quantized, laid out as the device reads it, sent to the device.
+    pub input_ms: f64,
+    /// The program on the device: started, and waited for.
+    pub program_ms: f64,
+    /// The accumulators of every layer read from the device into the memory of the host.
+    pub read_ms: f64,
+    /// Their copy out of the tiles of the device into the trace.
+    pub copy_ms: f64,
+    /// What the host computes itself: the poolings, the output of the network.
+    pub host_ms: f64,
 }
 
 /// The values of one layer of a [`Trace`].
@@ -693,19 +743,35 @@ impl Drop for CardPool {
     }
 }
 
-fn read_trace(t: *const sys::ttzk_trace) -> Result<Trace> {
+/// The trace of the library as a [`Trace`]. `given`: the accumulators of the layers, which the library wrote into memory of this
+/// side (`ttzk_conv_model_forward_into`); without, they are copied out of the trace.
+fn read_trace(t: *const sys::ttzk_trace, given: Option<Vec<Vec<u32>>>) -> Result<Trace> {
     let mut info = sys::ttzk_trace_info { batch: 0, in_features: 0, layers: 0, scaler_x: 0.0, output_exponent: 0 };
     // SAFETY: `t` is a live trace, `info` a valid out pointer.
     check(unsafe { sys::ttzk_trace_get_info(t, &mut info) })?;
-    let mut layers = Vec::new();
+    let mut views = Vec::new();
     for l in 0..info.layers {
         let mut v = sys::ttzk_trace_layer { out_features: 0, scaler_w: 0.0, scaler_out: 0.0, acc: ptr::null(), acc_len: 0 };
         // SAFETY: as above.
         check(unsafe { sys::ttzk_trace_get_layer(t, l, &mut v) })?;
-        // SAFETY: `acc` points to `acc_len` values that live as long as the trace; they are copied.
-        let acc = unsafe { std::slice::from_raw_parts(v.acc, v.acc_len) }.to_vec();
-        layers.push(LayerTrace { out_features: v.out_features, scaler_w: v.scaler_w, scaler_out: v.scaler_out, acc });
+        views.push((v.out_features, v.scaler_w, v.scaler_out, v.acc as usize, v.acc_len));
     }
+    // The accumulators are copied: the layers on the threads of the pool (the trace of a large network is tens of megabytes
+    // of memory that is touched here for the first time).
+    let copy = |(out_features, scaler_w, scaler_out, acc, len): (u32, f32, f32, usize, usize)| {
+        // SAFETY: `acc` points to `len` values that live as long as the trace (it is released by the caller, after this).
+        let acc = unsafe { std::slice::from_raw_parts(acc as *const u32, len) }.to_vec();
+        LayerTrace { out_features, scaler_w, scaler_out, acc }
+    };
+    // (the trace of a small network: on this thread, which is faster than waking the pool)
+    let layers: Vec<LayerTrace> = if let Some(given) = given {
+        views.into_iter().zip(given).map(|((out_features, scaler_w, scaler_out, _, _), acc)| LayerTrace { out_features, scaler_w, scaler_out, acc }).collect()
+    } else if views.iter().map(|v| v.4).sum::<usize>() < 1 << 20 {
+        views.into_iter().map(copy).collect()
+    } else {
+        use rayon::prelude::*;
+        views.into_par_iter().map(copy).collect()
+    };
     let mut data = ptr::null();
     let mut len = 0usize;
     // SAFETY: as above.

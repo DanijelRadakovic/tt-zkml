@@ -173,6 +173,29 @@ TTZK_API ttzk_status ttzk_conv_model_load_parameters(ttzk_conv_model* model, con
  * out_features]`; a pooling has the scalers 1 and its output where a layer has its accumulators.
  */
 TTZK_API ttzk_status ttzk_conv_model_forward(ttzk_conv_model* model, const float* x, size_t count, uint32_t images, ttzk_trace** out_trace);
+/**
+ * Where the time of the last forward pass of the model went, in milliseconds: the input (quantized, laid out, sent to the device),
+ * the program on the device (started, and waited for), the accumulators read from the device, their copy out of the tiles into
+ * the trace, and what the host computes itself (the poolings, the output).
+ */
+typedef struct ttzk_conv_timing {
+    double input_ms;
+    double program_ms;
+    double read_ms;
+    double copy_ms;
+    double host_ms;
+} ttzk_conv_timing;
+TTZK_API ttzk_status ttzk_conv_model_last_timing(const ttzk_conv_model* model, ttzk_conv_timing* out_timing);
+/** The words of the accumulators of every layer in the trace of `images` images, into `out_words[layers]` (`layers`: of the model). */
+TTZK_API ttzk_status ttzk_conv_model_trace_sizes(ttzk_conv_model* model, uint32_t images, size_t* out_words, size_t layers);
+/**
+ * `ttzk_conv_model_forward` with the accumulators written into memory of the caller: `acc[l]` takes the `acc_words[l]` words of
+ * layer `l` (the numbers of `ttzk_conv_model_trace_sizes`); on success every one of these words has been written (the memory need
+ * not be initialized). They are copied out of the tiles of the device once, to where they stay;
+ * the trace that is returned has everything else (`ttzk_trace_get_layer` gives no accumulators: `acc_len` 0).
+ */
+TTZK_API ttzk_status ttzk_conv_model_forward_into(
+    ttzk_conv_model* model, const float* x, size_t count, uint32_t images, uint32_t* const* acc, const size_t* acc_words, size_t layers, ttzk_trace** out_trace);
 
 /** What a trace is about. */
 typedef struct ttzk_trace_info {

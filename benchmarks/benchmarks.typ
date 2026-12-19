@@ -12,6 +12,7 @@
 #import "results/tables.typ": *
 #import "results/float_vs_zk.typ": *
 #import "results/cpu_vs_zk.typ": *
+#import "results/cnn.typ": *
 // the tables of text in this file: left-aligned (the generated tables of numbers have their own `tbl`)
 #let tbl(cols, ..args) = table(columns: cols, inset: 4pt, stroke: 0.4pt + luma(170), align: left, ..args)
 
@@ -38,6 +39,7 @@ This document is the result of running both on the same networks. Every number i
   - on *trained* networks (MNIST, @mnist) tt-zkml keeps the accuracy of the float network up to 32 layers (within 0.06 points) and nearly to 128 (0.4 points), and loses it at 512 and 1000 layers; LuminAIR stays within 0.01 points wherever it could be run;
   - on the networks of two *published benchmarks*, which have a bias on every layer: the three dense MNIST networks of ZKML-Benchmark (@zkb) are proven for 32 images in 0.11 to 0.48 s with the class of 0.3 to 0.9 % of the images changed (0.07 to 0.6 % with 10-bit activations); of the 26 MLPs of Modulus Labs' "The Cost of Intelligence" (@modulus) tt-zkml proves 21 on this machine (24 with 10-bit activations: every network the device runs, up to 500 layers and 11 million parameters), 6 to 13 times faster than LuminAIR for the same 32 inputs, but it has no batch below 32 and has to pad the widths, so for a _single_ input of the larger networks a LuminAIR proof is finished sooner, and LuminAIR proves all 26 that way.
   - against *ordinary float execution* with tt-metal on the same card (@float): tt-zkml's forward pass alone takes #fvz_execute.min to #fvz_execute.max of the float one (median #fvz_execute.median); with the proof, #fvz_total.min to #fvz_total.max (median #fvz_total.median).
+  - *networks of convolutions* (@cnn, on another machine): VGG16 and ResNet-50 at the size of ImageNet run on the card #cnn_faster times faster than the same quantized network on the CPU with AVX-512 VNNI (the transfers between the host and the card included), and their executions are proven in under a minute.
 ]
 
 #outline(depth: 1, indent: 1em)
@@ -318,6 +320,8 @@ The paper gives its results as charts of proving time and memory. The proving ti
 
 = Convolutional networks: VGG and ResNet-18 on CIFAR-10 <vgg>
 
+#note[The numbers of this section are of 2026-12-17. Since then the prover checks the products of a layer with a random combination, the model has a commitment of its quantized weights with a certificate, and the device runs a network of convolutions as another program (the windows read in place, a grid of cores per layer): proofs are far smaller in time and memory, and the networks of ImageNet's size are in reach. @cnn has the networks of convolutions measured again that way, with VGG16 and ResNet-50 on ImageNet.]
+
 The networks above are fully connected. tt-zkml also runs and proves convolutional networks; the four VGG networks, at the size zkCNN runs them, and ResNet-18 are the ones measured. LuminAIR is not part of this section: these networks were run with tt-zkml only.
 
 #tbl((auto, 1fr),
@@ -363,6 +367,7 @@ The peak memory of VGG11 and VGG16 was measured when the same execution was prov
   [Modulus Labs], [The 26 MLPs of "The Cost of Intelligence": 49 thousand to 18 million parameters, 3 to 500 layers], [@modulus],
   [VGG], [VGG11, VGG13, VGG16 and VGG19 on CIFAR-10: convolutions and max pooling], [this section],
   [ResNet-18], [On CIFAR-10: residual blocks with identity and projection shortcuts, an average pooling], [this section],
+  [Networks of convolutions, all the way], [LeNet-5, ResNet-20, VGG16 on CIFAR-10 and on ImageNet, ResNet-50 on ImageNet: the CPU against the card, the proof, the verifier], [@cnn],
 )
 
 = Against ordinary float execution with tt-metal <float>
@@ -461,6 +466,57 @@ The names are the numbers of parameters.
 
 #note[The CPU code was written for this benchmark: plain VNNI dot products, four outputs at a time, the rows of the batch on the threads, no cache blocking and no tuning per shape. A tuned int8 inference library may be faster on the large layers. The two largest Modulus networks, which the card refuses, run on the CPU in 5.7 and 6.6 ms.]
 
+= Networks of convolutions, all the way: the CPU, the card, the proof <cnn>
+
+@cpu asks whether the card is worth it for fully connected networks, and @vgg has the first proofs of convolutional ones. This section takes networks of convolutions, up to VGG16 and ResNet-50 at the size of ImageNet, all the way: the same quantized network on the CPU and on the card (time, power, energy, and what the transfers between the host and the card cost), then the proof of the card's execution (the post-processing on the host, the proof, its memory and size) and the verifier. Generated from `benchmarks/results/cnn_raw.txt` (`cnn/run.sh`); one run per network, one image per pass.
+
+#tbl((auto, 1fr),
+  [*The machine*], [Another one than in the sections with LuminAIR: #cnn_machine. One of its four cards is used.],
+  [*The networks*], [LeNet-5 with max pooling (28 #sym.times 28); ResNet-20 (32 #sym.times 32: three groups of three basic blocks, 1 #sym.times 1 shortcuts with the stride 2); VGG16 for CIFAR-10 (512 - 512 - 10 behind the convolutions) and for ImageNet (224 #sym.times 224, 4096 - 4096 - 1000); ResNet-50 for ImageNet (bottleneck blocks 3 - 4 - 6 - 3, the stride on the 3 #sym.times 3 convolution, projections). *The weights are generated* (as in @setup), with a bias in every layer with weights. Two things are not the original ResNet-50: the pooling behind its first convolution is the library's 2 #sym.times 2 max pooling (not 3 #sym.times 3 with the stride 2), and an average over a map is a depthwise convolution with the weights 1 / positions.],
+  [*CPU*], [The same quantized network the card runs (`tt-zkml-bench/src/vgg.rs`): weights and activations of 7 bits and a sign, int32 accumulators, the products with `VPDPBUSD` (AVX-512 VNNI), the rows of a map on the threads; skip connections, branches, the scalers, the rounding and the ReLU are the library's own code. With 1 thread and with a thread per core. Its result is what the card's trace is: the scalers, the accumulators of every layer, the output; no step of the prover is in its time or in the card's.],
+  [*The card*], [`Model::forward`, the mean of a loop of 4 seconds: the input quantized and sent, the program on the card, the accumulators of every layer read back into the trace. The integers of the CPU and of the card are compared, all of them: they are the same on every network.],
+  [*Power, energy*], [The CPU: an estimate, its busy cores at #cnn_cpu_watt (the package limit over the cores; nothing measures it here). The card: read from the sensors of the cards during the loop, plus the host's CPU at the same estimate. The energy of a pass is the power times its time.],
+  [*Error*], [Relative RMS error of the card's output against the same network in 64-bit floats.],
+  [*The proof*], [Of the card's trace, against the certified commitment of the model (the quantized weights, with the certificate that they are the quantization of the committed floats). The parameters of every section: blow-up 4, 118 queries, 16 bits of proof of work.],
+)
+
+== Execution: the CPU against the card
+#table_cnn_execution
+
+#v(2pt)
+The power and the energy of the CPU are those of its faster run. Card over CPU below 1: the card is faster, or needs less energy.
+
+== What a pass of the card is made of: are the transfers worth it?
+
+The CPU has its result in the memory of the host when it has computed it. The card is sent the input and asked for the trace: the accumulators of every layer are read from its memory and copied out of its tiles into the trace. The table has the parts of a pass of the card (measured inside the library, summed over the loop), and the card against the CPU without the two transfers and with them.
+#table_cnn_parts
+
+#v(2pt)
+"Host": what the host computes of the pass itself, the max poolings and the output of the network, from the accumulators.
+
+== The proof of the card's execution
+
+The *post-processing* on the host is everything between the forward pass and the prover proper, as one number: the witness out of the trace (the quantized input and weights, the requantized values of every layer, the checks that the trace is an execution of the model) and the columns of every component of the proof (the values as elements of M31). The *proof* is the rest: the commitments to the columns, the lookups, the constraints, FRI. The peak memory is the largest resident memory of the process over both.
+#table_cnn_proof
+
+== Once per model, and the verifier
+
+The commitment with its certificate is made once per model and kept by the prover. The first verification has the proof, the input and the commitment as it is published, and checks the certificate too. A verifier that verifies again makes a key for the model and the number of images once, and keeps it; the last column is a verification with it.
+#table_cnn_verifier
+
+== What it shows
+
+#good[
+  - *The same result.* The integers of the CPU and of the card are equal on all five networks: the scalers, the accumulators of every layer, the output.
+  - *Execution.* The card is #cnn_faster times faster than the CPU's best run on every network but LeNet-5, where the two take the same time (a pass is a quarter of a millisecond). On the three large networks a pass of the card takes a fifth to a third of the CPU's energy; on the two small ones it takes 2 to 6 times more: the card draws about 60 W whether it computes or not, and the CPU runs them on one core.
+  - *The transfers do not take the advantage away.* Sending the input and getting the trace back is #cnn_transfers of a pass of the card (the trace alone #cnn_trace_back). Without them the card would be #cnn_faster_bare times faster than the CPU on the four larger networks.
+  - *The proof is what a verified result costs:* fractions of a second to a minute, against fractions of a millisecond to 12 ms for the forward pass. The post-processing on the host is #cnn_post of it. VGG16 and ResNet-50 at the size of ImageNet are proven, in under a minute and under 60 GiB.
+  - *The commitment with its certificate is the largest single cost, once per model:* minutes and tens of GiB for the networks of ImageNet.
+  - *The verifier:* the first verification checks the certificate too; with the key it keeps, a verification of the networks of ImageNet takes seconds, of the others under a second.
+]
+
+#note[The CPU code was written for this benchmark (as in @cpu): no cache blocking, no code per shape; a tuned int8 inference library may be faster. The CPU's power is an estimate. The networks are not the trained ones: the times, the memory and the sizes do not depend on the values, the error a little. The peak memory of the verifier is not measured.]
+
 = What the two proofs say <statement>
 
 The two are not proofs of the same statement, which matters when the times are compared:
@@ -479,7 +535,7 @@ LuminAIR is the more general and the more precise framework. tt-zkml is the fast
 = Limits of this comparison <limits>
 
 - *One machine, one card.* The card was reset before the first suite; the load average was 2 at the start of the sweep. The three runs agree within a few percent for the proving times; the sub-millisecond verification times of LuminAIR as shipped scatter.
-- *Only fully connected layers with ReLU, and a softmax at the end, in the comparison with LuminAIR.* No other activation; a bias only in @zkb and @modulus. The convolutional networks of @vgg were run with tt-zkml alone, on another machine.
+- *Only fully connected layers with ReLU, and a softmax at the end, in the comparison with LuminAIR.* No other activation; a bias only in @zkb and @modulus. The convolutional networks of @vgg and @cnn were run with tt-zkml alone, on other machines.
 - *Random weights in sections 2 to 7 and in @modulus.* They make the outputs of a row similar in size, which is the hard case for "the same argmax" and the worst case for an 8-bit softmax (@softmax). Trained networks are in @mnist and @zkb: one dataset (MNIST), one training run per network.
 - *LuminAIR's range ended at the memory of this container*, see @memory.
 - *One-time costs are not in the tables:* LuminAIR's circuit settings and tt-zkml's model commitment (both in the raw file as `setup_ms`), and the kernel compilation of tt-zkml's first forward pass.

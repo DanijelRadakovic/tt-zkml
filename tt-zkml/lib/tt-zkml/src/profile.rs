@@ -1,5 +1,6 @@
 //! Where the time of a proof goes: with the environment variable `TT_ZKML_PROFILE` set, the prover prints the time and the
 //! memory of its stages, and the time of building the columns of every kind of component. Nothing is measured without it.
+//! A program can also ask for the stages itself ([`capture`], [`captured`]): they are kept then, and printed only with the variable.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -8,8 +9,26 @@ use std::time::Instant;
 static STATE: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
 static PARTS: Mutex<BTreeMap<(&'static str, &'static str), (f64, u64)>> = Mutex::new(BTreeMap::new());
 
-pub fn enabled() -> bool {
+static CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STAGES: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
+
+fn printing() -> bool {
     std::env::var_os("TT_ZKML_PROFILE").is_some()
+}
+
+pub fn enabled() -> bool {
+    printing() || CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keeps the stages of the proofs made from here on (their names and seconds) for [`captured`]; `false` stops that.
+pub fn capture(on: bool) {
+    CAPTURE.store(on, std::sync::atomic::Ordering::Relaxed);
+    STAGES.lock().unwrap().clear();
+}
+
+/// The stages kept since [`capture`] or the last call of this: the name of each and its seconds, in their order.
+pub fn captured() -> Vec<(String, f64)> {
+    std::mem::take(&mut *STAGES.lock().unwrap())
 }
 
 fn rss_gib() -> f64 {
@@ -34,7 +53,12 @@ pub fn stage(name: &str) {
     let mut state = STATE.lock().unwrap();
     let now = Instant::now();
     let (start, last) = state.unwrap_or((now, now));
-    eprintln!("[profile] {:8.1} s  (+{:7.1} s)  {:6.1} GiB  {name}", (now - start).as_secs_f64(), (now - last).as_secs_f64(), rss_gib());
+    if CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
+        STAGES.lock().unwrap().push((name.to_string(), (now - last).as_secs_f64()));
+    }
+    if printing() {
+        eprintln!("[profile] {:8.1} s  (+{:7.1} s)  {:6.1} GiB  {name}", (now - start).as_secs_f64(), (now - last).as_secs_f64(), rss_gib());
+    }
     *state = Some((start, now));
 }
 
@@ -55,7 +79,7 @@ pub fn clock() -> Option<Instant> {
 
 /// Prints the parts of a phase, the longest first.
 pub fn report(phase: &'static str) {
-    if !enabled() {
+    if !printing() {
         return;
     }
     let parts = PARTS.lock().unwrap();

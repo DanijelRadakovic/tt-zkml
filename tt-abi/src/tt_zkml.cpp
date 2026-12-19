@@ -324,6 +324,57 @@ ttzk_status ttzk_conv_model_forward(ttzk_conv_model* model, const float* x, size
     });
 }
 
+ttzk_status ttzk_conv_model_last_timing(const ttzk_conv_model* model, ttzk_conv_timing* out_timing) {
+    if (model == nullptr || out_timing == nullptr) {
+        return null_arg("model / out_timing");
+    }
+    const auto& t = model->model.last_timing();
+    *out_timing = ttzk_conv_timing{t.input_ms, t.program_ms, t.read_ms, t.copy_ms, t.host_ms};
+    return TTZK_OK;
+}
+
+ttzk_status ttzk_conv_model_trace_sizes(ttzk_conv_model* model, uint32_t images, size_t* out_words, size_t layers) {
+    if (model == nullptr || out_words == nullptr) {
+        return null_arg("model / out_words");
+    }
+    return guarded([&] {
+        const auto sizes = model->model.trace_sizes(images);
+        if (sizes.size() != layers) {
+            return fail(TTZK_ERR_INVALID_ARGUMENT, "the model has " + std::to_string(sizes.size()) + " layers, not " + std::to_string(layers));
+        }
+        std::copy(sizes.begin(), sizes.end(), out_words);
+        return TTZK_OK;
+    });
+}
+
+ttzk_status ttzk_conv_model_forward_into(
+    ttzk_conv_model* model, const float* x, size_t count, uint32_t images, uint32_t* const* acc, const size_t* acc_words, size_t layers, ttzk_trace** out_trace) {
+    if (out_trace == nullptr) {
+        return null_arg("out_trace");
+    }
+    *out_trace = nullptr;
+    if (model == nullptr || x == nullptr || acc == nullptr || acc_words == nullptr) {
+        return null_arg("model / x / acc / acc_words");
+    }
+    return guarded([&] {
+        const auto sizes = model->model.trace_sizes(images);
+        if (sizes.size() != layers) {
+            return fail(TTZK_ERR_INVALID_ARGUMENT, "the model has " + std::to_string(sizes.size()) + " layers, not " + std::to_string(layers));
+        }
+        std::vector<uint32_t*> into(layers);
+        for (size_t l = 0; l < layers; l++) {
+            if (acc_words[l] != sizes[l] || (acc[l] == nullptr && sizes[l] != 0)) {
+                return fail(TTZK_ERR_INVALID_ARGUMENT, "layer " + std::to_string(l) + ": a buffer of " + std::to_string(sizes[l]) + " words for its accumulators");
+            }
+            into[l] = acc[l];
+        }
+        auto t = std::make_unique<ttzk_trace>();
+        t->trace = model->model.forward(std::vector<float>(x, x + count), images, &into);
+        *out_trace = t.release();
+        return TTZK_OK;
+    });
+}
+
 ttzk_status ttzk_trace_get_info(const ttzk_trace* trace, ttzk_trace_info* out_info) {
     if (trace == nullptr) {
         return null_arg("trace");

@@ -3,6 +3,10 @@
 //     tt-zkml-bench <f32|bf16> <batch> <dims, comma separated> [relu|softmax] [seed]
 //     tt-zkml-bench <f32|bf16> <batch> @<model directory> <data directory>          a trained network, the first test batch
 //     tt-zkml-bench eval <f32|bf16> <batch> <model directory> <data directory> [batches]   its accuracy on the test set
+//     tt-zkml-bench cnn <model> [images]                              a network of convolutions, all the way: CPU, card, proof,
+//                                                                      verification (src/cnn.rs, ../cnn/)
+//     tt-zkml-bench resnet50 [side] [images]                          ResNet-50 the same way (default side 224)
+//     tt-zkml-bench vgg <cifar|imagenet> [images]                     VGG16 on the CPU (AVX-512 VNNI, src/vgg.rs) and on the device
 //     tt-zkml-bench vnni <f32|bf16> <batch> <dims or @model ...>      the forward pass on the CPU (AVX-512 VNNI, src/cpu.rs) and on the
 //                                                                      device: the same integers, compared; no proof
 //
@@ -14,7 +18,9 @@
 
 #[path = "../../common/net.rs"]
 mod net;
+mod cnn;
 mod cpu;
+mod vgg;
 
 use std::time::Instant;
 use tt_zkml::modelfile::ModelFile;
@@ -55,7 +61,7 @@ fn sample_power(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thr
 }
 
 /// `f` while the power is sampled: its result and the mean of every sensor.
-fn with_power<T>(f: impl FnOnce() -> T) -> (T, Vec<f64>) {
+pub(crate) fn with_power<T>(f: impl FnOnce() -> T) -> (T, Vec<f64>) {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let h = sample_power(stop.clone());
     let r = f();
@@ -64,14 +70,14 @@ fn with_power<T>(f: impl FnOnce() -> T) -> (T, Vec<f64>) {
 }
 
 /// The CPU time of this process so far, of all its threads, in ms (user and system, from /proc: clock ticks of 10 ms).
-fn cpu_ms() -> f64 {
+pub(crate) fn cpu_ms() -> f64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let f: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
     let t = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     (t(11) + t(12)) * 10.0
 }
 
-fn watts(v: &[f64]) -> String {
+pub(crate) fn watts(v: &[f64]) -> String {
     v.iter().map(|w| format!("{w:.2}")).collect::<Vec<_>>().join("/")
 }
 
@@ -230,6 +236,15 @@ fn vnni(args: &[String]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "cnn").unwrap_or(false) {
+        return cnn::main(&args[1..]);
+    }
+    if args.first().map(|a| a == "resnet50").unwrap_or(false) {
+        return vgg::main_resnet(&args[1..]);
+    }
+    if args.first().map(|a| a == "vgg").unwrap_or(false) {
+        return vgg::main(&args[1..]);
+    }
     if args.first().map(|a| a == "vnni").unwrap_or(false) && args.len() >= 4 {
         return vnni(&args[1..]);
     }

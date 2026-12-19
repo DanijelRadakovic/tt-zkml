@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "device/operations/conv_network_execution/device/conv_profile.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "device/operations/conv_network_execution/device/conv_layout.hpp"
 #include "internal/tt-1xx/cache.h"
@@ -58,7 +59,15 @@ inline void fill(uint32_t cb, uint32_t tiles, uint32_t cap, uint32_t bytes, Page
     }
 }
 
+// The cycles of the reader over the whole program (conv_profile.hpp): waiting for the writer's "go" (every core is done with
+// what comes before), fetching the weights and the bias, the piece of the source and the table of a band, the accumulators.
+ZKML_COUNTER(n_go);
+ZKML_COUNTER(n_param);
+ZKML_COUNTER(n_src);
+ZKML_COUNTER(n_acc);
+
 inline void wait_go() {
+    ZKML_COUNT(n_go);
     cb_wait_front(cv::c_go, 1);
     cb_pop_front(cv::c_go, 1);
 }
@@ -106,6 +115,7 @@ void kernel_main() {
 
         // the weights and the bias of the columns [j0, j0 + n) of the core
         auto parameters = [&](uint32_t j0, uint32_t n) {
+            ZKML_COUNT(n_param);
             fill(cv::c_bf, n, CAP_BF, f32_tile, [&](uint32_t t) { return b.get_noc_addr(c0 + j0 + t); });
             fill(cv::c_qw, Kt * n, CAP_QW, u8_tile, [&](uint32_t t) { return w.get_noc_addr((t / n) * Nt + c0 + j0 + t % n); });
         };
@@ -116,6 +126,8 @@ void kernel_main() {
         }
         for (uint32_t band = 0; band < bands; band++) {
             const uint32_t m0 = band * bm, rows = mt - m0 < bm ? mt - m0 : bm;
+            {
+            ZKML_COUNT(n_src);  // the piece of the source and the table of the band
             if (band % cv::headers_per_tile == 0) {
                 noc_async_read(tables.get_noc_addr(hdr_first + band / cv::headers_per_tile), hdr_addr, word_tile);
                 noc_async_read_barrier();
@@ -128,6 +140,7 @@ void kernel_main() {
                 return source.get_noc_addr(src_first + (t / s_rows) * src_mt + s0 + t % s_rows);
             });
             fill(cv::c_tab, tab_pages, CAP_TAB, word_tile, [&](uint32_t t) { return tables.get_noc_addr(tab_first + t); });
+            }
             for (uint32_t chunk = 0; chunk < chunks; chunk++) {
                 const uint32_t j0 = chunk * nc, n = nt - j0 < nc ? nt - j0 : nc;
                 if (!resident) {
@@ -162,6 +175,7 @@ void kernel_main() {
             break;  // the host requantizes the accumulators of the last layer
         }
         wait_go();  // the accumulators of the layer are in DRAM
+        ZKML_COUNT(n_acc);
         for (uint32_t band = 0; band < bands; band++) {
             const uint32_t m0 = band * bm, rows = mt - m0 < bm ? mt - m0 : bm;
             for (uint32_t chunk = 0; chunk < chunks; chunk++) {
@@ -182,4 +196,8 @@ void kernel_main() {
             }
         }
     }
+    ZKML_COUNT_EMIT("N_RD_GO", n_go);
+    ZKML_COUNT_EMIT("N_RD_PARAM", n_param);
+    ZKML_COUNT_EMIT("N_RD_SRC", n_src);
+    ZKML_COUNT_EMIT("N_RD_ACC", n_acc);
 }

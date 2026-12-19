@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "device/operations/conv_network_execution/device/conv_profile.hpp"
 #include "device/operations/conv_network_execution/device/conv_layout.hpp"
 #include "device/operations/network_execution/device/multi_core_layout.hpp"
 #include "internal/tt-1xx/cache.h"
@@ -131,6 +132,13 @@ inline void pooled_from(uint32_t q, uint32_t h, uint32_t w, uint32_t r[4]) {
     r[3] = r[2] + 1;
 }
 
+// The cycles of the writer over the whole program (conv_profile.hpp): waiting for the accumulators of the compute kernel
+// and writing them to DRAM, waiting for its requantized bytes and writing them into the store.
+ZKML_COUNTER(n_acc_wait);
+ZKML_COUNTER(n_acc_write);
+ZKML_COUNTER(n_own_wait);
+ZKML_COUNTER(n_own_write);
+
 void kernel_main() {
     const uint32_t col = get_arg_val<uint32_t>(3);
     nonce = get_arg_val<uint32_t>(4);
@@ -181,7 +189,11 @@ void kernel_main() {
                 const uint32_t tiles = rows * n;
                 for (uint32_t done = 0; done < tiles; done += cv::acc_block) {
                     const uint32_t k = tiles - done < cv::acc_block ? tiles - done : cv::acc_block;
-                    cb_wait_front(cv::c_acc, cv::acc_block);
+                    {
+                        ZKML_COUNT(n_acc_wait);
+                        cb_wait_front(cv::c_acc, cv::acc_block);
+                    }
+                    ZKML_COUNT(n_acc_write);
                     const uint32_t src = get_read_ptr(cv::c_acc);
                     for (uint32_t i = 0; i < k; i++) {
                         const uint32_t t = done + i, j = j0 + t / rows;
@@ -217,7 +229,11 @@ void kernel_main() {
                 const uint32_t tiles = mine * rows;
                 for (uint32_t done = 0; done < tiles; done += cv::requant_block) {
                     const uint32_t k = tiles - done < cv::requant_block ? tiles - done : cv::requant_block;
-                    cb_wait_front(cv::c_own, cv::requant_block);
+                    {
+                        ZKML_COUNT(n_own_wait);
+                        cb_wait_front(cv::c_own, cv::requant_block);
+                    }
+                    ZKML_COUNT(n_own_write);
                     const uint32_t src = get_read_ptr(cv::c_own);
                     for (uint32_t i = 0; i < k; i++) {
                         const uint32_t t = done + i;
@@ -279,6 +295,10 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+    ZKML_COUNT_EMIT("N_WR_ACC_WAIT", n_acc_wait);
+    ZKML_COUNT_EMIT("N_WR_ACC_WRITE", n_acc_write);
+    ZKML_COUNT_EMIT("N_WR_OWN_WAIT", n_own_wait);
+    ZKML_COUNT_EMIT("N_WR_OWN_WRITE", n_own_write);
     // the tags of the slots and of the messages this core sent (every message sent to this core has been read)
     for (uint32_t i = 0; i < mc::mail_store_word; i += mc::mail_slot_words) {
         mail[i + 1] = 0;

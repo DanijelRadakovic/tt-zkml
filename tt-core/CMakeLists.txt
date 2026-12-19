@@ -35,6 +35,8 @@ add_library(
     src/device/operations/network_execution/device/execute_network_multi_core_program.cpp
     src/device/operations/conv_network_execution/execute_conv_network.cpp
     src/device/operations/conv_network_execution/device/execute_conv_network_device_operation.cpp
+    src/device/operations/conv_view_execution/execute_conv_view.cpp
+    src/device/operations/conv_view_execution/device/execute_conv_view_device_operation.cpp
 )
 target_include_directories(zkml_ops PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_ops PUBLIC TTNN::TTNN)
@@ -216,6 +218,21 @@ add_executable(zkml_act10_layer_bench benchmarks/act10_layer/bench.cpp)
 target_include_directories(zkml_act10_layer_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zkml_act10_layer_bench PRIVATE TT::Metalium)
 target_compile_definitions(zkml_act10_layer_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# Can a convolution read its windows in place (unpacker 1 in tileize mode)? see benchmarks/conv_view/bench.cpp
+add_executable(zkml_conv_view_bench benchmarks/conv_view/bench.cpp)
+target_include_directories(zkml_conv_view_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_conv_view_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_conv_view_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+# ... and how that scales over a grid of cores (rows x columns of a layer): benchmarks/conv_view/grid.cpp
+add_executable(zkml_conv_view_grid_bench benchmarks/conv_view/grid.cpp)
+target_include_directories(zkml_conv_view_grid_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zkml_conv_view_grid_bench PRIVATE TT::Metalium)
+target_compile_definitions(zkml_conv_view_grid_bench PRIVATE ZKML_TT_METAL_HOME="${TT_METAL_HOME}")
+
+# How fast does the host get a DRAM buffer (the accumulators of a pass)? plain against pinned memory: benchmarks/device_read/bench.cpp
+add_executable(zkml_device_read_bench benchmarks/device_read/bench.cpp)
+target_link_libraries(zkml_device_read_bench PRIVATE TT::Metalium)
 
 # Can the FPU's int8 matmul accumulate on a preloaded accumulator tile (for bias and skip connections)? see benchmarks/acc_init/bench.cpp
 add_executable(zkml_acc_init_bench benchmarks/acc_init/bench.cpp)

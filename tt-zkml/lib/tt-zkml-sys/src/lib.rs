@@ -141,6 +141,17 @@ pub struct ttzk_pool_trace {
     pub worker_us: f64,
 }
 
+/// `ttzk_conv_timing`: where the time of the last forward pass of a model with convolutions went, in milliseconds.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ttzk_conv_timing {
+    pub input_ms: f64,
+    pub program_ms: f64,
+    pub read_ms: f64,
+    pub copy_ms: f64,
+    pub host_ms: f64,
+}
+
 extern "C" {
     pub fn ttzk_pool_create(
         layers: *const ttzk_layer,
@@ -186,6 +197,18 @@ extern "C" {
     pub fn ttzk_conv_model_destroy(model: *mut ttzk_conv_model);
     pub fn ttzk_conv_model_load_parameters(model: *mut ttzk_conv_model, weights: *const f32, count: usize) -> ttzk_status;
     pub fn ttzk_conv_model_forward(model: *mut ttzk_conv_model, x: *const f32, count: usize, images: u32, out_trace: *mut *mut ttzk_trace) -> ttzk_status;
+    pub fn ttzk_conv_model_last_timing(model: *const ttzk_conv_model, out_timing: *mut ttzk_conv_timing) -> ttzk_status;
+    pub fn ttzk_conv_model_trace_sizes(model: *mut ttzk_conv_model, images: u32, out_words: *mut usize, layers: usize) -> ttzk_status;
+    pub fn ttzk_conv_model_forward_into(
+        model: *mut ttzk_conv_model,
+        x: *const f32,
+        count: usize,
+        images: u32,
+        acc: *const *mut u32,
+        acc_words: *const usize,
+        layers: usize,
+        out_trace: *mut *mut ttzk_trace,
+    ) -> ttzk_status;
     pub fn ttzk_model_forward_accumulators(
         model: *mut ttzk_model,
         x: *const f32,

@@ -73,7 +73,19 @@ public:
     /// `x`: `[images, h, w, c]` row-major (`[images, in_features]` if the first layer is fully connected). The trace has a layer per
     /// layer of the model: its accumulators `[images * positions, out_features]`; a pooling has the scalers 1 and its output where a
     /// layer has its accumulators. Throws `ConvUnsupported` if this number of images does not fit.
-    Trace forward(const std::vector<float>& x, uint32_t images);
+    /// `into`: per layer of the model, where its accumulators are written (`trace_sizes` words each; a buffer of the caller,
+    /// e.g. the memory of its own trace). The trace that is returned has no accumulators then: they are copied out of the
+    /// tiles of the device once, to where they stay.
+    Trace forward(const std::vector<float>& x, uint32_t images, const std::vector<uint32_t*>* into = nullptr);
+    /// Where the time of the last `forward` went, in milliseconds: the input (quantized, laid out, sent to the device), the
+    /// program (started, and waited for), the accumulators read from the device, their copy out of the tiles into the trace,
+    /// and what the host computes itself (the poolings, the output).
+    struct Timing {
+        double input_ms = 0, program_ms = 0, read_ms = 0, copy_ms = 0, host_ms = 0;
+    };
+    const Timing& last_timing() const { return last_timing_; }
+    /// The words of the accumulators of every layer in the trace of `images` images (a pooling: of its output).
+    std::vector<size_t> trace_sizes(uint32_t images) const;
 
 private:
     struct Stage;
@@ -84,11 +96,20 @@ private:
     std::vector<ConvLayerSpec> layers_;
     std::vector<Stage> stages_;  // the layers the device runs (every layer but the poolings)
     uint32_t cores_ = 1;
+    // The layers read their windows in place, on a grid of cores (execute_conv_view); false: execute_conv_network. Decided
+    // by the layers: `view_supported`.
+    bool view_ = false;
+    // the estimate of the time of a plan (`plan_view`): seconds per accumulator tile of a core, per product of two tiles, per layer
+    static constexpr double view_tile_seconds = 12e-6, view_product_seconds = 50e-9, view_layer_seconds = 40e-6;
+    uint32_t view_given_cores_ = 0;  // ZKML_CONV_CORES: the cores of the program (0: chosen per plan, `plan_view`)
+    bool view_supported() const;
+    void plan_view(uint32_t images, Plan& p);
     std::vector<std::array<uint32_t, 3>> dims_;        // per layer: the map behind it (h, w, c)
     std::vector<uint32_t> scale_;                      // per layer: whose scale its output has (1 + stage; a pooling: of its source)
     bool bf16_ = false;                                // the floats of the model and of an input are rounded to bf16 first
     std::shared_ptr<ttnn::Tensor> lut_;                // the tables of the table activations of the layers the cores activate
     uint32_t lut_tiles_ = 0;
+    Timing last_timing_;
     std::map<uint32_t, std::unique_ptr<Plan>> plans_;  // by the number of images
 };
 

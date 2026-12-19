@@ -1044,6 +1044,7 @@ dependencies = [
  "bincode",
  "itertools 0.14.0",
  "num-traits",
+ "rayon",
  "serde",
  "serde_json",
  "stwo",

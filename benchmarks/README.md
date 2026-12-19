@@ -17,8 +17,11 @@ zkml_benchmark/      the dense MNIST networks of ZKML-Benchmark, with bias: conv
 modulus/             the two MLP suites of Modulus Labs' "The Cost of Intelligence": architectures.py, run.sh, summarize.py -> results/modulus.md
 float_vs_zk/         ordinary float execution with tt-metal (ttnn) against tt-zkml: time, error, power -> results/float_vs_zk.md
 cpu_vs_zk/           the same quantized network on the CPU with AVX-512 VNNI against the card: time, power -> results/cpu_vs_zk.md
+cnn/                 networks of convolutions (LeNet-5, ResNet-20, VGG16, ResNet-50 on ImageNet), all the way: CPU with AVX-512 VNNI
+                     against the card (time, power, energy), the proof (post-processing, time, memory, size), the verifier -> results/cnn.md
 report.py            raw.txt -> the figures and the tables of benchmarks.typ (results/*.png, results/tables.typ)
-benchmarks.typ       the report: benchmarks.pdf (python3 -I report.py && typst compile benchmarks.typ benchmarks.pdf)
+benchmarks.typ       the report: benchmarks.pdf (python3 -I report.py && typst compile benchmarks.typ benchmarks.pdf);
+                     it also reads results/float_vs_zk.typ, cpu_vs_zk.typ and cnn.typ, which the summarize.py of those suites write
 ```
 
 They are two programs because LuminAIR pins an older stwo and an older Rust nightly than tt-zkml; `rustup` picks the toolchain of each
@@ -259,6 +262,71 @@ verification, proof sizes and the errors.)
 - **The forward pass** on the card ran for every network that the device accepts, 0.14 to 19 ms for 32 inputs (500 layers: 19 ms).
 - **Precision** (generated weights, so a hard case): the error of the outputs is 2 to 12 % at 7 bits, 1 to 5 % at 10 bits, and 0.15
   to 2.9 % for LuminAIR. 10-bit activations cost up to 5 % more proving time.
+
+## Networks of convolutions: the CPU against the card, and the proof
+
+`cnn/` (its README has what is run and how it is measured; `results/cnn.md` the tables with their notes). **Another machine than
+the tables above: AMD EPYC 8124P (16 cores, 32 threads, AVX-512 VNNI), 503 GiB of memory, Blackhole p150b (one of four cards is
+used), 2026-12-19.** One image per pass, random weights, the certified commitment. The CPU runs the same quantized network as the
+card, with `VPDPBUSD`; its integers and the card's are the same on every network.
+
+Execution (the power of the CPU is an estimate: its busy cores at 7.8 W each, at most 125 W; the card's is read from its sensors,
+with the host's CPU added):
+
+| Model | Parameters | Multiply-adds | CPU: 1 thread | CPU: 16 threads | power | energy | Card: forward pass | of which: trace to the host | power | energy | Card / CPU: time | energy | error | integers |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LeNet-5 (MNIST, 28 x 28) | 61,706 | 0.4 M | 253 us | 474 us | 12 W | 3.0 mJ | 234 us | 36 us | 73 W | 17.0 mJ | 0.92x | 5.75x | 3.12 % | the same |
+| ResNet-20 (CIFAR-10, 32 x 32) | 275,786 | 40.8 M | 3.08 ms | 4.40 ms | 10 W | 32.1 mJ | 889 us | 248 us | 71 W | 62.7 mJ | 0.29x | 1.95x | 1.14 % | the same |
+| VGG16 (CIFAR-10, 32 x 32) | 15,245,130 | 313.7 M | 6.75 ms | 4.52 ms | 82 W | 372 mJ | 1.07 ms | 242 us | 71 W | 76.0 mJ | 0.24x | 0.20x | 2.50 % | the same |
+| VGG16 (ImageNet, 224 x 224) | 138,357,544 | 15,470.3 M | 302 ms | 49.3 ms | 71 W | 3.49 J | 11.7 ms | 3.12 ms | 97 W | 1.13 J | 0.24x | 0.32x | 4.36 % | the same |
+| ResNet-50 (ImageNet, 224 x 224) | 25,630,824 | 4,089.3 M | 135 ms | 45.8 ms | 77 W | 3.52 J | 8.43 ms | 2.58 ms | 89 W | 747 mJ | 0.18x | 0.21x | 2.46 % | the same |
+
+What a pass of the card is made of. The CPU has its result in the memory of the host; the card is sent the input and asked for the
+trace (the accumulators of every layer: read from its memory, and copied out of its tiles). The last two columns are the card
+against the CPU without these transfers and with them:
+
+| Model | CPU: best | Card: whole pass | input to the card | program on the card | trace to the host | (read + copy) | host | trace | transfers / pass | Card / CPU: without the transfers | with |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| LeNet-5 (MNIST, 28 x 28) | 253 us | 234 us | 41 us | 139 us | **36 us** | 20 us + 16 us | 7 us | 32 KiB | 33 % | 0.62x | 0.92x |
+| ResNet-20 (CIFAR-10, 32 x 32) | 3.08 ms | 889 us | 57 us | 563 us | **248 us** | 62 us + 186 us | 4 us | 784 KiB | 34 % | 0.19x | 0.29x |
+| VGG16 (CIFAR-10, 32 x 32) | 4.52 ms | 1.07 ms | 55 us | 642 us | **242 us** | 75 us + 167 us | 116 us | 1.2 MiB | 28 % | 0.17x | 0.24x |
+| VGG16 (ImageNet, 224 x 224) | 49.3 ms | 11.7 ms | 877 us | 4.74 ms | **3.12 ms** | 1.66 ms + 1.47 ms | 2.45 ms | 57.6 MiB | 34 % | 0.16x | 0.24x |
+| ResNet-50 (ImageNet, 224 x 224) | 45.8 ms | 8.43 ms | 823 us | 4.15 ms | **2.58 ms** | 1.48 ms + 1.10 ms | 636 us | 43.2 MiB | 40 % | 0.11x | 0.18x |
+
+The proof of the card's execution, on the CPU. The post-processing on the host is the witness out of the trace (the quantized
+input and weights, the requantized values, the checks) and the columns of the proof in M31, as one number; the proof is the rest:
+
+| Model | Card: forward pass | Host: post-processing | Proof | Together | Peak memory | Proof size | Proving: energy (CPU, estimate) |
+|---|---|---|---|---|---|---|---|
+| LeNet-5 (MNIST, 28 x 28) | 234 us | 5.49 ms | 184 ms | 190 ms | 273 MiB | 2.7 MiB | 16.48 J (87 W) |
+| ResNet-20 (CIFAR-10, 32 x 32) | 889 us | 21.1 ms | 631 ms | 653 ms | 873 MiB | 13.6 MiB | 81.48 J (125 W) |
+| VGG16 (CIFAR-10, 32 x 32) | 1.07 ms | 266 ms | 2.62 s | 2.88 s | 3.1 GiB | 68.4 MiB | 305 J (106 W) |
+| VGG16 (ImageNet, 224 x 224) | 11.7 ms | 5.88 s | 46.0 s | 51.9 s | 58.7 GiB | 138.6 MiB | 6487 J (125 W) |
+| ResNet-50 (ImageNet, 224 x 224) | 8.43 ms | 1.36 s | 24.8 s | 26.2 s | 33.8 GiB | 166.2 MiB | 3272 J (125 W) |
+
+Once per model (the commitment with its certificate, kept by the prover), and the verifier (the first time; making the key it
+keeps; a verification with the key):
+
+| Model | Commitment: time | peak memory | certificate | Verification: the first time | Making the key (once) | Verification with the key |
+|---|---|---|---|---|---|---|
+| LeNet-5 (MNIST, 28 x 28) | 935 ms | 466 MiB | 1.9 MiB | 82.0 ms | 54.1 ms | 25.5 ms |
+| ResNet-20 (CIFAR-10, 32 x 32) | 4.14 s | 1.0 GiB | 10.2 MiB | 421 ms | 284 ms | 128 ms |
+| VGG16 (CIFAR-10, 32 x 32) | 103.7 s | 18.6 GiB | 18.9 MiB | 4.39 s | 3.50 s | 721 ms |
+| VGG16 (ImageNet, 224 x 224) | 605.2 s | 74.5 GiB | 38.4 MiB | 23.4 s | 21.7 s | 1.78 s |
+| ResNet-50 (ImageNet, 224 x 224) | 135.4 s | 18.7 GiB | 79.9 MiB | 11.8 s | 8.41 s | 3.34 s |
+
+- **Execution: the card is 3.5 to 5.4 times faster than the CPU's best run on every network but LeNet-5** (the same time there: a
+  pass is 0.23 ms), and a pass takes a fifth to a third of the energy on the three large networks. On the two small ones the card
+  takes more (2 to 6 times): it draws about 60 W whether it computes or not, and the CPU runs them on one core.
+- **The transfers do not take the advantage away.** Sending the input and getting the trace back is 28 to 40 % of a pass of the
+  card (the trace alone 16 to 31 %: 2.6 ms for the 43 MiB of ResNet-50, 3.1 ms for the 58 MiB of VGG16 on ImageNet). Without them
+  the card would be 5 to 9 times faster than the CPU on the four larger networks; with them it is 3.5 to 5.4 times faster.
+- **The proof is what a verified result costs**: 0.2 s to 52 s against 0.2 to 12 ms for the forward pass; the post-processing on
+  the host is 3 to 11 % of it. ResNet-50 on ImageNet: 26.2 s and 33.8 GiB; VGG16 on ImageNet: 51.9 s and 58.7 GiB.
+- **The commitment with its certificate is the largest single cost, once per model**: 10 minutes and 74.5 GiB for VGG16 on
+  ImageNet (138 M parameters), 2.3 minutes for ResNet-50 (25.6 M).
+- **The verifier**: the first verification checks the certificate too (12 s for ResNet-50, 23 s for VGG16 on ImageNet); with the
+  key it keeps, 1.8 to 3.3 s for the ImageNet networks and under a second for the others.
 
 ## What the two proofs say (they are not the same statement)
 

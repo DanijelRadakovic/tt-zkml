@@ -245,6 +245,66 @@ fn main() {
     ];
     run(&dev, "a projection shortcut", &model(projection, 58, Dtype::F32), 2, 59);
 
+    // Branches in the one program: one map with several readers.
+    // A bottleneck block with a projection, as ResNet-50 has it: its input is read by a 1 x 1 convolution with the stride 1 and
+    // by the projection, 1 x 1 with the stride 2 (two strides: the map has one plane, the projection reads every second line).
+    let bottleneck = vec![
+        conv(9, 3, 3, 1, 1, 40, Relu),               // 0: 9 x 9 x 40 (an odd map: its lines are padded to a multiple of 2)
+        conv(9, 40, 1, 2, 0, 80, None),              // 1: the projection, 5 x 5 x 80
+        conv(9, 40, 1, 1, 0, 16, Relu).with_input(0), // 2
+        conv(9, 16, 3, 2, 1, 16, Relu),              // 3: 5 x 5 x 16
+        conv(5, 16, 1, 1, 0, 80, Relu).with_skip(1), // 4
+        Layer::flat(5, 5, 80, 10, None),
+    ];
+    run(&dev, "a bottleneck block with a projection: two strides read one map", &model(bottleneck, 70, Dtype::F32), 3, 71);
+    // A map with more padding than a layer that reads it (windows of 1 and 5 on one map), a stride of 3 and a stride of 1 on one
+    // map, a pooling and a convolution with a stride on one map with a padding, fully connected layers that read earlier layers.
+    // (The prover counts the reads of at most two layers with a geometry per map.)
+    let inception = vec![
+        conv(12, 3, 3, 1, 1, 24, Relu),                             // 0: 12 x 12 x 24, read by 1 and 2
+        conv(12, 24, 1, 1, 0, 24, Relu),                            // 1: no padding on a map with the padding 2
+        conv(12, 24, 5, 1, 2, 24, Relu).with_input(0).with_skip(1), // 2: read by 3 and 4
+        conv(12, 24, 3, 1, 1, 24, Relu).with_skip(0),               // 3: the padding 1 on a map with the padding 2
+        conv(12, 24, 4, 3, 2, 24, Relu).with_input(2),              // 4: 5 x 5 x 24, the stride 3 on a map of one plane
+        conv(12, 24, 3, 1, 1, 24, Relu).with_input(3),              // 5: read by the pooling and by 7
+        Layer::max_pool2d(12, 12, 24),                              // 6: 6 x 6 x 24, of a map with a padding
+        conv(12, 24, 3, 2, 1, 24, Relu).with_input(5),              // 7: 6 x 6 x 24
+        conv(6, 24, 3, 1, 1, 24, Relu).with_input(6).with_skip(7),  // 8
+        Layer::flat(5, 5, 24, 32, Relu).with_input(4),              // 9
+        Layer::flat(6, 6, 24, 32, Relu).with_input(8),              // 10
+        Layer::new(32, 32, Relu).with_skip(9),                      // 11
+        Layer::new(32, 10, None),
+    ];
+    run(&dev, "branches: paddings, strides, a pooling and skip connections on shared maps", &model(inception.clone(), 72, Dtype::F32), 2, 73);
+    run(&dev, "branches, one image, bf16", &model(inception, 74, Dtype::Bf16), 1, 75);
+
+    // Strides and depthwise convolutions in the one program (maps in planes, one product per position of a depthwise window):
+    // a MobileNet-like stack on an odd map, the first layer with a stride, more than one tile of channels, a depthwise
+    // convolution with a skip connection, the strides 2 and 3, with and without padding.
+    let dw = |h: u32, c: u32, k: u32, stride: u32, pad: u32, act| Layer { geo: Geo::Conv { h, w: h, c, kh: k, kw: k, stride, depthwise: true, pad }, ..Layer::new(k * k, c, act) };
+    let mobile = vec![
+        conv(33, 3, 3, 2, 1, 40, Relu),            // 0: 17 x 17 x 40
+        dw(17, 40, 3, 1, 1, Relu),                 // 1
+        conv(17, 40, 1, 1, 0, 40, None).with_skip(0), // 2: pointwise, adds layer 0
+        dw(17, 40, 3, 1, 1, Relu).with_skip(2),    // 3: a depthwise convolution with a skip connection
+        conv(17, 40, 1, 1, 0, 72, Relu),           // 4
+        dw(17, 72, 3, 2, 1, Relu),                 // 5: 9 x 9 x 72
+        conv(9, 72, 1, 1, 0, 96, Relu),            // 6
+        dw(9, 96, 3, 3, 0, Relu),                  // 7: 3 x 3 x 96, the stride 3
+        conv(3, 96, 2, 1, 0, 64, Relu),            // 8: 2 x 2 x 64
+        Layer::flat(2, 2, 64, 10, None),
+    ];
+    run(&dev, "a MobileNet-like network: strides and depthwise convolutions", &model(mobile.clone(), 60, Dtype::F32), 3, 61);
+    run(&dev, "a MobileNet-like network, one image, bf16", &model(mobile, 62, Dtype::Bf16), 1, 63);
+    let strides = vec![
+        conv(30, 8, 5, 3, 2, 16, Relu),  // 10 x 10 x 16: the stride 3 with a padding, a window larger than the stride
+        conv(10, 16, 2, 2, 0, 48, Relu), // 5 x 5 x 48: a window as large as the stride
+        conv(5, 48, 1, 2, 0, 48, Relu),  // 3 x 3 x 48: a window smaller than the stride
+        Layer::max_pool2d(3, 3, 48),
+        Layer::flat(1, 1, 48, 10, None),
+    ];
+    run(&dev, "strides 3 and 2, windows larger and smaller than the stride", &model(strides, 64, Dtype::F32), 5, 65);
+
     // LeNet-5 on 28 x 28 with the padding 2 and max pooling (zkCNN's); three images are 2352 rows of the first convolution:
     // the layer is run in slices of its rows, and the host requantizes it
     let lenet = |max: bool| {
@@ -335,6 +395,15 @@ fn main() {
         Layer::flat(8, 8, 8, 10, None),
     ];
     compare(&dev, "8 images of 32 x 32: bands", &model(many, 65, Dtype::F32), 8, 66, true);
+    // the same with strides: the planes of a map in bands (a ResNet-like stem, a depthwise convolution with the stride 2)
+    let stem = vec![
+        conv(96, 3, 7, 2, 3, 64, Relu), // 48 x 48 x 64
+        Layer::max_pool2d(48, 48, 64),  // 24 x 24 x 64, read by a convolution with a stride: written in planes by the pooling
+        dw(24, 64, 3, 2, 1, Relu),      // 12 x 12 x 64
+        conv(12, 64, 3, 2, 1, 128, Relu), // 6 x 6 x 128
+        Layer::flat(6, 6, 128, 10, None),
+    ];
+    compare(&dev, "4 images of 96 x 96, a stem with strides: planes in bands", &model(stem, 67, Dtype::F32), 4, 68, true);
     // fully connected layers too wide for the ordinary program: the model goes to the one program, which takes their weights in
     // chunks of columns
     let wide_fc = vec![Layer::new(2048, 2048, Relu), Layer::new(2048, 2080, Relu).with_skip(0), Layer::new(2080, 32, None)];
