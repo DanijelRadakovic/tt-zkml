@@ -79,9 +79,10 @@ public:
     Trace forward(const std::vector<float>& x, uint32_t images, const std::vector<uint32_t*>* into = nullptr);
     /// Where the time of the last `forward` went, in milliseconds: the input (quantized, laid out, sent to the device), the
     /// program (started, and waited for), the accumulators read from the device, their copy out of the tiles into the trace,
-    /// and what the host computes itself (the poolings, the output).
+    /// and what the host computes itself (the poolings, the output); and the cores of the card the program ran on.
     struct Timing {
         double input_ms = 0, program_ms = 0, read_ms = 0, copy_ms = 0, host_ms = 0;
+        uint32_t cores = 0;  // the cores of the card the program ran on (0: not known for this program)
     };
     const Timing& last_timing() const { return last_timing_; }
     /// The words of the accumulators of every layer in the trace of `images` images (a pooling: of its output).

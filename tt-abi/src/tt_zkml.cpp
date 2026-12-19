@@ -329,7 +329,7 @@ ttzk_status ttzk_conv_model_last_timing(const ttzk_conv_model* model, ttzk_conv_
         return null_arg("model / out_timing");
     }
     const auto& t = model->model.last_timing();
-    *out_timing = ttzk_conv_timing{t.input_ms, t.program_ms, t.read_ms, t.copy_ms, t.host_ms};
+    *out_timing = ttzk_conv_timing{t.input_ms, t.program_ms, t.read_ms, t.copy_ms, t.host_ms, t.cores};
     return TTZK_OK;
 }
 

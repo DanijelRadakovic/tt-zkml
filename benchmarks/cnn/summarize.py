@@ -10,6 +10,19 @@ import sys
 CPU_PACKAGE_W = {"AMD EPYC 8124P 16-Core Processor": 125.0, "AMD Ryzen 7 9700X 8-Core Processor": 88.0}
 
 
+# The peak rates the forward passes are set against, in multiply-adds per second.
+# A Tensix core: a product of two 32 x 32 tiles of int8 (32768 multiply-adds) in 50.2 ns, measured (tt-core/benchmarks/conv_view,
+# results/view.md). The CPU: all its cores with VPDPBUSD on data in the first-level cache, a vector of activations shared by eight
+# outputs, measured with cnn/vnni_peak.c ("shared", a thread per core); another processor: its number here.
+TENSIX_CORE_MACS = 32768 / 50.2e-9
+CPU_PEAK_MACS = {"AMD EPYC 8124P 16-Core Processor": 2.0e12}
+
+
+def rate(macs_per_s):
+    g = macs_per_s / 1e9
+    return f"{g:.0f} G/s" if g < 1000 else f"{g / 1000:.2f} T/s"
+
+
 def t(ms):
     if ms is None:
         return "-"
@@ -136,6 +149,24 @@ def main():
               f"{t(r['device_host_ms'])} | {size(r['trace_mib'] * 1024)} | {moved / r['device_ms'] * 100:.0f} % | {(r['device_ms'] - moved) / best:.2f}x | {r['device_ms'] / best:.2f}x |")
         w("")
         w("(The parts are measured inside the library and summed over the loop; a pass has a little more than their sum, the call itself.)")
+    used = [m for m in order if m in rows and rows[m].get("device_cores")]
+    cpu_peak = CPU_PEAK_MACS.get(head.get("cpu", ""))
+    if used and cpu_peak:
+        w("")
+        w("## How much of the machines a forward pass uses")
+        w("")
+        w("Multiply-adds per second (one multiply-add is two operations), achieved against what the hardware can do. The peak of the card:")
+        w(f"{TENSIX_CORE_MACS / 1e9:.0f} G/s per Tensix core (a product of two 32 x 32 tiles of int8 in 50.2 ns, measured), times the cores the program ran on.")
+        w(f"The peak of the CPU: {rate(cpu_peak)} on its {cores} cores (VPDPBUSD on data in the first-level cache, `cnn/vnni_peak.c`).")
+        w("")
+        w("| Model | Multiply-adds | Card: cores | peak of them | program on the card | of its peak | whole pass | CPU: best run | of its peak |")
+        w("|---|---|---|---|---|---|---|---|---|")
+        for m in used:
+            r = rows[m]
+            best = min(r["cpu1_ms"], r["cpucores_ms"])
+            peak = r["device_cores"] * TENSIX_CORE_MACS
+            prog, whole, cpu = r["macs"] / r["device_program_ms"] * 1e3, r["macs"] / r["device_ms"] * 1e3, r["macs"] / best * 1e3
+            w(f"| {r['title']} | {r['macs'] / 1e6:,.1f} M | {int(r['device_cores'])} | {rate(peak)} | {rate(prog)} | {prog / peak * 100:.1f} % | {rate(whole)} | {rate(cpu)} | {cpu / cpu_peak * 100:.1f} % |")
     proven = [m for m in order if m in rows and "prove_total_ms" in rows[m]]
     if proven:
         certified = all(rows[m].get("certified") for m in proven)
@@ -274,6 +305,23 @@ def typst(path, prefix, raw, head, rs, power, cores, package, cpu_w):
         L.append(f'#let {prefix}_size = [{ty(size(min(r["proof_kib"] for r in rs)))} to {ty(size(max(r["proof_kib"] for r in rs)))}]')
         L.append(f'#let {prefix}_commit = [{ty(rngt(lambda r: r["commit_ms"]))}]')
         L.append(f'#let {prefix}_verify_key = [{ty(rngt(lambda r: r["verify_key_ms"]))}]')
+    cpu_peak = CPU_PEAK_MACS.get(head.get("cpu", ""))
+    used = [r for r in rs if r.get("device_cores")]
+    if used and cpu_peak:
+        lines = []
+        for r in used:
+            peak = r["device_cores"] * TENSIX_CORE_MACS
+            prog, whole, cpu = r["macs"] / r["device_program_ms"] * 1e3, r["macs"] / r["device_ms"] * 1e3, r["macs"] / best(r) * 1e3
+            lines.append([short(r), f"{r['macs'] / 1e9:.2f} G", f"{int(r['device_cores'])}", rate(peak), rate(prog), f"*{prog / peak * 100:.1f} %*", rate(whole), rate(cpu), f"{cpu / cpu_peak * 100:.1f} %"])
+        L += table(f"table_{prefix}_peak", "1fr, " + ", ".join(["auto"] * 8),
+                   [("", 2), ("The card", 5), ("The CPU", 2)],
+                   ["Model", "Multiply-adds", "Cores", "Their peak", "Program on #linebreak() the card", "of the peak", "Whole pass", "Best run", "of its peak"], lines)
+        share = lambda r: r["macs"] / r["device_program_ms"] * 1e3 / (r["device_cores"] * TENSIX_CORE_MACS) * 100
+        L.append(f'#let {prefix}_peak_core = [{TENSIX_CORE_MACS / 1e9:.0f} G]')
+        L.append(f'#let {prefix}_peak_cpu = [{rate(cpu_peak).replace(" T/s", "")} T]')
+        L.append(f'#let {prefix}_peak_share = [{min(map(share, used)):.1f} to {max(map(share, used)):.1f} %]')
+        L.append(f'#let {prefix}_peak_card = [{rate(max(r["device_cores"] for r in used) * TENSIX_CORE_MACS).replace(" T/s", "")} T]')
+        L.append(f'#let {prefix}_peak_best = [{rate(max(r["macs"] / r["device_program_ms"] * 1e3 for r in used)).replace(" T/s", "")} T]')
     # a network by its name, for the text of other sections: #cnn_of.at("resnet50").prove
     if all("prove_total_ms" in r for r in rs):
         L.append(f"#let {prefix}_of = (")

@@ -317,6 +317,7 @@ pub fn main(args: &[String]) {
     for (name, sum) in ["device_input_ms", "device_program_ms", "device_read_ms", "device_copy_ms", "device_host_ms"].into_iter().zip(parts) {
         f.push((name, sum / count as f64));
     }
+    f.push(("device_cores", on_device.last_timing().map_or(0.0, |p| p.cores as f64)));
     f.push(("trace_mib", trace.layers.iter().map(|l| l.acc.len()).sum::<usize>() as f64 * 4.0 / 1048576.0));
     println!("power idle_w {}", crate::watts(&idle));
     println!("power execute_w {}", crate::watts(&busy));

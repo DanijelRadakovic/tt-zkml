@@ -71,6 +71,11 @@ with the weights 1 / positions.
 
 The proof parameters are those of the other suites: blow-up 4, 118 queries, 16 bits of proof of work.
 
+8. **The peak rates** (the forward pass only): the multiply-adds per second of a pass against what the hardware can do. The card:
+   the measured time of a product of two tiles (`tt-core/benchmarks/conv_view`) times the cores the program ran on
+   (`Model::last_timing().cores`). The CPU: `cnn/vnni_peak.c` (`gcc -O2 -march=native -fopenmp cnn/vnni_peak.c -o /tmp/vnni_peak
+   && /tmp/vnni_peak`; its "shared" kernel with a thread per core; `summarize.py` has the number per processor).
+
 ## Limits
 
 - One run per network; one image per pass unless `IMAGES` says otherwise.

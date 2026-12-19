@@ -48,6 +48,20 @@ The last columns: the pass of the card without its two transfers against the CPU
 
 (The parts are measured inside the library and summed over the loop; a pass has a little more than their sum, the call itself.)
 
+## How much of the machines a forward pass uses
+
+Multiply-adds per second (one multiply-add is two operations), achieved against what the hardware can do. The peak of the card:
+653 G/s per Tensix core (a product of two 32 x 32 tiles of int8 in 50.2 ns, measured), times the cores the program ran on.
+The peak of the CPU: 2.00 T/s on its 16 cores (VPDPBUSD on data in the first-level cache, `cnn/vnni_peak.c`).
+
+| Model | Multiply-adds | Card: cores | peak of them | program on the card | of its peak | whole pass | CPU: best run | of its peak |
+|---|---|---|---|---|---|---|---|---|
+| VGG11 (CIFAR-10, 32 x 32) | 153.3 M | 44 | 28.72 T/s | 334 G/s | 1.2 % | 197 G/s | 56 G/s | 2.8 % |
+| VGG13 (CIFAR-10, 32 x 32) | 228.8 M | 75 | 48.96 T/s | 419 G/s | 0.9 % | 244 G/s | 63 G/s | 3.1 % |
+| VGG16 (CIFAR-10, 32 x 32) | 313.7 M | 44 | 28.72 T/s | 487 G/s | 1.7 % | 293 G/s | 69 G/s | 3.5 % |
+| VGG19 (CIFAR-10, 32 x 32) | 398.7 M | 44 | 28.72 T/s | 530 G/s | 1.8 % | 329 G/s | 74 G/s | 3.7 % |
+| ResNet-18 (CIFAR-10, 32 x 32) | 555.4 M | 75 | 48.96 T/s | 686 G/s | 1.4 % | 409 G/s | 69 G/s | 3.4 % |
+
 ## The proof of the card's execution
 
 From the trace of the card to the proof, on the CPU: the **post-processing** on the host is everything between the forward pass and

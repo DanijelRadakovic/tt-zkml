@@ -50,6 +50,21 @@ The last columns: the pass of the card without its two transfers against the CPU
 
 (The parts are measured inside the library and summed over the loop; a pass has a little more than their sum, the call itself.)
 
+## How much of the machines a forward pass uses
+
+Multiply-adds per second (one multiply-add is two operations), achieved against what the hardware can do. The peak of the card:
+653 G/s per Tensix core (a product of two 32 x 32 tiles of int8 in 50.2 ns, measured), times the cores the program ran on.
+The peak of the CPU: 2.00 T/s on its 16 cores (VPDPBUSD on data in the first-level cache, `cnn/vnni_peak.c`).
+
+| Model | Multiply-adds | Card: cores | peak of them | program on the card | of its peak | whole pass | CPU: best run | of its peak |
+|---|---|---|---|---|---|---|---|---|
+| LeNet-5 (MNIST, 28 x 28) | 0.4 M | 32 | 20.89 T/s | 3 G/s | 0.0 % | 2 G/s | 2 G/s | 0.1 % |
+| ResNet-20 (CIFAR-10, 32 x 32) | 40.8 M | 39 | 25.46 T/s | 72 G/s | 0.3 % | 46 G/s | 13 G/s | 0.7 % |
+| VGG16 (CIFAR-10, 32 x 32) | 313.7 M | 44 | 28.72 T/s | 489 G/s | 1.7 % | 293 G/s | 69 G/s | 3.5 % |
+| VGG16 (ImageNet, 224 x 224) | 15,470.3 M | 104 | 67.89 T/s | 3.26 T/s | 4.8 % | 1.33 T/s | 314 G/s | 15.7 % |
+| VGG19 (ImageNet, 224 x 224) | 19,632.1 M | 104 | 67.89 T/s | 3.72 T/s | 5.5 % | 1.57 T/s | 338 G/s | 16.9 % |
+| ResNet-50 (ImageNet, 224 x 224) | 4,089.3 M | 100 | 65.27 T/s | 986 G/s | 1.5 % | 485 G/s | 89 G/s | 4.5 % |
+
 ## The proof of the card's execution
 
 From the trace of the card to the proof, on the CPU: the **post-processing** on the host is everything between the forward pass and

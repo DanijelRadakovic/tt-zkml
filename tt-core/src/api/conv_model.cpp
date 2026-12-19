@@ -1621,6 +1621,7 @@ Trace ConvModel::forward(const std::vector<float>& given_x, uint32_t images, con
             (n.starts_with("input") ? timing.input_ms : n.starts_with("program") ? timing.program_ms : n == "read_accumulators" ? timing.read_ms
              : n == "trace_allocate" || n == "trace_copy" ? timing.copy_ms : timing.host_ms) += ms;
         }
+        timing.cores = view_ ? p.view.size[VOp::cores] : cores_;
         last_timing_ = timing;
     }
     if (profile) {

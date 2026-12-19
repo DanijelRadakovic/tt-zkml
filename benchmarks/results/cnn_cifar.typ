@@ -89,6 +89,25 @@
 #let cnn_cifar_size = [44.3~MiB to 89.2~MiB]
 #let cnn_cifar_commit = [66.4~s to 142.7~s]
 #let cnn_cifar_verify_key = [444~ms to 965~ms]
+#let table_cnn_cifar_peak = {
+  show table: set text(size: 7.6pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2, align: center, fill: luma(235))[], table.cell(colspan: 5, align: center, fill: luma(235))[*The card*], table.cell(colspan: 2, align: center, fill: luma(235))[*The CPU*],
+  [*Model*], [*Multiply-adds*], [*Cores*], [*Their peak*], [*Program on #linebreak() the card*], [*of the peak*], [*Whole pass*], [*Best run*], [*of its peak*]),
+  [VGG11 (CIFAR-10)], [0.15 G], [44], [28.72 T/s], [334 G/s], [*1.2~%*], [197 G/s], [56 G/s], [2.8~%],
+  [VGG13 (CIFAR-10)], [0.23 G], [75], [48.96 T/s], [419 G/s], [*0.9~%*], [244 G/s], [63 G/s], [3.1~%],
+  [VGG16 (CIFAR-10)], [0.31 G], [44], [28.72 T/s], [487 G/s], [*1.7~%*], [293 G/s], [69 G/s], [3.5~%],
+  [VGG19 (CIFAR-10)], [0.40 G], [44], [28.72 T/s], [530 G/s], [*1.8~%*], [329 G/s], [74 G/s], [3.7~%],
+  [ResNet-18 (CIFAR-10)], [0.56 G], [75], [48.96 T/s], [686 G/s], [*1.4~%*], [409 G/s], [69 G/s], [3.4~%],
+  )
+}
+
+#let cnn_cifar_peak_core = [653 G]
+#let cnn_cifar_peak_cpu = [2.00 T]
+#let cnn_cifar_peak_share = [0.9 to 1.8 %]
+#let cnn_cifar_peak_card = [48.96 T]
+#let cnn_cifar_peak_best = [686 G/s T]
 #let cnn_cifar_of = (
   "vgg11-cifar": (forward: [779~µs], prove: [2.07~s], memory: [2.0~GiB], size: [44.3~MiB], commit: [66.4~s], commit_memory: [17.7~GiB], verify_first: [3.07~s], verify_key: [444~ms], error: [4.2~%]),
   "vgg13-cifar": (forward: [938~µs], prove: [2.09~s], memory: [2.3~GiB], size: [47.6~MiB], commit: [66.8~s], commit_memory: [17.3~GiB], verify_first: [2.78~s], verify_key: [478~ms], error: [3.3~%]),

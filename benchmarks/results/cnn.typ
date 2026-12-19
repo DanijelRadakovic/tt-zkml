@@ -93,6 +93,26 @@
 #let cnn_size = [2.7~MiB to 166.2~MiB]
 #let cnn_commit = [935~ms to 654.8~s]
 #let cnn_verify_key = [25.5~ms to 3.34~s]
+#let table_cnn_peak = {
+  show table: set text(size: 7.6pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2, align: center, fill: luma(235))[], table.cell(colspan: 5, align: center, fill: luma(235))[*The card*], table.cell(colspan: 2, align: center, fill: luma(235))[*The CPU*],
+  [*Model*], [*Multiply-adds*], [*Cores*], [*Their peak*], [*Program on #linebreak() the card*], [*of the peak*], [*Whole pass*], [*Best run*], [*of its peak*]),
+  [LeNet-5 (MNIST)], [0.00 G], [32], [20.89 T/s], [3 G/s], [*0.0~%*], [2 G/s], [2 G/s], [0.1~%],
+  [ResNet-20 (CIFAR-10)], [0.04 G], [39], [25.46 T/s], [72 G/s], [*0.3~%*], [46 G/s], [13 G/s], [0.7~%],
+  [VGG16 (CIFAR-10)], [0.31 G], [44], [28.72 T/s], [489 G/s], [*1.7~%*], [293 G/s], [69 G/s], [3.5~%],
+  [VGG16 (ImageNet)], [15.47 G], [104], [67.89 T/s], [3.26 T/s], [*4.8~%*], [1.33 T/s], [314 G/s], [15.7~%],
+  [VGG19 (ImageNet)], [19.63 G], [104], [67.89 T/s], [3.72 T/s], [*5.5~%*], [1.57 T/s], [338 G/s], [16.9~%],
+  [ResNet-50 (ImageNet)], [4.09 G], [100], [65.27 T/s], [986 G/s], [*1.5~%*], [485 G/s], [89 G/s], [4.5~%],
+  )
+}
+
+#let cnn_peak_core = [653 G]
+#let cnn_peak_cpu = [2.00 T]
+#let cnn_peak_share = [0.0 to 5.5 %]
+#let cnn_peak_card = [67.89 T]
+#let cnn_peak_best = [3.72 T]
 #let cnn_of = (
   "lenet5": (forward: [234~µs], prove: [190~ms], memory: [273~MiB], size: [2.7~MiB], commit: [935~ms], commit_memory: [466~MiB], verify_first: [82.0~ms], verify_key: [25.5~ms], error: [3.1~%]),
   "resnet20": (forward: [889~µs], prove: [652~ms], memory: [873~MiB], size: [13.6~MiB], commit: [4.14~s], commit_memory: [1.0~GiB], verify_first: [421~ms], verify_key: [128~ms], error: [1.1~%]),

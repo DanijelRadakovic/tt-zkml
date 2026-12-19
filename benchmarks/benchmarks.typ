@@ -485,6 +485,43 @@ The CPU has its result in the memory of the host when it has computed it. The ca
 #v(2pt)
 "Host": what the host computes of the pass itself, the max poolings and the output of the network, from the accumulators.
 
+== Bound by computing or by moving data? The peak rates <peak>
+
+The forward pass only. How much of what the hardware can do does a pass use, in multiply-adds per second (one multiply-add is two operations; the work is in int8, so these are not floating-point operations)? The peak of the card is taken from a measurement: a product of two 32 #sym.times 32 tiles of int8 (32768 multiply-adds) takes 50.2 ns on a Tensix core (`tt-core/benchmarks/conv_view`), #cnn_peak_core multiply-adds per second per core, times the cores the program ran on. The peak of the CPU: #cnn_peak_cpu on its 16 cores, `VPDPBUSD` on data in the first-level cache with a vector of activations shared by eight outputs (`cnn/vnni_peak.c`: with both operands from memory it is 1.2 T, with both in registers far more, which no dot product of a network is).
+#table_cnn_peak
+
+#v(2pt)
+- *The card computes at #cnn_peak_share of its peak rate.* The products are not what a pass waits for: in the profile of the kernels (VGG16 at 160 #sym.times 160, `results/vgg16_cpu_vs_device.md`) they are 6 to 7 % of the time of the program. The rest is what happens around an accumulator tile: its start value, packing it, writing it to DRAM and reading it back for the requantization, the masks, and waiting for the other cores between the layers.
+- *Per output value, handling costs about 20 times the arithmetic.* ResNet-50 has about 360 multiply-adds per output value: half a nanosecond at the peak rate. An accumulator tile of 1024 values costs about 12 µs around its products: 12 ns a value.
+- *The trace sets the floor.* The prover needs every accumulator of every layer, 4 bytes per output value: an inference engine keeps them on the device, this workflow moves all of them to the host (@cnn: 43 to 62 MiB for a network of ImageNet, 2.6 to 3.4 ms). No faster kernel removes that.
+- *So a forward pass is bound by moving and handling data, not by computing,* on the card and, for the trace, on the host (the read from the card and the copy into the trace run near the memory bandwidth of the machine). Moving data is what there is to gain; the products are not.
+- *The CPU is at 5 to 17 % of its peak on the large networks:* its code gathers a window per position and is not blocked for the cache; that number says how far the benchmark's CPU code is from the processor, not how far a tuned library would be.
+
+== Which NVIDIA card would be a fair comparison? <nvidia>
+
+No GPU was run here. This is which card to take for one: a card with about the same peak computing rate and the same memory bandwidth. There are two answers, because the card has two peaks: the one its vendor publishes and the one this workload can use.
+
+#{
+  show table: set text(size: 8pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (3.6cm, 1fr, 1fr, 1fr, 1fr), inset: 4pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header([*Card*], [*Peak, 8-bit*], [*Memory*], [*Memory bandwidth*], [*Power*]),
+  [Blackhole p150, as published], [664 T/s (BLOCKFP8), 120 cores], [32 GB GDDR6], [512 GB/s], [300 W],
+  [Blackhole p150, this workload], [144 T/s: 72 T multiply-adds on its 110 worker cores, exact int8], [32 GB GDDR6], [512 GB/s], [about 60 W measured at the card's sensor],
+  [NVIDIA RTX 4090], [661 T/s (INT8)], [24 GB GDDR6X], [1008 GB/s], [450 W],
+  [NVIDIA A100, 40 GB], [624 T/s (INT8)], [40 GB HBM2e], [1555 GB/s], [300 W],
+  [NVIDIA L4], [242 T/s (INT8)], [24 GB GDDR6], [300 GB/s], [72 W],
+  [NVIDIA T4], [130 T/s (INT8)], [16 GB GDDR6], [300 to 320 GB/s], [70 W],
+  )
+}
+
+#v(2pt)
+Operations per second (a multiply-add is two); the NVIDIA rates are the dense ones (half of the figures "with sparsity"). Published numbers, read on 2026-12-19: the p150 from Tenstorrent's specification as reported (the card had 140 cores and 774 T/s in earlier documents); the RTX 4090 and the L4, T4 and A100 from NVIDIA's datasheets and comparison tables of third parties.
+
+- *By the published peak: the RTX 4090* (661 against 664 T/s), or the A100 with 40 GB (624). Both have more memory bandwidth than the Blackhole, 2 and 3 times, and the RTX 4090 draws half as much again.
+- *By what this workload can use: between the T4 and the L4.* The exact int8 product of the Tensix core runs at a quarter of the published rate per core (1.3 against 5.5 T/s; the int8 product is exact only at the highest of the four fidelities of the core, and the factor is what four passes would give), and 110 of the cores are workers: 144 T/s, with 512 GB/s. The T4 (130 T/s, 300 to 320 GB/s) is the nearest in computing, the L4 (242 T/s, 300 GB/s) the nearest current card; both have less bandwidth than the Blackhole.
+- *What a fair run needs.* The same integers (the scalers, the accumulators of every layer, the output), so a kernel written for it: a library for int8 inference does not round as this network does and does not give the accumulators. And the same transfers: the trace back to the host over PCIe, which the table of @cnn has as a column of its own. Since a pass is bound by moving data (@peak), the memory bandwidth and the way to the host will matter more for the result than the peak computing rate.
+
 == The proof of the card's execution
 
 The *post-processing* on the host is everything between the forward pass and the prover proper, as one number: the witness out of the trace (the quantized input and weights, the requantized values of every layer, the checks that the trace is an execution of the model) and the columns of every component of the proof (the values as elements of M31). The *proof* is the rest: the commitments to the columns, the lookups, the constraints, FRI. The peak memory is the largest resident memory of the process over both.

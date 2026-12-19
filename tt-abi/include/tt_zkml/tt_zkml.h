@@ -184,6 +184,7 @@ typedef struct ttzk_conv_timing {
     double read_ms;
     double copy_ms;
     double host_ms;
+    uint32_t cores; /* the cores of the card the program ran on */
 } ttzk_conv_timing;
 TTZK_API ttzk_status ttzk_conv_model_last_timing(const ttzk_conv_model* model, ttzk_conv_timing* out_timing);
 /** The words of the accumulators of every layer in the trace of `images` images, into `out_words[layers]` (`layers`: of the model). */

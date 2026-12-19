@@ -150,6 +150,7 @@ pub struct ttzk_conv_timing {
     pub read_ms: f64,
     pub copy_ms: f64,
     pub host_ms: f64,
+    pub cores: u32,
 }
 
 extern "C" {

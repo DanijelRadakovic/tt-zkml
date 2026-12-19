@@ -478,7 +478,7 @@ impl Model<'_> {
         let mut t = sys::ttzk_conv_timing::default();
         // SAFETY: the model is live, `t` a valid out pointer.
         check(unsafe { sys::ttzk_conv_model_last_timing(self.conv.get(), &mut t) }).ok()?;
-        Some(ForwardTiming { input_ms: t.input_ms, program_ms: t.program_ms, read_ms: t.read_ms, copy_ms: t.copy_ms, host_ms: t.host_ms })
+        Some(ForwardTiming { input_ms: t.input_ms, program_ms: t.program_ms, read_ms: t.read_ms, copy_ms: t.copy_ms, host_ms: t.host_ms, cores: t.cores })
     }
 
     /// How often the parameters of a model that runs as one program (a model with convolutions, see [`Model`]) were quantized
@@ -518,6 +518,8 @@ pub struct ForwardTiming {
     pub copy_ms: f64,
     /// What the host computes itself: the poolings, the output of the network.
     pub host_ms: f64,
+    /// The cores of the card the program ran on.
+    pub cores: u32,
 }
 
 /// The values of one layer of a [`Trace`].
