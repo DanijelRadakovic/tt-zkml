@@ -776,7 +776,7 @@ fn check_tensor_bits(oracle: &Oracle, which: Which, raws: &[i64], dense: bool, d
     let wide = bits == BITS_WIDE;
     assert!(!wide || which == Which::X);
     let qmax: i64 = if wide { 1023 } else { 127 };
-    let kind = Kind::Tensor { layer: 0, which, spec: layer_spec, kexp, tid, skips: 0 };
+    let kind = Kind::Tensor { layer: 0, which, spec: layer_spec, kexp, tid, skips: 0, part: None };
     let c = kind.qcols(kexp);
     assert_eq!(c.nz.as_ref().unwrap().wide.is_some(), wide);
     let (i, j) = (1u32, 3u32);
@@ -958,7 +958,7 @@ fn tensor_rows_exhaustive() {
     let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
     let (i, j) = (1u32, 3u32);
     // the all-zero mode: only a zero float with q = 0
-    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: LayerSpec { kw: 127, ..layer_spec }, kexp: 127, tid, skips: 0 };
+    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: LayerSpec { kw: 127, ..layer_spec }, kexp: 127, tid, skips: 0, part: None };
     let c = QCols::new(127);
     let pre = [BaseField::from(i), BaseField::from(j), BaseField::from(2u32), BaseField::from(1u32)];
     for m in [0i64, 1, 5, 1 << 23, (1 << 24) - 1, P - 1] {
@@ -1009,7 +1009,7 @@ fn malformed_committed_floats_have_no_accepted_row() {
     let oracle = Oracle::new();
     let kexp = 3;
     let layer_spec = LayerSpec { m: 2, k: 2, n: 4, act: Activation::None, ko: -5, kw: kexp, kx: 0, bits: 7, bias: false, skip_from: Option::None, input_from: Option::None, zin: 7, geo: Default::default(), wq: false };
-    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: layer_spec, kexp, tid: 1, skips: 0 };
+    let kind = Kind::Tensor { layer: 0, which: Which::W, spec: layer_spec, kexp, tid: 1, skips: 0, part: None };
     let c = QCols::new(kexp);
     let n = c.nz.as_ref().unwrap();
     let (i, j) = (1u32, 3u32);

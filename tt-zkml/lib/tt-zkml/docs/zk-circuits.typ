@@ -236,6 +236,58 @@ rounded from, and it shows $k_w$, the power of two above the largest weight of e
   [$32768 times 8192$], [$2^(28)$], [refused], [118 s, 67 GiB],
 )
 
+== The certified commitment: quantized weights that name the float model <certified>
+
+The quantized commitment alone does not say which floats its integers came from: two float models that round to the same integers have the same one. The
+*certified* commitment (`ModelCommitment::new_certified`, `tt-zkml commit --certified`) is the quantized commitment plus a *certificate*, a proof made once
+by the committer:
+
+#align(center)[_the committed integers are $"RNE"(w dot 2^(k_w))$ of the floats $w$ committed under the root $R_F$, $k_w$ is the exponent of every weight
+tensor, and the biases of the two commitments are the same floats._]
+
+$R_F$ is the root of the float commitment of the model (`ModelCommitment::new`), and the `id()` of a certified commitment is *the id of that float
+commitment*: it names the float model. Whoever holds the model computes the same id from the floats; a model that differs in one bit of one weight has
+another $R_F$ and another id, also when its integers are the same. The proofs of forward passes are those of the quantized commitment, unchanged (the
+certified commitment has the same `root` and `weight_exponents`): one proof per input, without the quantization of the weights. The verifier checks the
+certificate when it builds its key (`VerifyingKey::new`; `verify` does it too) and refuses the commitment if it does not hold.
+
+*The floats in chunks.* The floats of a weight tensor of more than $2^(24)$ weights are committed as several chunks, each $floor(2^(24) slash n)$ input
+features (rows of the $k times n$ tensor) with its own columns $(S, M, E)$; a smaller tensor is one chunk, as it always was. The component `Tensor` of a
+chunk is the rows of the tensor from its first input feature on (its constant $i$ starts there), in a proof against the float commitment as well.
+
+*Several proofs, one set of lookups.* A stwo proof has one tree for a committed model (and the constraint framework four trees in all), and the
+quantization of all the floats of a large model does not fit one proof. The certificate is therefore a proof per *piece* over the float commitment and one
+over the quantized commitment, which share their lookups; all are inside the certificate, and nothing outside deals with them.
+
+#ctable((auto, auto, 1fr),
+  [Proof], [Tree 0], [Components],
+  [a piece: a weight tensor, or one chunk of it], [the float commitment, root $R_F$ (the piece reads its own columns)], [`Tensor` of the rows of the
+    piece, exactly as in a proof against the float commitment (the rules T of the next section: the float of the row is the committed one, $q$ is its
+    rounding at $k_w$; the row that justifies $k_w$ is in one of the chunks), yielding $("tag"_w, i, j, q)$ *once*; with the last chunk of a layer
+    `BiasSide`, yielding the committed triple $(l, 0, j, S, M, E)$ of its bias to the float relation; the range table and the table of powers of two.],
+  [the integers], [the quantized commitment, root $R_Q$], [per layer `QCert`: every committed integer $Q$ consumes $("tag"_w, i, j, Q)$ at its place (the
+    rows and slots of `QWeights`); per bias `BiasSide`, consuming its committed triple.],
+)
+
+The transcript absorbs the statement (the id of the float commitment, $R_F$, $R_Q$, the stated exponents), then the root of the *trace* of every proof, and
+only then draws the elements of the lookups, once, for all of them. From there each proof is an ordinary one on its own copy of the transcript (its
+number, its claimed sums). The prover builds the trace of a piece twice: to commit it, and to prove the piece; its memory is that of one piece. The
+verifier checks every proof, its first tree against $R_F$ or $R_Q$, its constants, and that
+
+$ sum_("components of all the proofs") "claimed sum" - sum_(l: k_w < 127) 1 / ("tag"_"fhit" (l), 0, 0, 0) = 0 . $
+
+Every place $(i, j)$ of a tensor occurs once on each side, as a constant, so the sum cancels only if $Q_(i j) = q_(i j)$ for every weight, and the bias
+triples only if they are equal at every $j$. The range of $q$, the rounding and the exponent are the rules of `Tensor`; nothing new is proven about a float.
+
+*Cost.* The quantization of every weight (37 trace columns per weight) is the cost a proof against the float commitment pays every time, paid once and
+a chunk at a time. The verifier's key commits the constants of the pieces once (index columns of the size of the model), as the key of a float commitment does.
+
+#ctable((auto, auto, auto, auto, auto),
+  [model], [certificate (once)], [size], [its check], [a forward pass against it],
+  [VGG16, CIFAR-10 (15.2 M parameters, 16 pieces)], [103 s, 21 GiB], [18.9 MiB], [5.4 s], [2.5 s],
+  [VGG16, ImageNet (138 M parameters, 22 pieces)], [620 s, 76 GiB], [38.4 MiB], [31.5 s], [49.5 s],
+)
+
 = Component `Tensor`: quantizing a float
 
 One component for the input $X$ (layer 0) and one for every weight matrix $W_l$. For the tensor $t$ with scaler exponent $k$, row $r$ is element $(i, j)$ with

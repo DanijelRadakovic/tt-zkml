@@ -433,7 +433,11 @@ pub enum Kind {
     SkipAdd { layer: usize, spec: LayerSpec, skip: (i32, i32) },
     /// A float tensor and its quantization: `tid` is 0 for the input, `l + 1` for the weights of layer `l`; `kexp` the exponent of its scaler.
     /// `skips`: how many layers add this tensor through a skip connection (the input of the network only).
-    Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32, skips: u32 },
+    ///
+    /// `part`: `None` for a whole tensor; for one chunk of a large weight tensor ([`float_chunks`]) its number, its first
+    /// input feature and its input features: the component is then the rows `first * n ..` of the tensor, and reads the
+    /// committed columns of that chunk.
+    Tensor { layer: usize, which: Which, spec: LayerSpec, kexp: i32, tid: u32, skips: u32, part: Option<(usize, usize, usize)> },
     /// The weights of a layer whose commitment holds them QUANTIZED (`LayerSpec::wq`): a row per weight, the committed integer
     /// (one model column), checked to be in `-127 ..= 127` and handed to the matmul rows that read it. No float, no rounding:
     /// the quantization was done when the model was committed, and the exponent `kw` is stated by the commitment.
@@ -468,6 +472,16 @@ pub enum Kind {
     /// A 2 x 2 max pooling layer ([`MpCols`]): one row per output element. It reads its four inputs where the geometry of the
     /// layer says and yields their maximum as the output of the layer. `consumers`, `next`: as for a requantization.
     MaxPool { layer: usize, spec: LayerSpec, consumers: u32, next: [Option<LayerSpec>; 2] },
+    /// Of a certificate ([`certificate_layout`]), in its part over the commitment of the QUANTIZED weights: the committed
+    /// integers of a layer (the columns of tree 0, in the rows `Kind::QWeights` reads them in: `slots` weights per row), each
+    /// handed to the tensor relation at its place `(i, j)`, where the quantization of the committed float (`Kind::Tensor`,
+    /// in the part over the commitment of the floats) yields the integer it must be. The lookups are the statement; the one
+    /// trace column is zero.
+    QCert { layer: usize, spec: LayerSpec, slots: usize },
+    /// Of a certificate: the committed bias of a layer (the float triple of tree 0), a row per output feature, handed to the
+    /// float relation at `(layer, j)`: yielded by the part over the commitment of the floats (`yields`), consumed by the part
+    /// over the commitment of the quantized weights. The two cancel exactly if the two commitments hold the same biases.
+    BiasSide { layer: usize, spec: LayerSpec, yields: bool },
 }
 
 /// The columns of a max pooling row: the four inputs `x`, the output `o`, a selector per input and, for every input, the two
@@ -560,6 +574,44 @@ pub fn qweight_row(k: usize, n: usize, randomized: bool) -> usize {
     if randomized { n } else { qweight_slots(k * n) }
 }
 pub const QWEIGHT_ROWS_LOG: u32 = 16;
+
+/// The FLOAT weights of a layer are committed in chunks of at most `2^FLOAT_CHUNK_LOG` weights, each a whole number of input
+/// features (rows of the `[k, n]` tensor) and its own three columns: a tensor of up to `2^24` weights is one chunk, as it
+/// always was; a larger one has `floor(2^24 / n)` input features per chunk. The quantization of a chunk is a component of
+/// its own, so what proves it (a proof against the float commitment, or a piece of a certificate) is as tall as a chunk,
+/// not as the tensor.
+pub const FLOAT_CHUNK_LOG: u32 = 24;
+
+#[cfg(any(test, feature = "forgery"))]
+thread_local! {
+    /// For the tests: a smaller chunk (its logarithm; 0: [`FLOAT_CHUNK_LOG`]). Read on the thread that asks for a
+    /// commitment, a proof or its check.
+    pub static FLOAT_CHUNK_LOG_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The chunks of the float weights of a layer of `k` inputs and `n` outputs: the first input feature and the number of
+/// input features of each ([`FLOAT_CHUNK_LOG`]).
+pub fn float_chunks(k: usize, n: usize) -> Vec<(usize, usize)> {
+    #[allow(unused_mut)]
+    let mut log = FLOAT_CHUNK_LOG;
+    #[cfg(any(test, feature = "forgery"))]
+    FLOAT_CHUNK_LOG_TEST.with(|t| {
+        if t.get() != 0 {
+            log = t.get()
+        }
+    });
+    let per = ((1usize << log) / n.max(1)).max(1);
+    if k * n <= 1 << log {
+        return vec![(0, k)];
+    }
+    (0..k.div_ceil(per)).map(|c| (c * per, per.min(k - c * per))).collect()
+}
+
+/// [`float_chunks`] as the `part` of the components of the weights of a layer: `None` for a tensor of one chunk.
+pub fn float_parts_of(k: usize, n: usize) -> Vec<Option<(usize, usize, usize)>> {
+    let chunks = float_chunks(k, n);
+    if chunks.len() == 1 { vec![None] } else { chunks.into_iter().enumerate().map(|(c, (first, features))| Some((c, first, features))).collect() }
+}
 pub const QWEIGHT_MAX_SLOTS: usize = 1024;
 
 #[cfg(any(test, feature = "forgery"))]
@@ -597,7 +649,7 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
             kinds.push(Kind::MaxPool { layer: l, spec, consumers, next });
             if l == 0 {
                 // (the first layer of the network: the quantization of the public input, which this layer reads)
-                kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: 0 });
+                kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: 0, part: None });
             }
             continue;
         }
@@ -620,14 +672,17 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
             // (the commitment holds the quantized weights: they are read as they are)
             kinds.push(Kind::QWeights { layer: l, spec, slots: qweight_row(spec.k, spec.n, spec.randomized()) });
         } else {
-            kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0 });
+            // (a component per chunk of the committed floats)
+            for part in float_parts_of(spec.k, spec.n) {
+                kinds.push(Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0, part });
+            }
         }
         if spec.bias {
             // (right after the weights of its layer: the order of the columns of the committed model)
             kinds.push(Kind::Bias { layer: l, spec, kexp: acc_exponent(specs, l).clamp(-1000, 1000) as i32 });
         }
         if l == 0 {
-            kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: skips_of(-1) });
+            kinds.push(Kind::Tensor { layer: 0, which: Which::X, spec, kexp: spec.kx, tid: 0, skips: skips_of(-1), part: None });
         }
         let (consumers, next) = readers_of(l);
         let act = spec.act.is_table().then(|| ActUse { aid: act_table_id(&spec.act, l), eidx: spec.act.table_index_bits(exps[l].0, spec.bits) as u32 });
@@ -656,6 +711,83 @@ pub fn layout(specs: &[LayerSpec]) -> Vec<Kind> {
         }
     }
     kinds
+}
+
+/// One piece of the part of a certificate that is over the commitment of the floats: the weights of one layer, or one
+/// chunk of them ([`float_chunks`]), and with the last chunk of a layer its bias. A piece is a proof of its own, so a
+/// certificate needs the memory of its largest piece (a chunk), not of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertificatePiece {
+    pub layer: usize,
+    /// The chunk of the float weights (`Kind::Tensor::part`).
+    pub part: Option<(usize, usize, usize)>,
+    /// The piece has the bias of the layer.
+    pub bias: bool,
+}
+
+/// The pieces of the certificate of a model of these layers, in the order of the committed columns.
+pub fn certificate_pieces(specs: &[LayerSpec]) -> Vec<CertificatePiece> {
+    let mut pieces = Vec::new();
+    for (l, spec) in specs.iter().enumerate().filter(|(_, s)| !s.is_max_pool()) {
+        let parts = float_parts_of(spec.k, spec.n);
+        let last = parts.len() - 1;
+        pieces.extend(parts.into_iter().enumerate().map(|(c, part)| CertificatePiece { layer: l, part, bias: spec.bias && c == last }));
+    }
+    pieces
+}
+
+/// The CERTIFICATE of a commitment states "the committed quantized weights are the quantization of the committed floats, at
+/// the exponents the commitment states, and the biases of the two are the same floats". `specs`: the layers with `kw` the
+/// stated exponent of every weight tensor.
+///
+/// It is several proofs with ONE set of lookups, because a proof has one tree for a committed model (and stwo's constraint
+/// framework four trees in all), and because the quantization of all the floats of a large model does not fit one proof:
+/// a proof per piece over the commitment of the FLOATS (this function), and one over the commitment of the QUANTIZED weights
+/// ([`certificate_integers`]). The lookups are drawn after both commitments and the traces of ALL the proofs are fixed; a
+/// tuple yielded in one proof is consumed in another, and the sums of all of them, together, cancel. (Each proof reads only
+/// its own columns of its committed model.)
+///
+/// A piece over the floats: the quantization of the floats of its chunk (`Kind::Tensor`, exactly the component every proof
+/// of a commitment of floats has: it reads the float of every weight from the committed columns, proves
+/// `q = RNE(w * 2^kw)` and has the row that justifies `kw`, if that float is in this chunk), which yields every `q` at
+/// `(i, j)`; the bias, yielded as it is (`Kind::BiasSide`). Then its tables.
+pub fn certificate_layout(specs: &[LayerSpec], piece: &CertificatePiece) -> Vec<Kind> {
+    let l = piece.layer;
+    let spec = LayerSpec { wq: true, ..specs[l] };
+    let mut floats = vec![Kind::Tensor { layer: l, which: Which::W, spec, kexp: spec.kw, tid: l as u32 + 1, skips: 0, part: piece.part }];
+    if piece.bias {
+        floats.push(Kind::BiasSide { layer: l, spec, yields: true });
+    }
+    floats.push(Kind::Table { groups: range_groups(&floats) });
+    floats.push(Kind::Pow2Table);
+    floats
+}
+
+/// The proof of a certificate over the commitment of the quantized weights ([`certificate_layout`]): per layer with
+/// weights, the committed integers, consumed at `(i, j)` (`Kind::QCert`), and its bias, consumed (`Kind::BiasSide`).
+pub fn certificate_integers(specs: &[LayerSpec]) -> Vec<Kind> {
+    let mut integers = Vec::new();
+    for (l, &spec) in specs.iter().enumerate().filter(|(_, s)| !s.is_max_pool()) {
+        let spec = LayerSpec { wq: true, ..spec };
+        integers.push(Kind::QCert { layer: l, spec, slots: qweight_row(spec.k, spec.n, spec.randomized()) });
+        if spec.bias {
+            integers.push(Kind::BiasSide { layer: l, spec, yields: false });
+        }
+    }
+    integers
+}
+
+/// The part of the LogUp sum of a certificate that its verifier computes: the "largest float" row of every weight tensor
+/// that is not all zero (as in a proof of a commitment of floats: the row of a float that justifies the exponent has it;
+/// here it is a row of one of the pieces of the tensor).
+pub fn certificate_public_sum(specs: &[LayerSpec], lookups: &Lookups) -> SecureField {
+    let mut sum = SecureField::zero();
+    for (l, spec) in specs.iter().enumerate() {
+        if spec.kw < 127 && !spec.is_max_pool() {
+            sum -= lookups.tensor_elements().combine::<BaseField, SecureField>(&[BaseField::from(tag_fhit(l as u32 + 1)), BaseField::zero(), BaseField::zero(), BaseField::zero()]).inverse();
+        }
+    }
+    sum
 }
 
 /// The number of lookups into the range table of all components (each row of each component, padding included). LogUp proves equality of counts
@@ -1118,6 +1250,8 @@ impl Kind {
             Kind::Softmax { .. } => "Softmax",
             Kind::Output { .. } => "Output",
             Kind::MaxPool { .. } => "MaxPool",
+            Kind::QCert { .. } => "QCert",
+            Kind::BiasSide { .. } => "BiasSide",
             Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => "tables",
         }
     }
@@ -1127,10 +1261,10 @@ impl Kind {
             Kind::Matmul { spec, .. } | Kind::SkipAdd { spec, .. } => log_rows(spec.matmul_rows()),
             Kind::Dot { spec, .. } => log_rows(spec.m),
             Kind::WRows { spec, .. } => log_rows(spec.k),
-            Kind::Bias { spec, .. } => log_rows(spec.n),
+            Kind::Bias { spec, .. } | Kind::BiasSide { spec, .. } => log_rows(spec.n),
             Kind::Tensor { spec, which: Which::X, .. } => log_rows(spec.input_dims().0 * spec.input_dims().1),
-            Kind::Tensor { spec, which: Which::W, .. } => log_rows(spec.k * spec.n),
-            Kind::QWeights { spec, slots, .. } => log_rows((spec.k * spec.n).div_ceil(*slots)),
+            Kind::Tensor { spec, which: Which::W, part, .. } => log_rows(part.map_or(spec.k, |p| p.2) * spec.n),
+            Kind::QWeights { spec, slots, .. } | Kind::QCert { spec, slots, .. } => log_rows((spec.k * spec.n).div_ceil(*slots)),
             Kind::Requant { spec, .. } => log_rows(spec.matmul_rows()),
             Kind::Table { groups } => log_rows(*groups as usize * TABLE_ROWS).max(TABLE_LOG_SIZE),
             Kind::Pow2Table => POW2_LOG_SIZE,
@@ -1152,7 +1286,8 @@ impl Kind {
             Kind::WRows { layer, .. } => format!("tt_zkml_l{layer}_wrows"),
             Kind::SkipAdd { layer, .. } => format!("tt_zkml_l{layer}_skipadd"),
             Kind::Tensor { layer, which: Which::X, .. } => format!("tt_zkml_l{layer}_x"),
-            Kind::Tensor { layer, which: Which::W, .. } => format!("tt_zkml_l{layer}_w"),
+            Kind::Tensor { layer, which: Which::W, part: None, .. } => format!("tt_zkml_l{layer}_w"),
+            Kind::Tensor { layer, which: Which::W, part: Some((c, ..)), .. } => format!("tt_zkml_l{layer}_w_c{c}"),
             Kind::QWeights { layer, .. } => format!("tt_zkml_l{layer}_qw"),
             Kind::Bias { layer, .. } => format!("tt_zkml_l{layer}_bias"),
             Kind::Requant { layer, .. } => format!("tt_zkml_l{layer}_requant"),
@@ -1162,6 +1297,8 @@ impl Kind {
             Kind::Softmax { layer, .. } => format!("tt_zkml_l{layer}_softmax"),
             Kind::Output { .. } => "tt_zkml_output".to_string(),
             Kind::MaxPool { layer, .. } => format!("tt_zkml_l{layer}_maxpool"),
+            Kind::QCert { layer, .. } => format!("tt_zkml_l{layer}_qcert"),
+            Kind::BiasSide { layer, .. } => format!("tt_zkml_l{layer}_biasside"),
         }
     }
 
@@ -1186,8 +1323,17 @@ impl Kind {
             }
             return names.iter().map(|n| format!("{}_{n}", self.prefix())).collect();
         }
+        if let Kind::QCert { spec, slots, .. } = self {
+            if !spec.randomized() {
+                // (per weight of the row: its row and its column in the tensor, and whether the row has it)
+                return (0..*slots).flat_map(|p| [format!("{}_i{p}", self.prefix()), format!("{}_j{p}", self.prefix()), format!("{}_real{p}", self.prefix())]).collect();
+            }
+        }
         let names: &[&str] = match self {
             Kind::Dot { .. } => unreachable!(),
+            // (the row is the input feature of its `n` weights)
+            Kind::QCert { .. } => &["t", "real"],
+            Kind::BiasSide { .. } => &["j", "real"],
             // (`t`: the row, also where it has no weights; `tn = t * n`: the place of its first weight in the tensor)
             Kind::WRows { .. } => &["t", "tn", "real"],
             Kind::SkipAdd { .. } => &["m", "n", "real"],
@@ -1216,8 +1362,10 @@ impl Kind {
     /// exponent of every float, one row per element.
     pub fn model_ids(&self) -> Vec<String> {
         match self {
-            Kind::Tensor { layer, which: Which::W, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_w{layer}_{n}")).collect(),
-            Kind::QWeights { layer, slots, .. } => (0..*slots).map(|p| format!("tt_zkml_model_w{layer}_q{p}")).collect(),
+            Kind::Tensor { layer, which: Which::W, part: None, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_w{layer}_{n}")).collect(),
+            Kind::Tensor { layer, which: Which::W, part: Some((c, ..)), .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_w{layer}_c{c}_{n}")).collect(),
+            Kind::BiasSide { layer, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_b{layer}_{n}")).collect(),
+            Kind::QWeights { layer, slots, .. } | Kind::QCert { layer, slots, .. } => (0..*slots).map(|p| format!("tt_zkml_model_w{layer}_q{p}")).collect(),
             Kind::Bias { layer, .. } => ["s", "m", "e"].iter().map(|n| format!("tt_zkml_model_b{layer}_{n}")).collect(),
             _ => Vec::new(),
         }
@@ -1267,26 +1415,41 @@ impl Kind {
                 // every bias is read by the m matmul rows of its column
                 vec![build(&|r| if r < spec.n { r as u32 } else { 0 }), build(&|r| (r < spec.n) as u32), build(&|r| if r < spec.n { spec.m as u32 } else { 0 })]
             }
-            Kind::Tensor { spec, which, skips, .. } => {
+            Kind::Tensor { spec, which, skips, part, .. } => {
                 let (rows_t, cols_t) = match which {
                     Which::X => spec.input_dims(),
-                    Which::W => (spec.k, spec.n),
+                    Which::W => (part.map_or(spec.k, |p| p.2), spec.n),
                 };
+                // (a chunk: its rows are those of the tensor from its first input feature on)
+                let first = part.map_or(0, |p| p.1);
                 let real = rows_t * cols_t;
                 // (the input: read by the matmul rows that have it among their features, `n` of them in a fully connected layer, and
                 // once by every layer that adds it; a weight: by the `m` matmul rows of its column)
                 let mult = |r: usize| match which {
                     Which::X => spec.reads(r / cols_t, r % cols_t) + skips,
+                    // (in a certificate, which is what `wq` means here: once, by the committed integer at its place, `Kind::QCert`)
+                    Which::W if spec.wq => 1,
                     Which::W => spec.weight_reads(),
                 };
                 vec![
-                    build(&|r| if r < real { (r / cols_t) as u32 } else { 0 }),
+                    build(&|r| if r < real { (first + r / cols_t) as u32 } else { 0 }),
                     build(&|r| if r < real { (r % cols_t) as u32 } else { 0 }),
                     build(&|r| if r < real { mult(r) } else { 0 }),
                     build(&|r| (r < real) as u32),
                 ]
             }
             Kind::QWeights { spec, .. } if spec.randomized() => vec![build(&|r| r as u32)],
+            Kind::QCert { spec, .. } if spec.randomized() => vec![build(&|r| if r < spec.k { r as u32 } else { 0 }), build(&|r| (r < spec.k) as u32)],
+            Kind::QCert { spec, slots, .. } => {
+                let weights = spec.k * spec.n;
+                (0..*slots)
+                    .flat_map(|p| {
+                        let at = move |r: usize| r * slots + p; // the weight of slot p of row r
+                        [build(&|r| if at(r) < weights { (at(r) / spec.n) as u32 } else { 0 }), build(&|r| if at(r) < weights { (at(r) % spec.n) as u32 } else { 0 }), build(&|r| (at(r) < weights) as u32)]
+                    })
+                    .collect()
+            }
+            Kind::BiasSide { spec, .. } => vec![build(&|r| if r < spec.n { r as u32 } else { 0 }), build(&|r| (r < spec.n) as u32)],
             Kind::QWeights { spec, slots, .. } => {
                 // every weight is read by the m matmul rows of its column; the last row with weights may have fewer than `slots`
                 let real = (spec.k * spec.n).div_ceil(*slots);
@@ -1357,7 +1520,10 @@ impl Kind {
             Kind::Bias { .. } => BCols::new().total,
             Kind::Tensor { kexp, .. } => self.qcols(*kexp).total,
             // (none: its lookups read the committed columns; until 2026-12-19 it had a copy of each in the trace)
-            Kind::QWeights { .. } => 0,
+            Kind::QWeights { .. } | Kind::BiasSide { .. } => 0,
+            // (one column of zeros: the part of a certificate over the integers has nothing else in its trace, and a proof
+            // has no empty tree)
+            Kind::QCert { .. } => 1,
             Kind::Requant { spec, .. } => RqCols::new(spec).total,
             Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => 1,
             Kind::Softmax { spec, .. } => SmCols::of(spec).total,
@@ -1576,6 +1742,12 @@ impl Kind {
                     uses.push(Use::Act { aid: a.aid, eidx: a.eidx, r: Src::Col(c.out), out: Src::Col(col), offset: spec.qmax() as u32 });
                 }
                 uses
+            }
+            // every committed integer of the row is consumed at its place in the tensor (a row without weights: `real` is 0)
+            Kind::QCert { layer, spec, slots, .. } if spec.randomized() => (0..*slots).map(|j| Use::Tensor { tag: tag_w(*layer), i: Src::Pre(0), j: Src::Const(j as u32), value: Src::Model(j), num: Num::Pre(1) }).collect(),
+            Kind::QCert { layer, slots, .. } => (0..*slots).map(|p| Use::Tensor { tag: tag_w(*layer), i: Src::Pre(3 * p), j: Src::Pre(3 * p + 1), value: Src::Model(p), num: Num::Pre(3 * p + 2) }).collect(),
+            Kind::BiasSide { layer, yields, .. } => {
+                vec![Use::Float { tag: *layer as u32, i: Src::Const(0), j: Src::Pre(0), s: Src::Model(0), m: Src::Model(1), ep: Src::Model(2), num: if *yields { Num::NegPre(1) } else { Num::Pre(1) } }]
             }
             Kind::Table { .. } => vec![Use::RangeYield { group: Src::Pre(1), value: Src::Pre(0), num: Num::NegCol(0) }],
             Kind::Pow2Table => vec![Use::Pow2Yield { sh: Src::Pre(0), p2: Src::Pre(1), num: Num::NegCol(0) }],
@@ -1836,7 +2008,8 @@ impl Kind {
                 eval.add_constraint(s - e_sum);
             }
             // (no constraint: the values of its lookups ARE the committed columns, tree 0; where the commitment has no weight it holds 0)
-            Kind::QWeights { .. } => {}
+            Kind::QWeights { .. } | Kind::BiasSide { .. } => {}
+            Kind::QCert { .. } => eval.add_constraint(cols[0].clone()),
             Kind::Tensor { kexp, .. } => {
                 let qc = self.qcols(*kexp);
                 let one = E::F::one();

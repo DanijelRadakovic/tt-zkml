@@ -29,6 +29,13 @@ thread_local! {
 
 #[cfg(any(test, feature = "forgery"))]
 thread_local! {
+    /// Test hook: a malicious committer rewrites the CONSTANT columns of a component of a certificate (a verifier knows their
+    /// commitment from the shapes, and must refuse another one).
+    pub static CERTIFICATE_CONSTANTS_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&Kind, &mut Vec<BaseColumn>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "forgery"))]
+thread_local! {
     /// Test hook: a malicious prover rewrites the values it claims for the randomized product check (the honest ones are given).
     pub static CLAIMS_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&NetworkTrace, &super::kind::Rand, &mut Vec<Vec<SecureField>>)>>> = const { std::cell::RefCell::new(None) };
 }
@@ -634,6 +641,60 @@ impl BuiltComponent {
     }
 }
 
+/// The floats (or integers) of a component of the weights of a layer: the whole tensor, or the rows of its chunk.
+fn chunk_of<'a, T>(kind: &Kind, all: &'a [T]) -> &'a [T] {
+    match kind {
+        Kind::Tensor { spec, part: Some((_, first, features)), .. } => &all[(first * spec.n).min(all.len())..((first + features) * spec.n).min(all.len())],
+        _ => all,
+    }
+}
+
+/// The trace columns of the quantization of a float tensor (`Kind::Tensor`), or of the chunk of it the component is
+/// (`part`): `floats` the whole tensor as the device sees it, `qs` its integers. Also: whether the component has the row
+/// that justifies the exponent of the tensor (the first such float of the tensor; a chunk has it or another one does).
+fn tensor_columns(kind: &Kind, floats: &[f32], qs: &[i32], rows: usize, checked: bool) -> Result<(Vec<BaseColumn>, bool), WitnessError> {
+    let Kind::Tensor { layer, which, kexp, spec, part, .. } = kind else { unreachable!("the quantization of a tensor") };
+    let c = kind.qcols(*kexp);
+    let qmax = if c.nz.as_ref().is_some_and(|n| n.wide.is_some()) { (1i64 << super::spec::BITS_WIDE) - 1 } else { 127 };
+    let hit_row = if c.nz.is_some() { first_hit(floats, *kexp, qmax) } else { None };
+    if c.nz.is_some() && hit_row.is_none() && checked {
+        return Err(WitnessError::ScalerExponent { what: format!("{which:?} tensor of layer {layer}"), expected: *kexp, found: *kexp });
+    }
+    // (the rows of the chunk, and the hit as one of its rows, if it is in the chunk)
+    let first = part.map_or(0, |p| p.1 * spec.n);
+    let (floats, qs) = (chunk_of(kind, floats), chunk_of(kind, qs));
+    let hit_row = hit_row.and_then(|h| h.checked_sub(first)).filter(|&h| h < floats.len());
+    // (blocks of rows in parallel; a block gives a piece of every column)
+    const BLOCK: usize = 1 << 14;
+    let blocks: Vec<Result<Vec<Vec<BaseField>>, WitnessError>> = (0..rows.div_ceil(BLOCK))
+        .into_par_iter()
+        .map(|b| {
+            let range = b * BLOCK..((b + 1) * BLOCK).min(rows);
+            let mut table = vec![Vec::with_capacity(range.len()); c.total];
+            for r in range {
+                let (parts, q) = if r < floats.len() { (float_parts(floats[r]), qs[r]) } else { ((0, 0, 1), 0) };
+                match quant_row(*kexp, &c, r, parts, q, Some(r) == hit_row) {
+                    Ok(row) => row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v)),
+                    Err(e) if checked => return Err(e),
+                    Err(_) => {
+                        // unchecked: keep the float and q, whatever the rest holds
+                        let mut row = vec![BaseField::from(0u32); c.total];
+                        row[c.q] = BaseField::from(q);
+                        row[c.s] = BaseField::from(parts.0);
+                        row[c.m] = BaseField::from(parts.1);
+                        row[c.ep] = BaseField::from(parts.2);
+                        row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
+                    }
+                }
+            }
+            Ok(table)
+        })
+        .collect();
+    let blocks = blocks.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let columns = (0..c.total).into_par_iter().map(|i| column(rows, blocks.iter().flat_map(|b| b[i].iter().copied()))).collect();
+    Ok((columns, hit_row.is_some()))
+}
+
 /// The trace columns of one component (not a table) from the witness.
 fn base_columns(w: &NetworkWitness, kind: &Kind, rows: usize, checked: bool) -> Result<Vec<BaseColumn>, WitnessError> {
     Ok(match kind {
@@ -711,35 +772,12 @@ fn base_columns(w: &NetworkWitness, kind: &Kind, rows: usize, checked: bool) -> 
                 }
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
-            Kind::Tensor { layer, which, kexp, .. } => {
+            Kind::Tensor { layer, which, .. } => {
                 let (floats, qs) = match which {
                     Which::X => (&w.x0_float, &w.q_x0),
                     Which::W => (&w.w_float[*layer], &w.q_w[*layer]),
                 };
-                let c = kind.qcols(*kexp);
-                let qmax = if c.nz.as_ref().is_some_and(|n| n.wide.is_some()) { (1i64 << super::spec::BITS_WIDE) - 1 } else { 127 };
-                let hit_row = if c.nz.is_some() { first_hit(floats, *kexp, qmax) } else { None };
-                if c.nz.is_some() && hit_row.is_none() && checked {
-                    return Err(WitnessError::ScalerExponent { what: format!("{which:?} tensor of layer {layer}"), expected: *kexp, found: *kexp });
-                }
-                let mut table = vec![Vec::with_capacity(rows); c.total];
-                for r in 0..rows {
-                    let (parts, q) = if r < floats.len() { (float_parts(floats[r]), qs[r]) } else { ((0, 0, 1), 0) };
-                    match quant_row(*kexp, &c, r, parts, q, Some(r) == hit_row) {
-                        Ok(row) => row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v)),
-                        Err(e) if checked => return Err(e),
-                        Err(_) => {
-                            // unchecked: keep the float and q, whatever the rest holds
-                            let mut row = vec![BaseField::from(0u32); c.total];
-                            row[c.q] = BaseField::from(q);
-                            row[c.s] = BaseField::from(parts.0);
-                            row[c.m] = BaseField::from(parts.1);
-                            row[c.ep] = BaseField::from(parts.2);
-                            row.into_iter().enumerate().for_each(|(i, v)| table[i].push(v));
-                        }
-                    }
-                }
-                table.into_iter().map(|col| column(rows, col)).collect()
+                tensor_columns(kind, floats, qs, rows, checked)?.0
             }
             Kind::Requant { layer, spec, act, .. } => {
                 let c = RqCols::new(spec);
@@ -857,7 +895,7 @@ fn base_columns(w: &NetworkWitness, kind: &Kind, rows: usize, checked: bool) -> 
                 table.into_iter().map(|col| column(rows, col)).collect()
             }
             // (no trace column: the committed columns are read as they are)
-            Kind::QWeights { .. } => Vec::new(),
+            Kind::QWeights { .. } | Kind::QCert { .. } | Kind::BiasSide { .. } => Vec::new(),
             Kind::Table { .. } | Kind::Pow2Table | Kind::ActTable { .. } => unreachable!(),
             })
 }
@@ -908,7 +946,7 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
             let clock = crate::profile::clock();
             let model = match kind {
                 Kind::QWeights { layer, slots, .. } => quantized_columns(&w.q_w[*layer], *slots, rows),
-                Kind::Tensor { layer, which: Which::W, .. } => model_columns(&w.w_float[*layer], rows),
+                Kind::Tensor { layer, which: Which::W, .. } => model_columns(chunk_of(kind, &w.w_float[*layer]), rows),
                 Kind::Bias { layer, .. } => model_columns(&w.b_float[*layer], rows),
                 _ => Vec::new(),
             };
@@ -960,6 +998,75 @@ pub fn build(w: &NetworkWitness, checked: bool) -> Result<NetworkTrace, WitnessE
         components.push(BuiltComponent::new(kind, columns, Vec::new()));
     }
     Ok(NetworkTrace { components })
+}
+
+/// The hooks of the tests on a component of a certificate: its trace columns and its constants.
+#[allow(unused_mut)]
+fn certificate_component(kind: Kind, base: Vec<BaseColumn>, model: Vec<BaseColumn>, range_start: u64) -> BuiltComponent {
+    let rows = 1usize << kind.log_size();
+    let mut pre: Vec<BaseColumn> = kind.pre_cols().into_iter().map(|p| column(rows, p.values.into_iter().map(BaseField::from))).collect();
+    let base = hooked(&kind, base);
+    #[cfg(any(test, feature = "forgery"))]
+    CERTIFICATE_CONSTANTS_HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(&kind, &mut pre)
+        }
+    });
+    BuiltComponent { kind, pre, base, model, range_start }
+}
+
+/// The columns of one piece of a CERTIFICATE over the floats ([`super::kind::certificate_layout`]): `weights` the floats of
+/// the model as the device sees them, `q` the integers of every weight tensor and `biases` the biases, as this part of the
+/// certificate has them. (The committed floats of the weights are the kept tree of the float commitment: only the
+/// constraints read them.) The same call gives the same columns: a piece is built once to commit its trace, and again to
+/// prove it.
+pub fn build_certificate_piece(specs: &[LayerSpec], piece: &super::kind::CertificatePiece, weights: &[Vec<f32>], biases: &[Vec<f32>], q: &[Vec<i32>], checked: bool) -> Result<NetworkTrace, WitnessError> {
+    let kinds = super::kind::certificate_layout(specs, piece);
+    let starts = super::kind::range_starts(&kinds);
+    let groups = kinds.iter().find_map(|k| if let Kind::Table { groups } = k { Some(*groups) } else { None }).expect("a piece has the range table");
+    let empty: Vec<f32> = Vec::new();
+    let mut components = Vec::new();
+    for (kind, range_start) in kinds.into_iter().zip(starts).filter(|(k, _)| !k.is_table()) {
+        let rows = 1usize << kind.log_size();
+        let (base, model) = match &kind {
+            Kind::Tensor { layer, .. } => (tensor_columns(&kind, &weights[*layer], &q[*layer], rows, checked)?.0, Vec::new()),
+            Kind::BiasSide { layer, .. } => (Vec::new(), model_columns(biases.get(*layer).unwrap_or(&empty), rows)),
+            _ => unreachable!("a component of a piece of a certificate"),
+        };
+        components.push(certificate_component(kind, base, model, range_start));
+    }
+    let mut mult = vec![0u32; groups as usize * TABLE_ROWS];
+    let mut pow2_mult = vec![0u32; POW2_ROWS];
+    let mut none = std::collections::BTreeMap::new();
+    for c in &components {
+        count_range_uses(c, &mut mult, &mut pow2_mult, &mut none);
+    }
+    let table_kind = Kind::Table { groups };
+    let column_mult = column(1usize << table_kind.log_size(), (0..mult.len()).map(|i| BaseField::from(if i % TABLE_ROWS < TABLE_ROWS - 1 { mult[i] } else { 0 })));
+    let columns = hooked(&table_kind, vec![column_mult]);
+    components.push(BuiltComponent::new(table_kind, columns, Vec::new()));
+    let column_pow2 = column(POW2_ROWS, (0..POW2_ROWS).map(|i| BaseField::from(if i < POW2_MAX_SHIFT as usize { pow2_mult[i] } else { 0 })));
+    components.push(BuiltComponent::new(Kind::Pow2Table, hooked(&Kind::Pow2Table, vec![column_pow2]), Vec::new()));
+    Ok(NetworkTrace { components })
+}
+
+/// The columns of the proof of a CERTIFICATE over the integers ([`super::kind::certificate_integers`]): `q` the committed
+/// integers of every weight tensor, `biases` the biases of the quantized commitment.
+pub fn build_certificate_integers(specs: &[LayerSpec], biases: &[Vec<f32>], q: &[Vec<i32>]) -> NetworkTrace {
+    let empty: Vec<f32> = Vec::new();
+    let components = super::kind::certificate_integers(specs)
+        .into_iter()
+        .map(|kind| {
+            let rows = 1usize << kind.log_size();
+            let (base, model) = match &kind {
+                Kind::QCert { layer, slots, .. } => (vec![column(rows, [])], quantized_columns(&q[*layer], *slots, rows)),
+                Kind::BiasSide { layer, .. } => (Vec::new(), model_columns(biases.get(*layer).unwrap_or(&empty), rows)),
+                _ => unreachable!("a component of the integers of a certificate"),
+            };
+            certificate_component(kind, base, model, 0)
+        })
+        .collect();
+    NetworkTrace { components }
 }
 
 /// The columns of a component as the prover commits them: the test hook, if one is installed, rewrites them (also the multiplicities of the tables).

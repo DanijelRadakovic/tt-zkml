@@ -2162,3 +2162,143 @@ still take part in the openings and in FRI of every proof.
 **Not done.** The range lookups of the committed weights are still made in every proof (two of the three cells per weight
 that are left); they are a property of the commitment, and proving them once needs a second proof or recursion. The float
 commitment has its copies (sign, significand, exponent) as before. The CLI makes one proof per run and does not keep a tree.
+
+## 42. A certified commitment: the proofs read the quantized weights, the commitment names the float model
+
+2026-12-18, per piece since 2026-12-19. No independent review.
+
+**What was missing.** The commitment of the quantized weights (section 35) binds the integers the device computes with, not
+the floats they were rounded from: two float models with the same integers have the same commitment, and its id is not the
+id of the float commitment. The commitment of the floats binds the model, but every proof against it repeats the
+quantization of every weight (about 95 % of its memory for a large layer).
+
+**The change.** `ModelCommitment::new_certified` (`ProverModel::new_certified`, CLI `commit --certified`) is the quantized
+commitment (the same `root` and `weight_exponents`, so the proofs of `prove_quantized` are its proofs, unchanged) with a
+`certificate`: the root `float_root` of the float commitment of the model, and a proof of
+
+> the committed integers are `RNE(w * 2^kw)` of the floats committed under `float_root`, `kw` is the exponent of every
+> weight tensor, and the biases of the two commitments are the same floats.
+
+`id()` of a certified commitment is the id of the float commitment (`ModelCommitment::new(model).id()`): it names the
+model. `VerifyingKey::new` checks the certificate (so does `verify`, which builds a key) and refuses the commitment if it
+does not hold; `ModelCommitment::verify_certificate` is the check on its own. A verifier of forward passes deals with one
+commitment and one proof per input, as before.
+
+**The float commitment in chunks** (`kind::float_chunks`). The floats of a weight tensor of more than `2^24` weights are
+committed as several chunks, each a whole number of input features (`floor(2^24 / n)` rows of the `[k, n]` tensor) with its
+own three columns; a tensor of up to `2^24` weights is one chunk and its commitment is what it always was. **This changes
+the float commitment (root and id) of a model with a layer of more than 2^24 weights.** The quantization of a chunk is a
+component of its own (`Kind::Tensor` with `part`: its rows start at its first input feature), in a proof against the float
+commitment as well. A float commitment may now have the layers the quantized one may have (`2^28` weights); a PROOF against
+the floats keeps its limit of `2^26` weights per layer.
+
+**How it is proven.** A stwo proof has one tree for a committed model, and the constraint framework of the pinned
+revision four trees in all (`MAX_N_INTERACTIONS`; a first version with the float model as a fifth tree failed there); and
+the quantization of all the floats of a large model does not fit the memory of one proof. So the certificate is several
+proofs with ONE set of lookups:
+
+* a proof per **piece** over the float commitment (tree 0 = the kept tree of `ModelCommitment::new`, of which the piece
+  reads its own columns; `kind::certificate_layout`). A piece is a weight tensor, or one chunk of it: the component
+  `Tensor` of those rows, the same code as in a proof against the float commitment (the float of a row is the committed
+  one; `q` is its rounding at `kw`; the row that justifies `kw` is in one of the chunks), yielding `(tag_w, i, j, q)` once;
+  with the last chunk of a layer its bias, yielded as the committed triple at `(layer, 0, j)` of the float relation
+  (`Kind::BiasSide`); the range table and the table of powers of two of the piece;
+* one proof over the quantized commitment (tree 0 = its kept tree; `kind::certificate_integers`): per layer
+  `Kind::QCert`, every committed integer consuming `(tag_w, i, j, Q)` at its place, in the rows and slots `Kind::QWeights`
+  reads (one zero trace column: a proof has no empty tree), and per bias a row that consumes its committed triple.
+
+The transcript: the statement (the id of the float commitment, `float_root`, the root of the integers, the stated
+exponents, the number of proofs), then the root of the TRACE of every proof, in their order, and only then the elements of
+the lookups, one draw for all the proofs. From there each proof continues on its own copy of the transcript (its number,
+its claimed sums, its lookup columns, its constants) as an ordinary stwo proof. The prover therefore builds the trace of
+every piece twice: once to commit it (and drop it), once to prove the piece; the second commitment is compared with the
+first. The verifier checks every proof, the first tree of each against `float_root` or `root`, the constants of each
+(recomputed from the shapes) and that all claimed sums and the public terms (one "largest float" row per tensor that is not
+all zero) add up to zero.
+
+**Why it is sound** (argument, not a proof). The claimed sums of a proof are the sums of its own fractions (stwo, per
+component). The elements of the lookups are drawn after everything a fraction is made of is fixed: both committed models
+(their roots are in the statement), the `q` of every trace (the trace roots), the constants (functions of the statement).
+Every place `(i, j)` of a tensor is a constant on both sides and occurs once on each (the chunks of a tensor are disjoint
+rows, by their constants), so no tuple can repeat `p` times, and the total is zero only if `Q = q` at every place (up to
+the soundness of LogUp, as everywhere). The same for the bias triples. Exactly one row of all the pieces of a tensor has
+the flag `h` (the public sum has one such term per tensor), so `kw` is justified by a float of the tensor. That `q` is the
+rounding of the committed float at `kw` is section 9 (the float commitment), unchanged. What is NOT covered, as for a float
+commitment: `zero_exponents`, `dtype`, `layers` and `activation_bits` are stated by the commitment and hashed into its id;
+a committer who states others gets another id, not a false certificate for the model's id.
+
+**A proof that reads some columns of its model tree.** New for stwo here: a piece reads three (or six) of the columns of
+the float tree and the tree can be taller than the trace of the piece. stwo samples only the columns a component names
+(`Components::mask_points`), maps the queries onto a taller first tree (`prepare_preprocessed_query_positions`), and every
+column of the tree is still opened at the queries (the Merkle leaves need them). The verifier here gives stwo the sizes of
+ALL the columns of the tree, from the layers. Exercised by every test with more than one layer or chunk.
+
+**The id is a claim until the certificate is checked.** `id()` hashes `float_root` without checking anything. A verifier
+must not compare ids of a certified commitment it has not built a key for (or called `verify_certificate` on).
+
+**Tests** (`r22_certified.rs`, 11; the networks: three dense layers with biases at 7 and 10 bits, and a convolution with
+padding and a bias, an average pooling (packed weights), a max pooling and a dense layer; with every tensor as one chunk
+and with chunks of 128 and 64 weights, so that 24 x 16 weights are three or six pieces).
+
+* The chunks of a tensor and the pieces of a certificate; a chunked float commitment is another root, and a proof against
+  it verifies.
+* The id of the certified commitment is the id of the float commitment, its root and exponents those of the quantized
+  one; proofs of `prove_quantized` verify against it (`verify`, `verify_with_key`, a kept tree); a proof against the floats
+  does not. Tensors of 6 weights, of zeros (exponent 127) and above the rows of the range table certify.
+* One changed bit of one weight (the integers stay the same) or of one bias: another id. The certificate of the one
+  model under the float root of the other: refused.
+* A changed commitment is refused by `verify_certificate`, by `VerifyingKey::new` and by `verify` of a valid proof: either
+  root, every exponent by +1 and -1, the layers, an activation, the bias flag, the dtype, the width, the zero exponents,
+  six changed bytes of the certificate, a longer, shorter and empty one, the certificate of another model, a certificate on
+  a float commitment.
+* A malicious committer (`ModelCommitment::certified_unchecked`): an integer off by one at three places of every tensor,
+  a sign, two weights swapped, 200, the quantization at another exponent (-1, -2, +1: consistent integers, wrong
+  exponent), another exponent alone, another bias in the quantized commitment; each with the forged integers in the trace
+  of the quantization and with the honest ones there. Per network 34 to 37 of these gave a certificate, all refused by the
+  verifier (the others have no proof at all: the prover's constraints fail).
+* A forged trace (the hook of the prover): another integer, another sign, significand or exponent of a float, a
+  multiplicity of the range table.
+* A committer who writes its own constants (the weights of one row with multiplicity 0 on both sides, a committed integer
+  off by one there): every constraint holds and the lookups cancel; refused by the commitment of the constants.
+
+* A committer who proves over the trees of its own model and STATES the roots of another (the integers of another model
+  under this name; these integers under another name; both): the certificate is made, and refused by the comparison of
+  the first tree of every proof with the stated roots.
+
+**Mutations of the verifier** (each run against `r22_certified.rs`, on the code as it is now):
+
+* without the sum of the lookups: caught;
+* without the comparison of the constants: NOT caught at first (no test forged constants); the test of a committer with
+  its own constants was written for it, and shows the attack works without the check;
+* without the comparison of the first trees with the stated roots: NOT caught at first (a changed root also changes the
+  transcript, which hid the missing check); the test of the stated roots was written for it, and shows the attack works
+  without the check;
+* without the count of the floats that justify an exponent (in the version with lookups per piece, which had a flag
+  per piece): caught by "the quantization at another exponent". The final version has no flag: one public term per tensor;
+* without the trace roots in the transcript: caught, but only because honest certificates then fail (prover and verifier
+  disagree); a test that a prover gains from lookups it knows before its trace is not written;
+* without the stated exponents in the transcript: not caught, and no test is known for it (the exponents are constants of
+  the constraints of the quantization, which fail for another exponent: the mixing is defence in depth).
+
+**Measured** (32 threads, 503 GiB machine).
+
+| model | certificate (once) | size | its check | a forward pass against it |
+|---|---|---|---|---|
+| VGG16, CIFAR-10 (15.2 M parameters, 16 pieces) | 103 s, 21 GiB | 18.9 MiB | 5.4 s | 2.5 s |
+| VGG16, ImageNet (138 M parameters, 22 pieces; 25,088 x 4096 in 7 chunks) | 620 s, 76 GiB | 38.4 MiB | 31.5 s | 49.5 s |
+
+For VGG16 on ImageNet: 101 s to build and commit the trace of every piece (the first pass), 56 s per full chunk of 2^24
+weights in the second, 10.5 s for the proof over the integers. The memory is that of a chunk and of the two kept trees,
+whatever the size of the model. The first version (the whole model in one proof per side, no chunks) took 283 s and
+246 GiB for one layer of 16,384 x 4096 weights, and could not certify a layer of more than 2^26.
+
+**Limits, not done.**
+
+* The pieces are proven one after the other, and each trace is built twice (about a sixth of the time). They are
+  independent after the lookups are drawn and could run side by side where the memory allows.
+* A proof per piece, however small the layer: 16 of the 22 proofs of VGG16 are of layers of less than 2^23 weights. The
+  size of the certificate is mostly the number of proofs (about 1 MiB each) and the width of the proof over the integers.
+* The certificate is stored in the commitment document (hexadecimal in JSON: twice its size).
+* A depthwise convolution of more than 2^24 weights cannot be certified (its integers are not in rows of input features).
+* `verify` without a key checks the certificate at every call.
+* A float commitment of a layer of more than 2^24 weights made before 2026-12-19 is not the commitment of that model now.

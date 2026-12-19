@@ -757,6 +757,22 @@ fn vgg11_and_vgg16_at_full_size() {
         let x = lcg(5, m.layers[0].input_per_image(), 0.0, 1.0);
         let rss = || std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))).unwrap_or(0.0) / 1048576.0;
         println!("{name}: {} layers, {params} parameters, {:.0} M multiply-adds for one image", m.layers.len(), macs as f64 / 1e6);
+        // (CERTIFIED=1: the certified commitment, made first: the integers of the model, certified chunk by chunk to be the
+        // quantization of its floats; the proof of the image is then made against the kept tree and verified against it)
+        let certified = std::env::var("CERTIFIED").is_ok().then(|| {
+            let t = std::time::Instant::now();
+            let kept = tt_zkml::proof::ProverModel::new_certified(&m).unwrap();
+            let cert = kept.commitment.certificate.as_ref().unwrap();
+            println!("{name}: certified in {:.1} s, certificate {:.1} MiB, peak memory {:.1} GiB", t.elapsed().as_secs_f64(), cert.proof.len() as f64 / 1048576.0, rss());
+            let t = std::time::Instant::now();
+            kept.commitment.verify_certificate().unwrap();
+            println!("{name}: certificate verified in {:.1} s, peak memory {:.1} GiB", t.elapsed().as_secs_f64(), rss());
+            let t = std::time::Instant::now();
+            assert_eq!(kept.commitment.id(), tt_zkml::proof::ModelCommitment::new(&m).unwrap().id());
+            println!("{name}: its id is the id of the commitment of the floats (made in {:.1} s)", t.elapsed().as_secs_f64());
+            kept
+        });
+        let quantized = quantized || certified.is_some();
         let t = std::time::Instant::now();
         let wit = NetworkWitness::simulate_model(&m, 1, &x).unwrap();
         let wit = if quantized { wit.for_quantized_commitment() } else { wit };
@@ -774,12 +790,20 @@ fn vgg11_and_vgg16_at_full_size() {
             continue;
         }
         let t = std::time::Instant::now();
-        let proof = prove_witness(&wit).unwrap();
+        let proof = match &certified {
+            Some(kept) => kept.prove_witness(&wit).unwrap(),
+            Option::None => prove_witness(&wit).unwrap(),
+        };
         let prove_s = t.elapsed().as_secs_f64();
         let bytes = proof.to_bytes().len();
         println!("{name}: proven in {prove_s:.1} s, {:.1} MiB, peak memory {:.1} GiB", bytes as f64 / 1048576.0, rss());
         let t = std::time::Instant::now();
-        let public = if quantized { PublicInputs::new_quantized(&m, &x) } else { PublicInputs::new(&m, &x) }.unwrap();
+        let public = match &certified {
+            Some(kept) => Ok(PublicInputs { model: kept.commitment.clone(), input: x.clone() }),
+            Option::None if quantized => PublicInputs::new_quantized(&m, &x),
+            Option::None => PublicInputs::new(&m, &x),
+        }
+        .unwrap();
         println!("{name}: model committed in {:.1} s", t.elapsed().as_secs_f64());
         let t = std::time::Instant::now();
         proof::verify(&proof, &public).unwrap();

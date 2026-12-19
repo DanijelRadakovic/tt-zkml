@@ -6,6 +6,7 @@
 //! tt-zkml run     --model model/ --input model/input.f32  run the forward pass, write the trace
 //! tt-zkml prove   --model model/ --input model/input.f32  run the forward pass and generate the proof
 //! tt-zkml commit  --model model/ --out model.commitment     commit to a model (done once, by whoever holds the weights)
+//!                 [--certified]                              for proofs on the quantized weights, bound to the floats
 //! tt-zkml verify  --proof proof.bin --commitment model.commitment --input input.f32   check a proof: no device, no weights
 //! ```
 
@@ -53,6 +54,11 @@ struct CommitArgs {
     /// of the floats: proofs about this commitment do not repeat the quantization of the weights and need far less memory
     #[arg(long)]
     quantized_weights: bool,
+    /// Commit to the quantized weights AND certify that they are the quantization of the floats of the model: the commitment
+    /// then has the id of the commitment of the floats, and takes the proofs of `prove --quantized-weights`. The certificate
+    /// is made once and costs about one proof against the floats (time and memory follow the number of weights)
+    #[arg(long, conflicts_with = "quantized_weights")]
+    certified: bool,
 }
 
 #[derive(Args)]
@@ -383,7 +389,17 @@ fn hex(bytes: &[u8]) -> String {
 fn commit(a: CommitArgs) -> Result<(), String> {
     let model = modelfile::load_model(&a.model)?;
     let t = Instant::now();
-    let commitment = if a.quantized_weights { ModelCommitment::new_quantized(&model) } else { ModelCommitment::new(&model) }.map_err(|e| e.to_string())?;
+    let commitment = if a.certified {
+        ModelCommitment::new_certified(&model)
+    } else if a.quantized_weights {
+        ModelCommitment::new_quantized(&model)
+    } else {
+        ModelCommitment::new(&model)
+    }
+    .map_err(|e| e.to_string())?;
+    if let Some(c) = &commitment.certificate {
+        println!("certificate: {} KiB (the committed integers are the quantization of the floats of the model)", c.proof.len() / 1024);
+    }
     fs::write(&a.out, commitment.to_json()).map_err(|e| format!("{}: {e}", a.out.display()))?;
     println!("model commitment (id {}; {} layers, {}) written to {} in {:.2} s", hex(&commitment.id()), commitment.layers.len(), modelfile::dtype_name(commitment.dtype), a.out.display(), t.elapsed().as_secs_f64());
     Ok(())
@@ -404,8 +420,11 @@ fn verify(a: VerifyArgs) -> Result<ExitCode, String> {
     };
     let input = modelfile::read_f32(&a.input)?;
     let t = Instant::now();
+    let (id, certified) = (hex(&commitment.id()), commitment.certificate.is_some());
     match proof::verify(&proof, &PublicInputs { model: commitment, input }) {
         Ok(()) => {
+            // (the certificate of a certified commitment was checked with the proof: the id is that of the float model)
+            println!("model {id}{}", if certified { " (the float model: certified commitment)" } else { "" });
             println!("proof valid ({} layers, output {} values), verified in {:.2} s", proof.specs.len(), proof.output.len(), t.elapsed().as_secs_f64());
             // the output of the proof is the floats (the conversion from the integers of the last layer is proven)
             let n = proof.specs.last().map_or(0, |s| s.n);

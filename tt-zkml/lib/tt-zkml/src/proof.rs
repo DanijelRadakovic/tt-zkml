@@ -16,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use itertools::Itertools;
 use num_traits::Zero;
 use stwo::core::air::Component;
-use stwo::core::channel::{Blake2sChannel, Channel};
+use stwo::core::channel::{Blake2sChannel, Channel, MerkleChannel};
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::FriParams;
 use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig, TreeVec};
@@ -34,7 +34,7 @@ use crate::air::spec::{self, LayerSpec};
 use crate::air::kind::{CONSTANTS_TREE, log_rows};
 use crate::air::trace::{model_columns, quantized_columns};
 use crate::air::trace::product_claims;
-use crate::air::{Kind, Lookups, NetEval, Rand, build, check_lookup_budget, interaction_traces, layout, public_sum};
+use crate::air::{Kind, Lookups, NetEval, Rand, build, build_certificate_integers, build_certificate_piece, certificate_integers, certificate_layout, certificate_pieces, certificate_public_sum, check_lookup_budget, interaction_traces, layout, public_sum};
 use crate::device::{Dtype, Layer};
 use crate::device::Trace;
 use crate::modelfile::ModelFile;
@@ -137,8 +137,13 @@ fn model_log_size(layers: &[Layer], quantized: bool) -> u32 {
         .iter()
         .filter(|l| l.weights() > 0)
         .map(|l| {
-            let slots = if quantized { quantized_row(l) } else { 1 };
-            log_rows(l.weights().div_ceil(slots)).max(if l.bias { log_rows(l.out_features as usize) } else { 0 })
+            // (the floats: the largest chunk of the tensor, `kind::float_chunks`)
+            let rows = if quantized {
+                l.weights().div_ceil(quantized_row(l))
+            } else {
+                crate::air::kind::float_chunks(l.in_features as usize, l.out_features as usize).iter().map(|c| c.1 * l.out_features as usize).max().unwrap_or(0)
+            };
+            log_rows(rows).max(if l.bias { log_rows(l.out_features as usize) } else { 0 })
         })
         .max()
         .unwrap_or(4)
@@ -180,6 +185,85 @@ pub struct ModelCommitment {
     /// two above its largest weight). The biases are committed as floats in both cases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_exponents: Vec<i32>,
+    /// Of a commitment of quantized weights only: the proof that they ARE the quantization of the floats of a model
+    /// ([`Certificate`], [`ModelCommitment::new_certified`]). With it the commitment binds the floats again: its
+    /// [`ModelCommitment::id`] is the id of the commitment of the floats ([`ModelCommitment::new`]), and a verifier checks the
+    /// certificate once, when it builds its [`VerifyingKey`]. The proofs are those of the quantized commitment, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Certificate>,
+}
+
+/// The certificate of a commitment of quantized weights: "the committed integers are `RNE(w * 2^kw)` of the floats `w` committed
+/// under `float_root`, `kw` is the exponent of every weight tensor (the largest with `|w| * 2^kw <= 127`), and the biases of
+/// the two commitments are the same floats". Made once by whoever commits to the model; its cost is that of one proof
+/// against the commitment of the floats (the quantization of every weight), which the proofs of forward passes then do not pay.
+///
+/// Inside it is two STARKs with one set of lookups (`air::certificate_layout`): one over the commitment of the floats, which
+/// quantizes every float and yields the integers, and one over the commitment of the integers, which consumes them. (A stwo
+/// proof has one tree for a committed model.) Both are in `proof`, and [`ModelCommitment::verify_certificate`] checks them
+/// together: nothing outside deals with two proofs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Certificate {
+    /// The root of the commitment of the floats: `ModelCommitment::new(model).root`.
+    pub float_root: [u8; 32],
+    /// The claimed sums of the lookups and the stwo proof of each of the two parts (bincode; hexadecimal in JSON). One valid encoding.
+    #[serde(with = "hex_bytes")]
+    pub proof: Vec<u8>,
+}
+
+/// Bytes as a hexadecimal string in a readable format (JSON), as they are in a binary one.
+mod hex_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            let mut text = String::with_capacity(2 * bytes.len());
+            for b in bytes {
+                text.push(DIGITS[(b >> 4) as usize] as char);
+                text.push(DIGITS[(b & 15) as usize] as char);
+            }
+            s.serialize_str(&text)
+        } else {
+            s.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        use serde::de::Error;
+        if !d.is_human_readable() {
+            return Ok(serde_bytes_vec(d)?);
+        }
+        let text = String::deserialize(d)?;
+        // (lower case only: one spelling per value)
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            _ => Err(D::Error::custom("not a lower-case hexadecimal string")),
+        };
+        if text.len() % 2 != 0 {
+            return Err(D::Error::custom("a hexadecimal string of odd length"));
+        }
+        text.as_bytes().chunks(2).map(|p| Ok(digit(p[0])? << 4 | digit(p[1])?)).collect()
+    }
+
+    fn serde_bytes_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_byte_buf(V)
+    }
 }
 
 fn bits_narrow() -> u32 {
@@ -200,7 +284,14 @@ impl ModelCommitment {
 
     /// One 32-byte identifier of the model: a hash of the proof-system parameters, the dtype, the architecture and the root. Two commitments are the
     /// same model exactly if their ids are equal; this, not `root`, is what to publish or compare when a single value is wanted.
+    ///
+    /// A CERTIFIED commitment ([`ModelCommitment::new_certified`]) has the id of the commitment of the floats of its model,
+    /// `ModelCommitment::new(model).id()`: it names the model, not the integers. That id is the model's only for a
+    /// certificate that verifies ([`ModelCommitment::verify_certificate`], which [`VerifyingKey::new`] and [`verify`] run).
     pub fn id(&self) -> [u8; 32] {
+        if let Some(c) = &self.certificate {
+            return Self { root: c.float_root, weight_exponents: Vec::new(), certificate: None, ..self.clone() }.id();
+        }
         let mut hasher = stwo::core::vcs::blake2_hash::Blake2sHasher::default();
         hasher.update(b"tt-zkml model commitment v2");
         for v in [POW_BITS, LOG_LAST_LAYER_DEGREE_BOUND, LOG_BLOWUP_FACTOR, N_QUERIES as u32, FOLD_STEP, self.dtype as u32, self.layers.len() as u32] {
@@ -347,7 +438,9 @@ impl ModelCommitment {
         }
         // A model that no proof can exist for is refused here, not at the first proof: the layers must chain and respect the limits, and every weight
         // tensor must be quantizable (not made of only tiny non-zero values, and with a quantization shift of at least 1 for every element).
-        spec::validate(&shape_specs(&layers, 1, activation_bits, quantized)).map_err(|e| ProveError::Witness(e.to_string()))?;
+        // (a commitment of the floats may have the layers the quantized one may have: a large tensor is committed in chunks,
+        // and can be certified chunk by chunk; a PROOF against the floats has the smaller limit, `spec::validate`)
+        spec::validate(&shape_specs(&layers, 1, activation_bits, true)).map_err(|e| ProveError::Witness(e.to_string()))?;
         for (l, w) in weights.iter().enumerate() {
             if layers[l].weights() == 0 {
                 continue; // (a max pooling)
@@ -370,17 +463,24 @@ impl ModelCommitment {
         tree.extend_evals(layers.iter().zip(weights).enumerate().filter(|(_, (y, _))| y.weights() > 0).flat_map(|(l, (y, w))| {
             // (the floats of the weights, a row each; or their integers, `slots` to a row: what the witness of a proof has,
             // `NetworkWitness::q_w`, in the columns of `Kind::QWeights`)
-            let slots = if quantized { quantized_row(y) } else { 1 };
-            let log = log_rows(y.weights().div_ceil(slots));
-            let domain = CanonicCoset::new(log).circle_domain();
-            let own = if quantized {
+            let eval = |log: u32, c| stwo::prover::poly::circle::CircleEvaluation::new(CanonicCoset::new(log).circle_domain(), c);
+            let mut columns = if quantized {
+                let slots = quantized_row(y);
+                let log = log_rows(y.weights().div_ceil(slots));
                 let scaler = 2f32.powi(spec::pot_exponent(w.iter().fold(0.0f32, |a, v| a.max(v.abs()))));
                 let q: Vec<i32> = forced.map_or_else(|| w.iter().map(|&v| crate::witness::quantize(v, scaler, Dtype::F32)).collect(), |f| f[l].clone());
-                quantized_columns(&q, slots, 1 << log)
+                quantized_columns(&q, slots, 1 << log).into_iter().map(|c| eval(log, c)).collect_vec()
             } else {
-                model_columns(w, 1 << log)
+                // (a chunk of input features at a time, each its own three columns: `kind::float_chunks`)
+                let n = y.out_features as usize;
+                crate::air::kind::float_chunks(y.in_features as usize, n)
+                    .into_iter()
+                    .flat_map(|(first, features)| {
+                        let log = log_rows(features * n);
+                        model_columns(&w[first * n..(first + features) * n], 1 << log).into_iter().map(move |c| eval(log, c))
+                    })
+                    .collect_vec()
             };
-            let mut columns = own.into_iter().map(move |c| stwo::prover::poly::circle::CircleEvaluation::new(domain, c)).collect_vec();
             if y.bias {
                 let log = log_rows(y.out_features as usize);
                 let domain = CanonicCoset::new(log).circle_domain();
@@ -401,8 +501,361 @@ impl ModelCommitment {
         };
         let root = scheme.roots()[0].0;
         let Some(stwo::core::utils::MaybeOwned::Owned(tree)) = scheme.trees.0.pop() else { unreachable!("the tree committed above") };
-        Ok((Self { dtype, layers, root, activation_bits, zero_exponents, weight_exponents }, tree))
+        Ok((Self { dtype, layers, root, activation_bits, zero_exponents, weight_exponents, certificate: None }, tree))
     }
+
+    /// Commits to a model for proofs that read the QUANTIZED weights ([`ModelCommitment::new_quantized`]: the same root,
+    /// the same proofs) and certifies that those integers are the quantization of the model's floats ([`Certificate`]).
+    /// The result names the float model: its [`ModelCommitment::id`] is `ModelCommitment::new(model).id()`.
+    ///
+    /// The cost, once per model: about that of one proof against the commitment of the floats (time and memory follow the
+    /// number of weights; the whole model is certified in one proof).
+    pub fn new_certified(model: &ModelFile) -> Result<Self, ProveError> {
+        let model = model.completed().map_err(ProveError::Witness)?;
+        let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
+        let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
+        Self::from_floats_certified(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits)
+    }
+
+    /// [`ModelCommitment::new_certified`] from the floats as the device sees them.
+    pub fn from_floats_certified(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32) -> Result<Self, ProveError> {
+        Self::certify(dtype, layers, weights, biases, activation_bits, None).map(|(commitment, _)| commitment)
+    }
+
+    /// A certified commitment by a malicious committer (the tests of the feature `forgery`): the integers, the stated
+    /// exponents or the biases of the quantized commitment are the given ones, whatever they are, and the certificate is
+    /// made without the consistency checks. It does not verify unless they are the right ones.
+    #[cfg(feature = "forgery")]
+    #[doc(hidden)]
+    pub fn certified_unchecked(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, forged: Forged) -> Result<Self, ProveError> {
+        Self::certify(dtype, layers, weights, biases, activation_bits, Some(forged)).map(|(commitment, _)| commitment)
+    }
+
+    /// The certified commitment and the tree of the quantized weights (what a prover keeps: [`ProverModel::new_certified`]).
+    fn certify(dtype: Dtype, layers: Vec<Layer>, weights: &[Vec<f32>], biases: &[Vec<f32>], activation_bits: u32, forged: Option<Forged>) -> Result<(Self, ModelTree), ProveError> {
+        let forged = forged.unwrap_or_default();
+        let checked = forged.q.is_none() && forged.exponents.is_none() && forged.biases.is_none();
+        let stated = forged.stated_roots;
+        let q_biases = forged.biases.unwrap_or(biases);
+        let (mut commitment, qtree) = Self::commit_tree(dtype, layers.clone(), weights, q_biases, activation_bits, true, forged.q)?;
+        let (float, ftree) = Self::commit_tree(dtype, layers, weights, biases, activation_bits, false, None)?;
+        if let Some(exponents) = forged.exponents {
+            commitment.weight_exponents = exponents.to_vec();
+        }
+        // (the float commitment states what an all-zero tensor counts as; a forged bias does not change the statement)
+        commitment.zero_exponents = float.zero_exponents.clone();
+        let honest: Vec<Vec<i32>> = weights.iter().map(|w| quantized_weights(w)).collect();
+        let committed = forged.q.unwrap_or(&honest);
+        // (the integers in the trace of the quantization: the committed ones, or those the floats do quantize to)
+        let traced = if forged.honest_trace { &honest } else { committed };
+        let float_root = stated.map_or(float.root, |r| r.1);
+        if let Some((root, _)) = stated {
+            commitment.root = root;
+        }
+        let proof = prove_certificate(&commitment, float_root, &qtree, &ftree, weights, [q_biases, biases], [committed, traced], checked)?;
+        commitment.certificate = Some(Certificate { float_root, proof });
+        Ok((commitment, qtree))
+    }
+
+    /// The layers of the statement of the certificate: the shapes, and the stated exponent of every weight tensor.
+    fn certificate_specs(&self) -> Result<Vec<LayerSpec>, ProveError> {
+        let bad = |s: &str| Err(ProveError::Verification(s.to_string()));
+        if self.weight_exponents.len() != self.layers.len() {
+            return bad("a certificate is of a commitment of quantized weights, which states the exponent of every weight tensor");
+        }
+        if self.layers.iter().all(|l| l.weights() == 0) {
+            return bad("a model without weights has nothing to certify");
+        }
+        let mut specs = shape_specs(&self.layers, 1, self.activation_bits, true);
+        spec::validate(&specs).map_err(|e| ProveError::Verification(e.to_string()))?;
+        // (the weights that are read one by one are not in rows of input features: such a tensor is one piece)
+        if specs.iter().any(|s| !s.is_max_pool() && !s.randomized() && crate::air::kind::float_chunks(s.k, s.n).len() > 1) {
+            return bad("a depthwise convolution of more weights than one chunk of the float commitment cannot be certified");
+        }
+        for ((s, l), &k) in specs.iter_mut().zip(&self.layers).zip(&self.weight_exponents) {
+            if l.weights() == 0 {
+                continue;
+            }
+            // (the exponents a quantizable tensor has, `commit_tree`; 127: an all-zero tensor)
+            if !(-122..=127).contains(&k) {
+                return bad("the commitment states an exponent of the weights that no weight tensor has");
+            }
+            s.kw = k;
+        }
+        Ok(specs)
+    }
+
+    /// Checks the certificate of the commitment: the committed integers (`root`) are the quantization of the floats committed
+    /// under `certificate.float_root`, at the stated exponents. Needs no weights. [`VerifyingKey::new`] runs it (so does
+    /// [`verify`]); the cost is a STARK verification per piece (a layer, or a chunk of a large one) and one for the
+    /// integers, and, like every key of a commitment of floats, a commitment of the constants of the statement (index
+    /// columns of the size of the model).
+    pub fn verify_certificate(&self) -> Result<(), ProveError> {
+        let fail = |s: &str| Err(ProveError::Verification(s.to_string()));
+        let Some(cert) = &self.certificate else { return fail("the commitment has no certificate") };
+        let specs = self.certificate_specs()?;
+        let pieces = certificate_pieces(&specs);
+        // the proofs: a piece after the other over the commitment of the floats, then the one over the commitment of the integers
+        let (float_ids, float_logs) = model_columns_of(&self.layers, self.activation_bits, false);
+        let (integer_ids, integer_logs) = model_columns_of(&self.layers, self.activation_bits, true);
+        let (float_model_log, integer_model_log) = (model_log_size(&self.layers, false), model_log_size(&self.layers, true));
+        let mut sides = Vec::with_capacity(pieces.len() + 1);
+        let all = pieces.iter().map(|piece| (certificate_layout(&specs, piece), false)).chain([(certificate_integers(&specs), true)]);
+        for (kinds, quantized) in all {
+            let (ids, logs, model_log, root) = if quantized { (&integer_ids, &integer_logs, integer_model_log, self.root) } else { (&float_ids, &float_logs, float_model_log, cert.float_root) };
+            check_lookup_budget(&kinds).map_err(ProveError::Verification)?;
+            let max_log = max_log_size(&kinds);
+            let shape_comps = components_of(&kinds, ids, &Lookups::dummy(), &Rand::dummy(&[]), &vec![SecureField::zero(); kinds.len()]);
+            let mut sizes = TreeVec::concat_cols(shape_comps.iter().map(|c| c.trace_log_degree_bounds()));
+            // (the first tree is the whole committed model, of which the proof reads its own columns)
+            sizes[0] = logs.clone();
+            sides.push(CertificateSide { kinds, ids, max_log, model_log, root, shape_comps, sizes });
+        }
+        let limit: usize = sides.iter().map(|s| max_proof_bytes(s.sizes.iter().map(|t| t.len()).sum(), s.max_log.max(s.model_log)) + 16 * s.kinds.len() + 64).sum::<usize>() + 64;
+        if cert.proof.len() > limit {
+            return Err(ProveError::Decode(format!("the certificate has {} bytes, more than a certificate of this model can have ({limit})", cert.proof.len())));
+        }
+        let parts: Vec<CertificatePart> = bincode::deserialize(&cert.proof).map_err(|e| ProveError::Decode(e.to_string()))?;
+        if bincode::serialize(&parts).map_err(|e| ProveError::Decode(e.to_string()))? != cert.proof {
+            return Err(ProveError::Decode("the certificate is not in its canonical encoding".into()));
+        }
+        if parts.len() != sides.len() {
+            return Err(ProveError::Decode("the certificate does not have the proofs of the pieces of this model".into()));
+        }
+        for (side, (sums, stark)) in sides.iter().zip(&parts) {
+            if sums.len() != side.kinds.len() || !sums.iter().all(canonical) {
+                return Err(ProveError::Decode("the certificate does not have one reduced claimed sum per component".into()));
+            }
+            if stark.config != side.config() {
+                return Err(ProveError::Decode("the certificate states other commitment parameters than the verifier's".into()));
+            }
+            check_last_layer(stark).map_err(ProveError::Decode)?;
+            check_structure(stark, &side.shape_comps, &side.sizes, side.sizes[0].len(), side.max_log).map_err(ProveError::Verification)?;
+            // the two trees the verifier knows: the commitment (of the floats, of the integers) and the constants of the statement
+            if stark.commitments[0].0 != side.root {
+                return fail("the certificate is not about the committed integers and the float commitment it names");
+            }
+            if stark.commitments[CONSTANTS_TREE].0 != constants_root(&side.kinds, side.max_log, side.model_log) {
+                return fail("the commitment of the constants of the certificate is not the one of this model");
+            }
+        }
+        // one transcript up to the lookups: the statement (with both committed models), then the trace of every proof
+        let channel = &mut Blake2sChannel::default();
+        mix_certificate(channel, self, &cert.float_root, parts.len());
+        for (_, stark) in &parts {
+            Blake2sMerkleChannel::mix_hash(channel, stark.commitments[1]);
+        }
+        let lookups = Lookups::draw(channel);
+        // every integer the quantization of a float yields is consumed by the committed integer at its place, and every bias
+        let total: SecureField = parts.iter().flat_map(|(sums, _)| sums.iter().copied()).sum::<SecureField>() + certificate_public_sum(&specs, &lookups);
+        if total != SecureField::zero() {
+            return fail("the lookups of the certificate do not cancel: the committed integers are not the quantization of the committed floats");
+        }
+        for (number, (side, (sums, stark))) in sides.iter().zip(parts).enumerate() {
+            // (from here each proof has its own transcript: its number, its claimed sums, its lookup columns, its constants)
+            let channel = &mut channel.clone();
+            channel.mix_u32s(&[number as u32 + 1]);
+            channel.mix_felts(&sums);
+            let scratch = &mut Blake2sChannel::default();
+            let mut scheme = CommitmentSchemeVerifier::<Blake2sMerkleChannel>::new(side.config());
+            scheme.commit(stark.commitments[0], &side.sizes[0], scratch);
+            scheme.commit(stark.commitments[1], &side.sizes[1], scratch);
+            scheme.commit(stark.commitments[2], &side.sizes[2], channel);
+            scheme.commit(stark.commitments[CONSTANTS_TREE], &side.sizes[CONSTANTS_TREE], channel);
+            let comps = components_of(&side.kinds, side.ids, &lookups, &Rand::dummy(&[]), &sums);
+            let refs = comps.iter().map(|c| c as &dyn Component).collect_vec();
+            let (pre_positions, positions) = query_positions(&stark, &side.sizes, side.config(), side.max_log, channel.clone()).map_err(ProveError::Verification)?;
+            check_queried_rows(&stark, &pre_positions, &positions)?;
+            match catch_unwind(AssertUnwindSafe(|| stwo_verify(&refs, channel, &mut scheme, stark))) {
+                Ok(result) => result.map_err(|e| ProveError::Verification(format!("the certificate: {e:?}")))?,
+                Err(_) => return fail("the certificate is malformed (the stwo verifier rejected its structure)"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The claimed sums and the stwo proof of one proof of a certificate (a piece over the floats, or the integers).
+type CertificatePart = (Vec<SecureField>, StarkProof<Blake2sMerkleHasher>);
+
+/// One proof of a certificate as its verifier prepares it: its components, their sizes, and its committed model.
+struct CertificateSide<'a> {
+    kinds: Vec<Kind>,
+    /// all the columns of the committed model
+    ids: &'a [String],
+    max_log: u32,
+    model_log: u32,
+    root: [u8; 32],
+    shape_comps: Vec<NetComponent>,
+    sizes: TreeVec<Vec<u32>>,
+}
+
+impl CertificateSide<'_> {
+    fn config(&self) -> PcsConfig {
+        pcs_config(self.max_log, self.model_log)
+    }
+}
+
+/// What a malicious committer commits to instead of the quantization of the model (the tests of the feature `forgery`):
+/// the integers of every weight tensor, the exponents it states, the biases of the quantized commitment.
+#[doc(hidden)]
+#[derive(Default, Clone, Copy)]
+pub struct Forged<'a> {
+    pub q: Option<&'a [Vec<i32>]>,
+    pub exponents: Option<&'a [i32]>,
+    pub biases: Option<&'a [Vec<f32>]>,
+    /// The trace of the quantization holds the integers the floats do quantize to (a certificate can then be made: every
+    /// constraint holds; only the committed integers differ), not the forged ones.
+    pub honest_trace: bool,
+    /// The roots the commitment STATES (of the integers, of the floats), while the certificate is proven over the trees
+    /// of the model: a certificate "of" commitments the committer has no proof about.
+    pub stated_roots: Option<([u8; 32], [u8; 32])>,
+}
+
+/// The integers of a weight tensor: `RNE(w * 2^k)` at the exponent of the tensor.
+fn quantized_weights(w: &[f32]) -> Vec<i32> {
+    let scaler = 2f32.powi(spec::pot_exponent(w.iter().fold(0.0f32, |a, v| a.max(v.abs()))));
+    w.iter().map(|&v| crate::witness::quantize(v, scaler, Dtype::F32)).collect()
+}
+
+/// Binds the statement of a certificate to its transcript: the model (as the id of its float commitment: the architecture,
+/// the dtype, the root of the floats), the root of the integers, the stated exponents and the number of its proofs.
+fn mix_certificate(channel: &mut Blake2sChannel, model: &ModelCommitment, float_root: &[u8; 32], proofs: usize) {
+    let float_id = ModelCommitment { root: *float_root, weight_exponents: Vec::new(), certificate: None, ..model.clone() }.id();
+    let mut words: Vec<u32> = b"tt-zkml cert v3 ".chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    words.extend([POW_BITS, LOG_LAST_LAYER_DEGREE_BOUND, LOG_BLOWUP_FACTOR, N_QUERIES as u32, FOLD_STEP]);
+    words.extend(float_id.chunks(4).chain(float_root.chunks(4)).chain(model.root.chunks(4)).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    words.push(model.weight_exponents.len() as u32);
+    words.extend(model.weight_exponents.iter().map(|&k| k as u32));
+    words.push(proofs as u32);
+    channel.mix_u32s(&words);
+}
+
+/// Proves the certificate of the quantized commitment `model` (not yet certified) from the two committed trees.
+/// `biases`, `q`: of the quantized commitment and of the part over the floats (the same, unless a test forges one).
+///
+/// The quantization of the floats is proven a piece (a layer, or a chunk of a large one) after the other, so the memory is
+/// that of the largest piece. All the proofs have the same lookups, which are drawn after the trace of every one of them
+/// is committed: the trace of a piece is therefore built and committed first (and dropped), and built again when the piece
+/// is proven.
+#[allow(clippy::too_many_arguments)]
+fn prove_certificate(model: &ModelCommitment, float_root: [u8; 32], qtree: &ModelTree, ftree: &ModelTree, weights: &[Vec<f32>], biases: [&[Vec<f32>]; 2], q: [&[Vec<i32>]; 2], checked: bool) -> Result<Vec<u8>, ProveError> {
+    use crate::profile::stage;
+    use stwo::core::utils::MaybeOwned::Borrowed;
+    crate::profile::start();
+    let specs = model.certificate_specs().map_err(|e| ProveError::Witness(e.to_string()))?;
+    let pieces = certificate_pieces(&specs);
+    let (float_ids, _) = model_columns_of(&model.layers, model.activation_bits, false);
+    let (integer_ids, _) = model_columns_of(&model.layers, model.activation_bits, true);
+    let (float_model_log, integer_model_log) = (model_log_size(&model.layers, false), model_log_size(&model.layers, true));
+    let rand = Rand::dummy(&[]);
+    let scratch = &mut Blake2sChannel::default();
+    let channel = &mut Blake2sChannel::default();
+    mix_certificate(channel, model, &float_root, pieces.len() + 1);
+
+    // ---- the trace of every proof, committed on the one transcript ----
+    let mut roots = Vec::with_capacity(pieces.len());
+    for piece in &pieces {
+        let kinds = certificate_layout(&specs, piece);
+        check_lookup_budget(&kinds).map_err(ProveError::Witness)?;
+        let trace = build_certificate_piece(&specs, piece, weights, biases[1], q[1], checked)?;
+        let log = max_log_size(&kinds);
+        let twiddles = twiddles(log);
+        let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(pcs_config(log, float_model_log), &twiddles);
+        scheme.commit_tree(Borrowed(ftree), scratch);
+        let mut tree = scheme.tree_builder();
+        tree.extend_evals(trace.components.iter().flat_map(|c| c.base_evals()).collect_vec());
+        tree.commit(channel);
+        roots.push(scheme.roots()[1]);
+    }
+    stage("certificate: the trace of every piece committed");
+    let integer_kinds = certificate_integers(&specs);
+    check_lookup_budget(&integer_kinds).map_err(ProveError::Witness)?;
+    let integer_trace = build_certificate_integers(&specs, biases[0], q[0]);
+    let integer_log = max_log_size(&integer_kinds);
+    let integer_twiddles = twiddles(integer_log);
+    let mut integer_scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(pcs_config(integer_log, integer_model_log), &integer_twiddles);
+    integer_scheme.commit_tree(Borrowed(qtree), scratch);
+    let mut tree = integer_scheme.tree_builder();
+    tree.extend_evals(integer_trace.components.iter().flat_map(|c| c.base_evals()).collect_vec());
+    tree.commit(channel);
+    let lookups = Lookups::draw(channel);
+
+    // ---- every proof, from there on its own transcript: its number, its claimed sums, its lookup columns, its constants ----
+    let finish = |number: usize, kinds: &[Kind], ids: &[String], trace: crate::air::NetworkTrace, mut scheme: CommitmentSchemeProver<'_, SimdBackend, Blake2sMerkleChannel>| -> Result<CertificatePart, ProveError> {
+        let (interaction, sums) = interaction_traces(&trace, &lookups, &rand);
+        let channel = &mut channel.clone();
+        channel.mix_u32s(&[number as u32 + 1]);
+        channel.mix_felts(&sums);
+        let mut tree = scheme.tree_builder();
+        tree.extend_evals(interaction);
+        tree.commit(channel);
+        let mut tree = scheme.tree_builder();
+        tree.extend_evals(trace.components.iter().flat_map(|c| c.pre_evals()).collect_vec());
+        tree.commit(channel);
+        drop(trace);
+        let comps = components_of(kinds, ids, &lookups, &rand, &sums);
+        let refs = comps.iter().map(|c| c as &dyn ComponentProver<SimdBackend>).collect_vec();
+        let proof = stwo_prove::<SimdBackend, Blake2sMerkleChannel>(&refs, channel, scheme).map_err(|e| ProveError::Prover(format!("{e:?}")))?;
+        Ok((sums, proof))
+    };
+    let mut parts: Vec<CertificatePart> = Vec::with_capacity(pieces.len() + 1);
+    for (number, piece) in pieces.iter().enumerate() {
+        let kinds = certificate_layout(&specs, piece);
+        let trace = build_certificate_piece(&specs, piece, weights, biases[1], q[1], checked)?;
+        let log = max_log_size(&kinds);
+        let twiddles = twiddles(log);
+        let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(pcs_config(log, float_model_log), &twiddles);
+        scheme.commit_tree(Borrowed(ftree), scratch);
+        let mut tree = scheme.tree_builder();
+        tree.extend_evals(trace.components.iter().flat_map(|c| c.base_evals()).collect_vec());
+        tree.commit(scratch);
+        if scheme.roots()[1] != roots[number] {
+            return Err(ProveError::Prover("the trace of a piece of the certificate is not the one that was committed".into()));
+        }
+        parts.push(finish(number, &kinds, &float_ids, trace, scheme)?);
+        stage(&format!("certificate: piece {} of {} (layer {}{})", number + 1, pieces.len(), piece.layer, piece.part.map_or(String::new(), |p| format!(", chunk {}", p.0))));
+    }
+    parts.push(finish(pieces.len(), &integer_kinds, &integer_ids, integer_trace, integer_scheme)?);
+    stage("certificate: the integers");
+    bincode::serialize(&parts).map_err(|e| ProveError::Prover(e.to_string()))
+}
+
+/// The root of the tree of the constants of the statement of `kinds`, as a proof has it: not its first tree (that is the
+/// model), and only the first tree has its own lifting size: an empty first tree (which must have lifting size 0), then the
+/// constants at the lifting size of the trace.
+fn constants_root(kinds: &[Kind], max_log: u32, model_log: u32) -> [u8; 32] {
+    let twiddles = twiddles(max_log);
+    let config = PcsConfig { preprocessed_lifting_log_size: 0, ..pcs_config(max_log, model_log) };
+    let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
+    let scratch = &mut Blake2sChannel::default();
+    let mut tree = scheme.tree_builder();
+    tree.extend_evals(vec![]);
+    tree.commit(scratch);
+    let mut tree = scheme.tree_builder();
+    tree.extend_evals(constants_evals(kinds));
+    tree.commit(scratch);
+    scheme.roots()[1].0
+}
+
+/// Every column of a tree of a proof is given at the query positions, and where several queries fall on one leaf of the
+/// smaller first tree, the copies of the row agree (stwo asserts it).
+fn check_queried_rows(stark: &StarkProof<Blake2sMerkleHasher>, pre_positions: &[usize], positions: &[usize]) -> Result<(), ProveError> {
+    let fail = |s: &str| Err(ProveError::Verification(s.to_string()));
+    for (tree, columns) in stark.queried_values.iter().enumerate() {
+        let tree_positions = if tree == 0 { pre_positions } else { positions };
+        if columns.iter().any(|c| c.len() != tree_positions.len()) {
+            return fail("the proof does not have one queried value per query position");
+        }
+        let mut first: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for (idx, &pos) in tree_positions.iter().enumerate() {
+            let seen = *first.entry(pos).or_insert(idx);
+            if seen != idx && columns.iter().any(|c| c[seen] != c[idx]) {
+                return fail("the proof gives two different rows for one query position");
+            }
+        }
+    }
+    Ok(())
 }
 
 type ModelTree = stwo::prover::pcs::CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>;
@@ -442,6 +895,17 @@ impl ProverModel {
     /// For proofs against the commitment of the quantized weights ([`ModelCommitment::new_quantized`]).
     pub fn new_quantized(model: &ModelFile) -> Result<Self, ProveError> {
         Self::build(model, true)
+    }
+
+    /// For proofs against the certified commitment ([`ModelCommitment::new_certified`]): makes the certificate (once; the
+    /// cost of one proof against the commitment of the floats) and keeps the tree of the quantized weights.
+    pub fn new_certified(model: &ModelFile) -> Result<Self, ProveError> {
+        let model = model.completed().map_err(ProveError::Witness)?;
+        let weights: Vec<Vec<f32>> = model.weights.iter().map(|w| effective(w, model.dtype)).collect();
+        let biases: Vec<Vec<f32>> = (0..model.layers.len()).map(|l| effective(model.bias(l), model.dtype)).collect();
+        let fingerprint = model_fingerprint(&weights, &biases);
+        let (commitment, tree) = ModelCommitment::certify(model.dtype, model.layers.clone(), &weights, &biases, model.activation_bits, None)?;
+        Ok(Self { commitment, tree, fingerprint })
     }
 
     fn build(model: &ModelFile, quantized: bool) -> Result<Self, ProveError> {
@@ -511,24 +975,16 @@ fn shape_specs(layers: &[Layer], batch: usize, bits: u32, wq: bool) -> Vec<Layer
 
 impl VerifyingKey {
     pub fn new(model: &ModelCommitment, batch: usize) -> Result<Self, ProveError> {
+        // (a certified commitment is the model its id names only if its certificate holds: checked once, here)
+        if model.certificate.is_some() {
+            model.verify_certificate()?;
+        }
         let specs = shape_specs(&model.layers, batch, model.activation_bits, model.quantized());
         spec::validate(&specs).map_err(|e| ProveError::Verification(e.to_string()))?;
         let kinds = layout(&specs);
         check_lookup_budget(&kinds).map_err(ProveError::Verification)?;
-        let max_log = max_log_size(&kinds);
-        let twiddles = twiddles(max_log);
-        // The constants are not the first tree of a proof (that is the model), and only the first tree has its own lifting size: commit an empty
-        // first tree (which must have lifting size 0), then the constants at the lifting size of the trace.
-        let config = PcsConfig { preprocessed_lifting_log_size: 0, ..pcs_config(max_log, model_log_size(&model.layers, model.quantized())) };
-        let mut scheme = CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
-        let scratch = &mut Blake2sChannel::default();
-        let mut tree = scheme.tree_builder();
-        tree.extend_evals(vec![]);
-        tree.commit(scratch);
-        let mut tree = scheme.tree_builder();
-        tree.extend_evals(constants_evals(&kinds));
-        tree.commit(scratch);
-        Ok(Self { model: model.clone(), batch, constants_root: scheme.roots()[1].0 })
+        let constants_root = constants_root(&kinds, max_log_size(&kinds), model_log_size(&model.layers, model.quantized()));
+        Ok(Self { model: model.clone(), batch, constants_root })
     }
 }
 
@@ -542,8 +998,20 @@ fn max_log_size(kinds: &[Kind]) -> u32 {
 
 /// The stwo components of `kinds`; their columns follow the order of `kinds` in every tree.
 fn components(kinds: &[Kind], lookups: &Lookups, rand: &Rand, claimed_sums: &[SecureField]) -> Vec<NetComponent> {
+    let ids = kinds.iter().flat_map(|k| k.model_ids()).collect_vec();
+    components_of(kinds, &ids, lookups, rand, claimed_sums)
+}
+
+/// The columns of the committed model of `layers` (tree 0 of a proof), in their order: their ids and the logarithms of their sizes.
+fn model_columns_of(layers: &[Layer], bits: u32, quantized: bool) -> (Vec<String>, Vec<u32>) {
+    layout(&shape_specs(layers, 1, bits, quantized)).iter().flat_map(|k| k.model_ids().into_iter().map(|id| (id, k.log_size()))).unzip()
+}
+
+/// [`components`] for components that read only some of the columns of the committed model (a piece of a certificate):
+/// `model_ids` are all the columns of the tree.
+fn components_of(kinds: &[Kind], model_ids: &[String], lookups: &Lookups, rand: &Rand, claimed_sums: &[SecureField]) -> Vec<NetComponent> {
     // stwo's preprocessed columns (tree 0) are the columns of the committed model
-    let ids = kinds.iter().flat_map(|k| k.model_ids()).map(|id| PreProcessedColumnId { id }).collect_vec();
+    let ids = model_ids.iter().map(|id| PreProcessedColumnId { id: id.clone() }).collect_vec();
     let mut allocator = TraceLocationAllocator::new_with_preprocessed_columns(&ids);
     let starts = crate::air::kind::range_starts(kinds);
     kinds.iter().zip(claimed_sums).zip(starts).map(|((k, &sum), range_start)| NetComponent::new(&mut allocator, NetEval { kind: k.clone(), lookups: lookups.clone(), range_start, rand: rand.clone() }, sum)).collect()
@@ -867,21 +1335,9 @@ fn verify_inner(proof: &Proof, model: &ModelCommitment, batch: usize, input: &[f
     let refs = comps.iter().map(|c| c as &dyn Component).collect_vec();
     // The number of values per queried column must be the number of distinct query positions, which only the transcript gives: replay it on a copy.
     let (pre_positions, positions) = query_positions(&stark, &sizes, config, max_log, channel.clone()).map_err(ProveError::Verification)?;
-    for (tree, columns) in stark.queried_values.iter().enumerate() {
-        let tree_positions = if tree == 0 { &pre_positions } else { &positions };
-        if columns.iter().any(|c| c.len() != tree_positions.len()) {
-            return fail("the proof does not have one queried value per query position");
-        }
-        // The model tree is smaller than the others, so several queries can fall on one of its leaves: the row is then sent once per query, and
-        // the copies must agree (stwo asserts it).
-        let mut first: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        for (idx, &pos) in tree_positions.iter().enumerate() {
-            let seen = *first.entry(pos).or_insert(idx);
-            if seen != idx && columns.iter().any(|c| c[seen] != c[idx]) {
-                return fail("the proof gives two different rows for one query position");
-            }
-        }
-    }
+    // (the model tree is smaller than the others, so several queries can fall on one of its leaves: the row is then sent
+    // once per query, and the copies must agree)
+    check_queried_rows(&stark, &pre_positions, &positions)?;
     // Defense in depth: the structure was checked above, but a panic inside stwo on attacker data must be a rejection, not a crash.
     match catch_unwind(AssertUnwindSafe(|| stwo_verify(&refs, channel, scheme, stark))) {
         Ok(result) => result.map_err(|e| ProveError::Verification(format!("{e:?}"))),

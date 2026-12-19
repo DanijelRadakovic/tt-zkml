@@ -72,6 +72,16 @@ outputs are the same. What is given up: this commitment does not bind the floats
 largest weight of every tensor. The two commitments of a model have different ids, and a proof verifies against the one it was made for only. Weights per
 layer: `2^26` with the float commitment, `2^28` with the quantized one.
 
+**A commitment of the float model, proofs on the quantized weights: the certified commitment.** `tt-zkml commit --certified`
+(`ModelCommitment::new_certified`, `ProverModel::new_certified`) is the quantized commitment with a certificate: a proof, made once, that the committed
+integers are the quantization of the floats of the model. Its id is the id of the float commitment (`ModelCommitment::new(model).id()`), so it names
+the float model: one changed bit of one weight is another id, also when the integers are the same. The proofs are those of `prove --quantized-weights`,
+one per input; the verifier checks the certificate when it builds its key (`VerifyingKey::new`, or `verify`) and refuses the commitment otherwise.
+The certificate is made a piece at a time (a layer, or a chunk of `2^24` weights of a large one), so its memory does not grow with the model: VGG16 on
+ImageNet (138 M parameters) is certified in 620 s with 76 GiB (38 MiB, checked in 32 s), after which an image is proven in 50 s; `docs/audit.md`,
+section 42. For this the float weights of a layer of more than `2^24` weights are committed in chunks: the float commitment of such a model is not
+what it was before 2026-12-19.
+
 **The products are checked at random.** The multiplications of a layer are not written into the proof's trace: every output position shows one random
 combination of its outputs against combinations of the weights that the prover states and the lookups tie to the committed weights (Freivalds' check;
 `lib/tt-zkml/docs/zk-circuits.pdf`, "The products of a layer"; `docs/audit.md`, section 36). The cost of a layer is that of its inputs, outputs and
