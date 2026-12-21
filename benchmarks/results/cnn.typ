@@ -93,6 +93,45 @@
 #let cnn_size = [2.7~MiB to 166.2~MiB]
 #let cnn_commit = [935~ms to 654.8~s]
 #let cnn_verify_key = [25.5~ms to 3.34~s]
+#let table_cnn_accuracy = {
+  show table: set text(size: 7.6pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 3, align: center, fill: luma(235))[], table.cell(colspan: 4, align: center, fill: luma(235))[*Top-1*], table.cell(colspan: 2, align: center, fill: luma(235))[*Top-5*], table.cell(colspan: 1, align: center, fill: luma(235))[], table.cell(colspan: 2, align: center, fill: luma(235))[*Error of the outputs*],
+  [*Model*], [*Test set*], [*Images*], [*Float, as #linebreak() trained*], [*Float*], [*Card*], [*Diffe- #linebreak() rence*], [*Float*], [*Card*], [*The same #linebreak() class*], [*trained #linebreak() weights*], [*generated #linebreak() weights*]),
+  [LeNet-5 (MNIST)], [MNIST], [10,000], [=], [99.30~%], [*99.30~%*], [+0.00], [-], [-], [99.96~%], [1.78~%], [3.12~%],
+  [ResNet-20 (CIFAR-10)], [CIFAR-10], [10,000], [=], [90.33~%], [*90.32~%*], [-0.01], [-], [-], [98.66~%], [4.79~%], [1.14~%],
+  [VGG11 (ImageNet)], [ImageNet validation], [50,000], [=], [69.04~%], [*68.43~%*], [-0.61], [88.63~%], [88.34~%], [92.76~%], [9.50~%], [-],
+  [VGG13 (ImageNet)], [ImageNet validation], [50,000], [=], [69.94~%], [*69.52~%*], [-0.42], [89.26~%], [89.12~%], [94.49~%], [7.11~%], [-],
+  [VGG16 (ImageNet)], [ImageNet validation], [50,000], [=], [71.59~%], [*71.40~%*], [-0.19], [90.39~%], [90.24~%], [94.96~%], [7.37~%], [4.36~%],
+  [VGG19 (ImageNet)], [ImageNet validation], [50,000], [=], [72.39~%], [*72.06~%*], [-0.33], [90.89~%], [90.66~%], [94.91~%], [6.89~%], [4.52~%],
+  [ResNet-18 (ImageNet)], [ImageNet validation], [50,000], [69.76~%], [57.81~%], [*55.12~%*], [-2.69], [80.94~%], [78.81~%], [84.43~%], [18.01~%], [-],
+  [ResNet-34 (ImageNet)], [ImageNet validation], [50,000], [73.30~%], [63.21~%], [*62.10~%*], [-1.11], [84.71~%], [84.17~%], [86.57~%], [18.50~%], [-],
+  [ResNet-50 (ImageNet)], [ImageNet validation], [50,000], [76.15~%], [69.36~%], [*68.76~%*], [-0.59], [89.21~%], [88.82~%], [89.19~%], [18.46~%], [2.46~%],
+  [ResNet-101 (ImageNet)], [ImageNet validation], [50,000], [77.37~%], [71.15~%], [*66.77~%*], [-4.38], [90.34~%], [87.49~%], [82.17~%], [31.76~%], [-],
+  [ResNet-152 (ImageNet)], [ImageNet validation], [50,000], [78.31~%], [72.03~%], [*68.99~%*], [-3.04], [90.72~%], [88.90~%], [85.54~%], [27.87~%], [-],
+  [VGG11 (ImageNet)], [ImageNetV2], [2,000], [=], [56.85~%], [*56.75~%*], [-0.10], [78.40~%], [77.95~%], [91.10~%], [9.74~%], [-],
+  [VGG13 (ImageNet)], [ImageNetV2], [2,000], [=], [57.45~%], [*56.95~%*], [-0.50], [78.50~%], [79.00~%], [93.05~%], [7.28~%], [-],
+  [VGG16 (ImageNet)], [ImageNetV2], [2,000], [=], [59.85~%], [*59.35~%*], [-0.50], [81.60~%], [81.10~%], [93.60~%], [7.54~%], [4.36~%],
+  [VGG19 (ImageNet)], [ImageNetV2], [2,000], [=], [61.30~%], [*61.50~%*], [+0.20], [81.55~%], [81.70~%], [93.10~%], [7.13~%], [4.52~%],
+  [ResNet-18 (ImageNet)], [ImageNetV2], [2,000], [58.60~%], [45.85~%], [*43.70~%*], [-2.15], [68.60~%], [66.90~%], [80.90~%], [18.20~%], [-],
+  [ResNet-34 (ImageNet)], [ImageNetV2], [2,000], [61.80~%], [51.20~%], [*50.50~%*], [-0.70], [74.85~%], [74.35~%], [84.75~%], [18.94~%], [-],
+  [ResNet-50 (ImageNet)], [ImageNetV2], [2,000], [64.10~%], [56.00~%], [*55.35~%*], [-0.65], [78.30~%], [78.90~%], [86.35~%], [18.83~%], [2.46~%],
+  [ResNet-101 (ImageNet)], [ImageNetV2], [2,000], [66.65~%], [58.00~%], [*54.90~%*], [-3.10], [80.80~%], [77.65~%], [79.20~%], [32.43~%], [-],
+  [ResNet-152 (ImageNet)], [ImageNetV2], [2,000], [68.55~%], [61.25~%], [*56.70~%*], [-4.55], [81.85~%], [79.30~%], [79.45~%], [28.13~%], [-],
+  )
+}
+
+#let cnn_accuracy_vgg = [-0.61 to -0.19]
+#let cnn_accuracy_resnet = [-4.38 to -0.59]
+#let cnn_accuracy_pool = [6.2 to 11.9]
+#let cnn_accuracy_same_vgg = [93 to 95 %]
+#let cnn_accuracy_same_resnet = [82 to 89 %]
+#let cnn_accuracy_err_vgg = [7 to 9 %]
+#let cnn_accuracy_err_resnet = [18 to 32 %]
+#let cnn_accuracy_diff = [-4.55 to +0.20]
+#let cnn_accuracy_same = [79.20 to 99.96 %]
+#let cnn_accuracy_models = [20]
 #let table_cnn_peak = {
   show table: set text(size: 7.6pt, hyphenate: false)
   show table: set par(justify: false)

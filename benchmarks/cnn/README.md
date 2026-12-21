@@ -76,6 +76,23 @@ The proof parameters are those of the other suites: blow-up 4, 118 queries, 16 b
    (`Model::last_timing().cores`). The CPU: `cnn/vnni_peak.c` (`gcc -O2 -march=native -fopenmp cnn/vnni_peak.c -o /tmp/vnni_peak
    && /tmp/vnni_peak`; its "shared" kernel with a thread per core; `summarize.py` has the number per processor).
 
+## Accuracy with trained weights
+
+The tables of `run.sh` are of generated weights. For the accuracy the same networks get trained weights and a labelled test set:
+
+```bash
+python3 cnn/trained.py lenet5            # trains on MNIST here (minutes); resnet20: on CIFAR-10 (30 epochs: 1.5 h on 8 cores)
+python3 cnn/trained.py vgg16-imagenet    # torchvision's weights and 2000 images of ImageNetV2 (1.3 GB); vgg19-imagenet
+cnn/accuracy.sh                          # every network that has cnn/trained/<model>/ -> ../results/cnn_accuracy_raw.txt, cnn.md, cnn.typ
+```
+
+`trained.py` builds a network in PyTorch as `cnn.rs` builds it, trains it (or loads torchvision's weights), folds a batch
+normalization into the convolution in front of it, and writes the weights in the layout of the library, the test images as
+bytes, the labels and the outputs of the float network. `tt-zkml-bench cnn-accuracy` runs the test set on the card and counts:
+the images that get the class of their label (card and float), the images on which the two agree, and the error of the outputs.
+`cnn/trained/` is not in the repository (weights and data: gigabytes). Not there: VGG16 on CIFAR-10 (not trained), and ResNet-50
+(its pooling here is not the trained network's).
+
 ## Limits
 
 - One run per network; one image per pass unless `IMAGES` says otherwise.

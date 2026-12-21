@@ -3,6 +3,8 @@
 //     tt-zkml-bench <f32|bf16> <batch> <dims, comma separated> [relu|softmax] [seed]
 //     tt-zkml-bench <f32|bf16> <batch> @<model directory> <data directory>          a trained network, the first test batch
 //     tt-zkml-bench eval <f32|bf16> <batch> <model directory> <data directory> [batches]   its accuracy on the test set
+//     tt-zkml-bench cnn-accuracy <model> <directory> [images]         its accuracy with trained weights on a labelled test set
+//                                                                      (the directory: cnn/trained.py)
 //     tt-zkml-bench cnn <model> [images]                              a network of convolutions, all the way: CPU, card, proof,
 //                                                                      verification (src/cnn.rs, ../cnn/)
 //     tt-zkml-bench resnet50 [side] [images]                          ResNet-50 the same way (default side 224)
@@ -236,6 +238,9 @@ fn vnni(args: &[String]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "cnn-accuracy").unwrap_or(false) {
+        return cnn::accuracy(&args[1..]);
+    }
     if args.first().map(|a| a == "cnn").unwrap_or(false) {
         return cnn::main(&args[1..]);
     }

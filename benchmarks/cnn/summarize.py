@@ -76,6 +76,14 @@ def main():
             r = json.loads(line[7:])
             failed[r["model"]] = r["why"]
             order.append(r["model"])
+    # the accuracy with trained weights (cnn/accuracy.sh), if it was measured: next to the raw file, for the default set only
+    import os
+    acc = []
+    acc_path = os.path.join(os.path.dirname(sys.argv[1]), "cnn_accuracy_raw.txt")
+    if os.path.basename(sys.argv[1]) == "cnn_raw.txt" and os.path.exists(acc_path):
+        acc = [json.loads(l[9:]) for l in open(acc_path, encoding="utf-8") if l.startswith("accuracy ")]
+        # (the small networks, then the networks of ImageNet on its validation set, then the same on ImageNetV2)
+        acc.sort(key=lambda a: 0 if a["classes"] != 1000 else 1 if "validation" in a["dataset"] else 2)
     cores = int(head.get("cores", "16"))
     package = CPU_PACKAGE_W.get(head.get("cpu", ""), 125.0)
     per_core = package / cores
@@ -149,6 +157,31 @@ def main():
               f"{t(r['device_host_ms'])} | {size(r['trace_mib'] * 1024)} | {moved / r['device_ms'] * 100:.0f} % | {(r['device_ms'] - moved) / best:.2f}x | {r['device_ms'] / best:.2f}x |")
         w("")
         w("(The parts are measured inside the library and summed over the loop; a pass has a little more than their sum, the call itself.)")
+    if acc:
+        w("")
+        w("## Accuracy with trained weights, next to the error with generated ones")
+        w("")
+        w("The tables above are of networks with generated weights: their \"error\" says how far the outputs of the card are from the float")
+        w("network's on one image, not whether a class changes. Here the same networks have TRAINED weights and run on a labelled test set")
+        w("(`cnn/trained.py`, `cnn/accuracy.sh`): how many images get the class of their label, on the card and in the float network (the")
+        w("same weights and the same images in PyTorch), on how many images the two give the same class, and how far the outputs are apart.")
+        w("")
+        w("| Model | Weights | Test set | Images | Float, as trained: top-1 | Float: top-1 | Card: top-1 | Difference | Float: top-5 | Card: top-5 | The same class | Outputs: error, trained | error, generated weights |")
+        w("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for a in acc:
+            gen = rows.get(a["model"], {}).get("rel_rms_err")
+            five = a["classes"] > 10
+            f5 = f"{a['float_top5'] * 100:.2f} %" if five else "-"
+            c5 = f"{a['card_top5'] * 100:.2f} %" if five else "-"
+            g = f"{gen * 100:.2f} %" if gen is not None else "-"
+            o = f"{a['float_top1_original'] * 100:.2f} %" if a.get("float_top1_original") is not None else "the same"
+            w(f"| {a['title']} | {a['trained']} | {a['dataset']} | {count(a['images'])} | {o} | {a['float_top1'] * 100:.2f} % | {a['card_top1'] * 100:.2f} % | "
+              f"{(a['card_top1'] - a['float_top1']) * 100:+.2f} | {f5} | {c5} | {a['same_class'] * 100:.2f} % | {a['rel_rms_err'] * 100:.2f} % | {g} |")
+        w("")
+        w("Float, as trained: a ResNet of torchvision has a 3 x 3 max pooling with the stride 2 behind its first convolution, the network here")
+        w("a 2 x 2 max pooling; that column is the float network with its own pooling, \"Float\" the float network with the pooling of the card.")
+        w("Difference: in percentage points, the card less the float network. The last two columns are the relative RMS error of the outputs")
+        w("against the float network: over the test set with the trained weights, and on one image with the generated ones (the tables above).")
     used = [m for m in order if m in rows and rows[m].get("device_cores")]
     cpu_peak = CPU_PEAK_MACS.get(head.get("cpu", ""))
     if used and cpu_peak:
@@ -213,10 +246,10 @@ def main():
             w(f"- {m}: {why}")
     print("\n".join(out))
     if len(sys.argv) > 2:
-        typst(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "cnn", sys.argv[1], head, [rows[m] for m in order if m in rows], power, cores, package, cpu_w)
+        typst(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "cnn", sys.argv[1], head, [rows[m] for m in order if m in rows], power, cores, package, cpu_w, acc)
 
 
-def typst(path, prefix, raw, head, rs, power, cores, package, cpu_w):
+def typst(path, prefix, raw, head, rs, power, cores, package, cpu_w, acc=()):
     """The tables and the numbers of the section of benchmarks.typ."""
     def ty(v):
         return v.replace(" us", "~µs").replace(" ms", "~ms").replace(" s", "~s").replace(" %", "~%").replace(" W", "~W").replace(" MiB", "~MiB").replace(" GiB", "~GiB").replace(" KiB", "~KiB").replace(" mJ", "~mJ").replace(" kJ", "~kJ").replace(" J", "~J")
@@ -305,6 +338,35 @@ def typst(path, prefix, raw, head, rs, power, cores, package, cpu_w):
         L.append(f'#let {prefix}_size = [{ty(size(min(r["proof_kib"] for r in rs)))} to {ty(size(max(r["proof_kib"] for r in rs)))}]')
         L.append(f'#let {prefix}_commit = [{ty(rngt(lambda r: r["commit_ms"]))}]')
         L.append(f'#let {prefix}_verify_key = [{ty(rngt(lambda r: r["verify_key_ms"]))}]')
+    if acc:
+        by = {r["model"]: r for r in rs}
+        lines = []
+        for a in acc:
+            gen = by.get(a["model"], {}).get("rel_rms_err")
+            name = a["title"].replace(", 28 x 28", "").replace(", 32 x 32", "").replace(", 224 x 224", "")
+            lines.append([name, a["dataset"].replace(" (matched frequency)", "").replace(" test set", "").replace(" validation set (ILSVRC 2012)", " validation"), count(a["images"]), (f"{a['float_top1_original'] * 100:.2f} %" if a.get("float_top1_original") is not None else "="), f"{a['float_top1'] * 100:.2f} %", f"*{a['card_top1'] * 100:.2f} %*",
+                          f"{(a['card_top1'] - a['float_top1']) * 100:+.2f}", (f"{a['float_top5'] * 100:.2f} %" if a["classes"] > 10 else "-"), (f"{a['card_top5'] * 100:.2f} %" if a["classes"] > 10 else "-"),
+                          f"{a['same_class'] * 100:.2f} %", f"{a['rel_rms_err'] * 100:.2f} %", (f"{gen * 100:.2f} %" if gen is not None else "-")])
+        L += table(f"table_{prefix}_accuracy", "1fr, " + ", ".join(["auto"] * 11),
+                   [("", 3), ("Top-1", 4), ("Top-5", 2), ("", 1), ("Error of the outputs", 2)],
+                   ["Model", "Test set", "Images", "Float, as #linebreak() trained", "Float", "Card", "Diffe- #linebreak() rence", "Float", "Card", "The same #linebreak() class", "trained #linebreak() weights", "generated #linebreak() weights"], lines)
+        # (the numbers of the text: on the validation set of ImageNet if it was run, on ImageNetV2 otherwise)
+        main = [a for a in acc if "validation" in a["dataset"]] or [a for a in acc if a["classes"] == 1000]
+        vgg = [a for a in main if a["model"].startswith("vgg")]
+        res = [a for a in main if a["model"].startswith("resnet")]
+        d = lambda a: (a["card_top1"] - a["float_top1"]) * 100
+        if vgg and res:
+            L.append(f'#let {prefix}_accuracy_vgg = [{min(map(d, vgg)):+.2f} to {max(map(d, vgg)):+.2f}]')
+            L.append(f'#let {prefix}_accuracy_resnet = [{min(map(d, res)):+.2f} to {max(map(d, res)):+.2f}]')
+            L.append(f'#let {prefix}_accuracy_pool = [{min((a["float_top1_original"] - a["float_top1"]) * 100 for a in res):.1f} to {max((a["float_top1_original"] - a["float_top1"]) * 100 for a in res):.1f}]')
+            L.append(f'#let {prefix}_accuracy_same_vgg = [{min(a["same_class"] for a in vgg) * 100:.0f} to {max(a["same_class"] for a in vgg) * 100:.0f} %]')
+            L.append(f'#let {prefix}_accuracy_same_resnet = [{min(a["same_class"] for a in res) * 100:.0f} to {max(a["same_class"] for a in res) * 100:.0f} %]')
+            L.append(f'#let {prefix}_accuracy_err_vgg = [{min(a["rel_rms_err"] for a in vgg) * 100:.0f} to {max(a["rel_rms_err"] for a in vgg) * 100:.0f} %]')
+            L.append(f'#let {prefix}_accuracy_err_resnet = [{min(a["rel_rms_err"] for a in res) * 100:.0f} to {max(a["rel_rms_err"] for a in res) * 100:.0f} %]')
+        diff = [(a["card_top1"] - a["float_top1"]) * 100 for a in acc]
+        L.append(f'#let {prefix}_accuracy_diff = [{min(diff):+.2f} to {max(diff):+.2f}]')
+        L.append(f'#let {prefix}_accuracy_same = [{min(a["same_class"] for a in acc) * 100:.2f} to {max(a["same_class"] for a in acc) * 100:.2f} %]')
+        L.append(f'#let {prefix}_accuracy_models = [{len(acc)}]')
     cpu_peak = CPU_PEAK_MACS.get(head.get("cpu", ""))
     used = [r for r in rs if r.get("device_cores")]
     if used and cpu_peak:

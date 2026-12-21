@@ -477,6 +477,33 @@ The names are the numbers of parameters.
 #v(2pt)
 The power and the energy of the CPU are those of its faster run. Card over CPU below 1: the card is faster, or needs less energy.
 
+== Accuracy with trained weights, next to the error with generated ones <accuracy>
+
+The networks of the tables of this section have generated weights. Their "error" says how far the outputs of the card are from the float network's on one image; it does not say whether a class changes. For that the networks were given *trained* weights and run on a labelled test set, on the card and as a float network (the same weights and the same images, in PyTorch):
+
+#tbl((auto, 1fr),
+  [*LeNet-5*], [Trained here on MNIST (8 epochs); the 10,000 images of its test set.],
+  [*ResNet-20*], [Trained here on CIFAR-10 (30 epochs, with batch normalization, which is folded into the convolutions for the card); the 10,000 images of its test set.],
+  [*VGG11 to VGG19*], [The weights of torchvision (`IMAGENET1K_V1`), which has exactly these layers.],
+  [*ResNet-18 to ResNet-152*], [The weights of torchvision (`IMAGENET1K_V1`; the batch normalizations folded). *Not the network that was trained:* torchvision's ResNet has a 3 #sym.times 3 max pooling with the stride 2 behind its first convolution, the card a 2 #sym.times 2 max pooling. "Float, as trained" is the float network with its own pooling, "Float" the float network with the pooling of the card: the change costs #cnn_accuracy_pool points before anything is quantized. The card is compared with the second.],
+  [*The test sets of ImageNet*], [Two. The validation set of ImageNet itself (ILSVRC 2012; the Hugging Face dataset `ILSVRC/imagenet-1k`, which needs an account): all its 50,000 images. And ImageNetV2 (Recht et al., 2019: 10,000 new images of the same 1000 classes, public): 2000 of them, two of every class. A network is about 10 points less accurate on ImageNetV2, whatever the network.],
+  [*Not here*], [VGG16 on CIFAR-10: it was not trained (hours on the CPU of this machine).],
+  [*How*], [`cnn/trained.py` builds a network as `tt-zkml-bench` builds it, trains it or takes the weights, and writes them with the test images and the outputs of the float network; `tt-zkml-bench cnn-accuracy` (`cnn/accuracy.sh`) runs the test set on the card. The first batch is also run on the CPU: the integers are the card's. Run on 2026-12-20, on another host than the tables above (the accuracy does not depend on it).],
+)
+
+#table_cnn_accuracy
+
+#v(2pt)
+Difference: in percentage points, the card less the float network ("Float"). "The same class": on how many images the card and the float network give the same class. The last two columns are the relative RMS error of the outputs against the float network: over the test set with the trained weights, and on one image with the generated ones (the table above; "-": not measured).
+
+- *LeNet-5 and ResNet-20 keep the accuracy of the float network, and the VGG networks nearly:* #cnn_accuracy_vgg points for the four VGG networks on the validation set of ImageNet. On 50,000 images the standard error of a difference is about 0.1 points, so these small losses are real: 0.6 points for VGG11, 0.2 to 0.4 for the others. VGG16: 71.40 % on the card, 71.59 % in floats.
+- *The ResNets of ImageNet lose more:* #cnn_accuracy_resnet points: 2.7 for ResNet-18, 1.1 for ResNet-34, 0.6 for ResNet-50, 4.4 for ResNet-101 and 3.0 for ResNet-152. Their outputs are #cnn_accuracy_err_resnet away from the float network's (the VGG networks: #cnn_accuracy_err_vgg), and the card and the float network give the same class on #cnn_accuracy_same_resnet of the images (VGG: #cnn_accuracy_same_vgg). Activations of 7 bits are not enough for the deep ones; why (the folded batch normalizations, the skip connections, the depth) was not examined.
+- *And they are not the trained networks:* with the pooling of the card a ResNet is #cnn_accuracy_pool points below itself in floats (ResNet-50: 69.4 against 76.2 %). A fair number for a ResNet of ImageNet needs its 3 #sym.times 3 pooling on the card and in the proof.
+- *The float networks are the published ones:* 71.59 % for VGG16 and 76.15 % for ResNet-50 as trained, against the 71.59 and 76.13 % of torchvision.
+- *The two test sets say the same:* on ImageNetV2 every network is about 10 points lower, and the differences between the card and the float network are of the same size (on its 2000 images half a point is 10 images).
+- *Classes change more often than the accuracy:* on 5 to 7 % of the images for the VGG networks, in both directions.
+- *The error with generated weights does not predict the one with trained weights.* 2.5 % for ResNet-50 with generated weights, 18 % with trained ones; 4.4 against 7.4 % for VGG16; 3.1 against 1.8 % for LeNet-5. The numbers with generated weights are of one image: they say that the card computes the network, and nothing about a trained one.
+
 == What a pass of the card is made of: are the transfers worth it?
 
 The CPU has its result in the memory of the host when it has computed it. The card is sent the input and asked for the trace: the accumulators of every layer are read from its memory and copied out of its tiles into the trace. The table has the parts of a pass of the card (measured inside the library, summed over the loop), and the card against the CPU without the two transfers and with them.

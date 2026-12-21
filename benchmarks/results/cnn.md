@@ -50,6 +50,41 @@ The last columns: the pass of the card without its two transfers against the CPU
 
 (The parts are measured inside the library and summed over the loop; a pass has a little more than their sum, the call itself.)
 
+## Accuracy with trained weights, next to the error with generated ones
+
+The tables above are of networks with generated weights: their "error" says how far the outputs of the card are from the float
+network's on one image, not whether a class changes. Here the same networks have TRAINED weights and run on a labelled test set
+(`cnn/trained.py`, `cnn/accuracy.sh`): how many images get the class of their label, on the card and in the float network (the
+same weights and the same images in PyTorch), on how many images the two give the same class, and how far the outputs are apart.
+
+| Model | Weights | Test set | Images | Float, as trained: top-1 | Float: top-1 | Card: top-1 | Difference | Float: top-5 | Card: top-5 | The same class | Outputs: error, trained | error, generated weights |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LeNet-5 (MNIST, 28 x 28) | here, 8 epochs | MNIST test set | 10,000 | the same | 99.30 % | 99.30 % | +0.00 | - | - | 99.96 % | 1.78 % | 3.12 % |
+| ResNet-20 (CIFAR-10, 32 x 32) | here, 30 epochs | CIFAR-10 test set | 10,000 | the same | 90.33 % | 90.32 % | -0.01 | - | - | 98.66 % | 4.79 % | 1.14 % |
+| VGG11 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | the same | 69.04 % | 68.43 % | -0.61 | 88.63 % | 88.34 % | 92.76 % | 9.50 % | - |
+| VGG13 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | the same | 69.94 % | 69.52 % | -0.42 | 89.26 % | 89.12 % | 94.49 % | 7.11 % | - |
+| VGG16 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | the same | 71.59 % | 71.40 % | -0.19 | 90.39 % | 90.24 % | 94.96 % | 7.37 % | 4.36 % |
+| VGG19 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | the same | 72.39 % | 72.06 % | -0.33 | 90.89 % | 90.66 % | 94.91 % | 6.89 % | 4.52 % |
+| ResNet-18 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | 69.76 % | 57.81 % | 55.12 % | -2.69 | 80.94 % | 78.81 % | 84.43 % | 18.01 % | - |
+| ResNet-34 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | 73.30 % | 63.21 % | 62.10 % | -1.11 | 84.71 % | 84.17 % | 86.57 % | 18.50 % | - |
+| ResNet-50 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | 76.15 % | 69.36 % | 68.76 % | -0.59 | 89.21 % | 88.82 % | 89.19 % | 18.46 % | 2.46 % |
+| ResNet-101 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | 77.37 % | 71.15 % | 66.77 % | -4.38 | 90.34 % | 87.49 % | 82.17 % | 31.76 % | - |
+| ResNet-152 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNet validation set (ILSVRC 2012) | 50,000 | 78.31 % | 72.03 % | 68.99 % | -3.04 | 90.72 % | 88.90 % | 85.54 % | 27.87 % | - |
+| VGG11 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | the same | 56.85 % | 56.75 % | -0.10 | 78.40 % | 77.95 % | 91.10 % | 9.74 % | - |
+| VGG13 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | the same | 57.45 % | 56.95 % | -0.50 | 78.50 % | 79.00 % | 93.05 % | 7.28 % | - |
+| VGG16 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | the same | 59.85 % | 59.35 % | -0.50 | 81.60 % | 81.10 % | 93.60 % | 7.54 % | 4.36 % |
+| VGG19 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | the same | 61.30 % | 61.50 % | +0.20 | 81.55 % | 81.70 % | 93.10 % | 7.13 % | 4.52 % |
+| ResNet-18 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | 58.60 % | 45.85 % | 43.70 % | -2.15 | 68.60 % | 66.90 % | 80.90 % | 18.20 % | - |
+| ResNet-34 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | 61.80 % | 51.20 % | 50.50 % | -0.70 | 74.85 % | 74.35 % | 84.75 % | 18.94 % | - |
+| ResNet-50 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | 64.10 % | 56.00 % | 55.35 % | -0.65 | 78.30 % | 78.90 % | 86.35 % | 18.83 % | 2.46 % |
+| ResNet-101 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | 66.65 % | 58.00 % | 54.90 % | -3.10 | 80.80 % | 77.65 % | 79.20 % | 32.43 % | - |
+| ResNet-152 (ImageNet, 224 x 224) | torchvision IMAGENET1K_V1 | ImageNetV2 (matched frequency) | 2,000 | 68.55 % | 61.25 % | 56.70 % | -4.55 | 81.85 % | 79.30 % | 79.45 % | 28.13 % | - |
+
+Float, as trained: a ResNet of torchvision has a 3 x 3 max pooling with the stride 2 behind its first convolution, the network here
+a 2 x 2 max pooling; that column is the float network with its own pooling, "Float" the float network with the pooling of the card.
+Difference: in percentage points, the card less the float network. The last two columns are the relative RMS error of the outputs
+against the float network: over the test set with the trained weights, and on one image with the generated ones (the tables above).
+
 ## How much of the machines a forward pass uses
 
 Multiply-adds per second (one multiply-add is two operations), achieved against what the hardware can do. The peak of the card:

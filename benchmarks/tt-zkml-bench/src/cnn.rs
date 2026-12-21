@@ -140,8 +140,53 @@ fn resnet18() -> ModelFile {
     with_parameters(layers, 3077)
 }
 
+/// A ResNet for 224 x 224 images (ImageNet) as torchvision has it, but for the pooling behind the first convolution (the
+/// library's 2 x 2 max pooling, not 3 x 3 with the stride 2): a 7 x 7 convolution with the stride 2, four groups of blocks of
+/// 64, 128, 256 and 512 channels, an average over the 7 x 7 map and 1000 classes. `bottleneck`: blocks of three convolutions
+/// (1 x 1, 3 x 3 with the stride of the group, 1 x 1 to four times the channels), with a projection in the first block of every
+/// group; otherwise basic blocks of two 3 x 3 convolutions, with a projection where a group halves the map.
+fn resnet_imagenet(blocks: [u32; 4], bottleneck: bool, seed: u64) -> ModelFile {
+    use Activation::{None, Relu};
+    let mut layers = vec![conv(224, 3, 7, 2, 3, 64, Relu), Layer::max_pool2d(112, 112, 64)];
+    let (mut s, mut c) = (56u32, 64u32);
+    for (group, (&count, w)) in blocks.iter().zip([64u32, 128, 256, 512]).enumerate() {
+        for b in 0..count {
+            let stride = if b == 0 && group > 0 { 2 } else { 1 };
+            let x = layers.len() as i32 - 1;
+            let out = if bottleneck { 4 * w } else { w };
+            let project = b == 0 && (bottleneck || group > 0);
+            let skip = if project {
+                layers.push(conv(s, c, 1, stride, 0, out, None)); // the shortcut
+                x + 1
+            } else {
+                x
+            };
+            let first = if bottleneck { conv(s, c, 1, 1, 0, w, Relu) } else { conv(s, c, 3, stride, 1, w, Relu) };
+            layers.push(if project { first.with_input(x) } else { first });
+            if bottleneck {
+                layers.push(conv(s, w, 3, stride, 1, w, Relu));
+                s /= stride;
+                layers.push(conv(s, w, 1, 1, 0, out, Relu).with_skip(skip));
+            } else {
+                s /= stride;
+                layers.push(conv(s, w, 3, 1, 1, w, Relu).with_skip(skip));
+            }
+            c = out;
+        }
+    }
+    layers.push(global_average(s, c));
+    layers.push(Layer::flat(1, 1, c, 1000, None).with_bias());
+    with_parameters(layers, seed)
+}
+
 fn model_of(name: &str) -> Option<(ModelFile, &'static str)> {
     Some(match name {
+        "vgg11-imagenet" => (vgg(&[64, 0, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], 224, 4096, 1000, 8077), "VGG11 (ImageNet, 224 x 224)"),
+        "vgg13-imagenet" => (vgg(&[64, 64, 0, 128, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], 224, 4096, 1000, 9077), "VGG13 (ImageNet, 224 x 224)"),
+        "resnet18-imagenet" => (resnet_imagenet([2, 2, 2, 2], false, 10077), "ResNet-18 (ImageNet, 224 x 224)"),
+        "resnet34-imagenet" => (resnet_imagenet([3, 4, 6, 3], false, 11077), "ResNet-34 (ImageNet, 224 x 224)"),
+        "resnet101-imagenet" => (resnet_imagenet([3, 4, 23, 3], true, 12077), "ResNet-101 (ImageNet, 224 x 224)"),
+        "resnet152-imagenet" => (resnet_imagenet([3, 8, 36, 3], true, 13077), "ResNet-152 (ImageNet, 224 x 224)"),
         "vgg11-cifar" => (vgg_cifar(&[64, 0, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], 4077), "VGG11 (CIFAR-10, 32 x 32)"),
         "vgg13-cifar" => (vgg_cifar(&[64, 64, 0, 128, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], 5077), "VGG13 (CIFAR-10, 32 x 32)"),
         "vgg19-cifar" => (vgg_cifar(&[64, 64, 0, 128, 128, 0, 256, 256, 256, 256, 0, 512, 512, 512, 512, 0, 512, 512, 512, 512, 0], 6077), "VGG19 (CIFAR-10, 32 x 32)"),
@@ -413,4 +458,108 @@ pub fn main(args: &[String]) {
     }
     let fields: Vec<String> = f.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
     println!("bench {{\"model\":\"{}\",\"title\":\"{title}\",{}}}", args[0], fields.join(","));
+}
+
+/// `tt-zkml-bench cnn-accuracy <model> <directory of cnn/trained.py> [images]`: the network with TRAINED weights on a labelled
+/// test set, on the card: how many images it classifies as their label says, next to the float network (whose outputs
+/// trained.py wrote), and how far its outputs are from the float network's. BATCH: the images of a forward pass.
+pub fn accuracy(args: &[String]) {
+    let (Some((mut model, title)), Some(dir)) = (args.first().and_then(|a| model_of(a)), args.get(1).map(std::path::PathBuf::from)) else {
+        eprintln!("usage: tt-zkml-bench cnn-accuracy <model> <directory written by cnn/trained.py> [images]");
+        std::process::exit(2);
+    };
+    let meta = std::fs::read_to_string(dir.join("meta.txt")).expect("meta.txt");
+    let field = |k: &str| meta.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix(' '))).unwrap_or_else(|| panic!("meta.txt: no {k}")).to_string();
+    let number = |k: &str| field(k).parse::<f64>().unwrap();
+    let floats = |k: &str| field(k).split_whitespace().map(|v| v.parse::<f32>().unwrap()).collect::<Vec<_>>();
+    let (h, w, c, classes) = (number("height") as usize, number("width") as usize, number("channels") as usize, number("classes") as usize);
+    let (mean, std) = (floats("mean"), floats("std"));
+    let total = (number("images") as usize).min(args.get(2).map_or(usize::MAX, |a| a.parse().expect("images")));
+    let per = h * w * c;
+    assert_eq!(per, model.layers[0].input_per_image(), "the test images are not the input of the model");
+    // the trained parameters, in the place of the generated ones (a layer without a file keeps its own: an average)
+    let f32s = |name: String| std::fs::read(dir.join(name)).ok().map(|b| b.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])).collect::<Vec<f32>>());
+    let mut loaded = 0;
+    for l in 0..model.layers.len() {
+        if let Some(wt) = f32s(format!("w{l}.f32")) {
+            assert_eq!(wt.len(), model.weights[l].len(), "w{l}.f32 is not the weights of layer {l}");
+            model.weights[l] = wt;
+            let b = f32s(format!("b{l}.f32")).expect("a bias with every weight file");
+            assert_eq!(b.len(), model.biases[l].len(), "b{l}.f32 is not the bias of layer {l}");
+            model.biases[l] = b;
+            loaded += 1;
+        }
+    }
+    assert_eq!(loaded, model.layers.iter().filter(|l| l.bias).count(), "a weight file for every layer with a bias");
+    let bytes = std::fs::read(dir.join("test.u8")).expect("test.u8");
+    let labels: Vec<usize> = std::fs::read(dir.join("labels.u16")).expect("labels.u16").chunks_exact(2).map(|v| u16::from_le_bytes([v[0], v[1]]) as usize).collect();
+    let logits = f32s("logits.f32".into()).expect("logits.f32");
+    // (a network whose trained original has another layer than the one here: the accuracy of the original in floats)
+    let original = meta.lines().find_map(|l| l.strip_prefix("float_top1_original ")).map_or("null".to_string(), |v| v.to_string());
+    let input = |from: usize, n: usize| -> Vec<f32> { bytes[from * per..(from + n) * per].iter().enumerate().map(|(i, &v)| (v as f32 / 255.0 - mean[i % c]) / std[i % c]).collect() };
+    let batch: usize = std::env::var("BATCH").ok().map_or(if per > 100_000 { 4 } else { 32 }, |b| b.parse().expect("BATCH"));
+    eprintln!("{title}: trained weights, {total} images of the {}", field("dataset"));
+
+    tt_zkml::device::check_abi().unwrap();
+    let dev = Device::open(0).unwrap();
+    let mut on_device = Model::new(&dev, &model.layers, model.dtype).unwrap();
+    on_device.load_parameters_with(&model.weights, &model.biases).unwrap();
+    // the first batch on the CPU too: the trained network gives the same integers on both
+    let first = batch.min(total);
+    let x = input(0, first);
+    let cpu = CpuVgg::load(&model).forward(first, &x, &rayon::ThreadPoolBuilder::new().build().unwrap());
+    let trace = on_device.forward(&x, first as u32).unwrap();
+    let same = trace.layers.iter().zip(&cpu.acc).all(|(lt, a)| &lt.acc_values() == a) && trace.output_values() == cpu.out;
+
+    let top = |v: &[f32], k: usize| -> Vec<usize> {
+        let mut order: Vec<usize> = (0..v.len()).collect();
+        order.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap().then(a.cmp(&b)));
+        order.truncate(k);
+        order
+    };
+    let (mut done, mut right1, mut right5, mut float1, mut float5, mut agree, mut refused) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut num, mut den, mut ms_sum) = (0f64, 0f64, 0f64);
+    let mut why = String::new();
+    let mut at = 0;
+    while at < total {
+        let n = batch.min(total - at);
+        let x = input(at, n);
+        let t = Instant::now();
+        match on_device.forward(&x, n as u32) {
+            Ok(trace) => {
+                ms_sum += ms(t);
+                let out = trace.dequantized_output();
+                for i in 0..n {
+                    let (got, want, label) = (&out[i * classes..(i + 1) * classes], &logits[(at + i) * classes..(at + i + 1) * classes], labels[at + i]);
+                    let (g, f) = (top(got, 5.min(classes)), top(want, 5.min(classes)));
+                    right1 += (g[0] == label) as usize;
+                    right5 += g.contains(&label) as usize;
+                    float1 += (f[0] == label) as usize;
+                    float5 += f.contains(&label) as usize;
+                    agree += (g[0] == f[0]) as usize;
+                    for (a, b) in got.iter().zip(want) {
+                        num += ((a - b) as f64).powi(2);
+                        den += (*b as f64).powi(2);
+                    }
+                }
+                done += n;
+            }
+            Err(e) => {
+                refused += n;
+                why = e.message.lines().find(|l| l.contains("forward")).or(e.message.lines().next()).unwrap_or("").chars().take(160).collect();
+            }
+        }
+        at += n;
+    }
+    if refused > 0 {
+        eprintln!("{refused} images in batches the device refused: {why}");
+    }
+    let pct = |v: usize| v as f64 / done.max(1) as f64;
+    eprintln!("card: top-1 {:.2} %, float {:.2} %; the same class as the float network on {:.2} %; outputs {:.2} % away", pct(right1) * 100.0, pct(float1) * 100.0, pct(agree) * 100.0, (num / den).sqrt() * 100.0);
+    println!(
+        "accuracy {{\"model\":\"{}\",\"title\":\"{title}\",\"dataset\":\"{}\",\"trained\":\"{}\",\"images\":{done},\"refused\":{refused},\"batch\":{batch},\"classes\":{classes},\"card_top1\":{},\"card_top5\":{},\"float_top1\":{},\"float_top5\":{},\"same_class\":{},\"rel_rms_err\":{},\"ms_per_image\":{},\"same_integers\":{},\"float_top1_original\":{original}}}",
+        args[0], field("dataset"), field("trained"), pct(right1), pct(right5), pct(float1), pct(float5), pct(agree), (num / den).sqrt(), ms_sum / done.max(1) as f64, same as u32
+    );
+    drop(on_device);
+    drop(dev);
 }
