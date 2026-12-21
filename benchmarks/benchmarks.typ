@@ -39,7 +39,7 @@ This document is the result of running both on the same networks. Every number i
   - with a *softmax* as the last layer (@softmax) the times and the memory are the same story, but tt-zkml's precision falls off with the number of classes: its probabilities are 8-bit integers in steps of 1/128, which is too coarse for hundreds of classes of similar probability;
   - on *trained* networks (MNIST, @mnist) tt-zkml keeps the accuracy of the float network up to 32 layers (within 0.06 points) and nearly to 128 (0.4 points), and loses it at 512 and 1000 layers; LuminAIR stays within 0.01 points wherever it could be run;
   - on the networks of two *published benchmarks*, which have a bias on every layer: the three dense MNIST networks of ZKML-Benchmark (@zkb) are proven for 32 images in 0.11 to 0.48 s with the class of 0.3 to 0.9 % of the images changed (0.07 to 0.6 % with 10-bit activations); of the 26 MLPs of Modulus Labs' "The Cost of Intelligence" (@modulus) tt-zkml proves 21 on this machine (24 with 10-bit activations: every network the device runs, up to 500 layers and 11 million parameters), 6 to 13 times faster than LuminAIR for the same 32 inputs, but it has no batch below 32 and has to pad the widths, so for a _single_ input of the larger networks a LuminAIR proof is finished sooner, and LuminAIR proves all 26 that way.
-  - against *ordinary float execution* with tt-metal on the same card (@float): tt-zkml's forward pass alone takes #fvz_execute.min to #fvz_execute.max of the float one (median #fvz_execute.median); with the proof, #fvz_total.min to #fvz_total.max (median #fvz_total.median).
+  - against *ordinary float execution* with tt-metal on the same card (@float): tt-zkml's forward pass alone takes #fvz_execute.min to #fvz_execute.max of the float one run as one command (median #fvz_execute.median; the float network started layer by layer from the host is #fvz_trace.median slower than that); with the proof, #fvz_total.min to #fvz_total.max (median #fvz_total.median).
   - *networks of convolutions* (@cnn, on another machine): VGG16, VGG19 and ResNet-50 at the size of ImageNet run on the card #cnn_faster times faster than the same quantized network on the CPU with AVX-512 VNNI (the transfers between the host and the card included), and their executions are proven in under a minute.
 ]
 
@@ -367,14 +367,15 @@ The comparisons above are between two provers. This one asks what a proof costs 
 
 #tbl((auto, 1fr),
   [*The networks*], [The sweep of @setup (with and without a softmax), the trained MNIST networks of @mnist and @zkb, and the two suites of @modulus. A batch of 32, or 64 and 128 where the name says so.],
-  [*tt-metal*], [`ttnn.linear` in bfloat16 with the weights on the device, ReLU on every layer but the last, a softmax at the end where the network has one; driven from Python, one operation per layer. The widths are the network's own.],
+  [*tt-metal*], [`ttnn.linear` in bfloat16 with the weights on the device, ReLU on every layer but the last, a softmax at the end where the network has one. The widths are the network's own. Run two ways. *Layer by layer:* an operation per layer, each started from Python, so the host and the device talk for every layer. *One command:* the same operations recorded once as a trace of tt-metal (`begin_trace_capture`) and replayed by one command (`execute_trace`): the device runs the layers one after the other without the host, as tt-zkml runs its network as one program. The outputs of the two are the same, bit for bit. *The ratios are against the second:* it is the fair one, and the first is what the calls of a layer-by-layer program cost. (A trace is still a program per layer, started by the device's dispatcher; it is not one kernel for the whole network.)],
+  [*The machine*], [#fvz_machine; the networks were run again here on 2026-12-21 for the second way of tt-metal, so the times of this section are not those of the sections with LuminAIR.],
   [*tt-zkml*], [f32 input and 7-bit activations (10 for the two Modulus networks that do not run with 7), the widths padded as in @modulus: the forward pass with its execution trace, then the proof on the CPU.],
   [*Time*], [One forward pass from the floats on the host to the result on the host (the mean of a loop of 6 seconds, after the kernels are compiled). "Execute + prove" adds the time of the proof. Verification is the verifier's work and is not counted.],
   [*Error*], [Relative RMS error of the outputs against the network in 64-bit floats, on the batch. The difference is in percentage points; negative means that tt-zkml is closer.],
-  [*Power*], [In watts: what the chip and the CPU draw together while the work is done. The chip: read from the sensors of the cards while the forward pass runs in a loop, and while the CPU proves (#fvz_chip_w, the same whether a network runs or not once the device is open). The CPU: its busy cores at 11 W each, at most 88 W. For tt-zkml it is the mean over the forward pass and the proof.],
+  [*Power*], [In watts: what the chip and the CPU draw together while the work is done. The chip: read from the sensors of the cards while the forward pass runs in a loop, and while the CPU proves (#fvz_chip_w, the same whether a network runs or not once the device is open). The CPU: its busy cores at #fvz_cpu_watt. For tt-zkml it is the mean over the forward pass and the proof.],
 )
 
-#warn[*The power of the CPU is an estimate, not a measurement.* The container exposes no energy counter of the processor, so the number of busy cores (CPU time over elapsed time) is multiplied by 11 W, up to the 88 W package limit of the Ryzen 7 9700X. The power of the chip is measured. The energy of a batch is the power times the time, so it differs between the two by about the ratio of the times times the ratio of the powers.]
+#warn[*The power of the CPU is an estimate, not a measurement.* The container exposes no energy counter of the processor, so the number of busy cores (CPU time over elapsed time) is multiplied by the package limit of the processor over its cores (#fvz_cpu_watt on this machine). The power of the chip is measured. The energy of a batch is the power times the time, so it differs between the two by about the ratio of the times times the ratio of the powers.]
 
 == The sweep
 #table_fvz_sweep
@@ -387,6 +388,14 @@ The comparisons above are between two provers. This one asks what a proof costs 
 
 == The dense MNIST networks of ZKML-Benchmark
 #table_fvz_zkml_benchmark
+
+== The trained networks, step by step: time, precision, power
+
+The power of tt-zkml in the tables above is one number, the mean over its forward pass and its proof. Here the three things that are done are apart, for the trained networks (a batch of 32): the float execution on the card, tt-zkml's execution on the card, and the proof on the CPU.
+#table_fvz_trained_steps
+
+#v(2pt)
+The power is the chip and the host's CPU together while the step runs: the chip #fvz_chip_w (measured; it is the same whether it runs a float network, a network of tt-zkml, or nothing while the CPU proves), the CPU its busy cores at #fvz_cpu_watt (an estimate). The float execution draws #fvz_steps_w.float, tt-zkml's execution #fvz_steps_w.zk (the host is busy on one to three cores in both), the proof #fvz_steps_w.proof (most of the cores), for thousands of times longer. The error is against the network in 64-bit floats; at 512 and 1000 layers both have lost it.
 
 #pagebreak(weak: true)
 == Modulus, parameter count suite
@@ -403,8 +412,9 @@ The names are the numbers of parameters.
 
 #good[
   On the #fvz_networks networks that run with both:
-  - *Execution alone costs about the same.* tt-zkml's forward pass, with the trace a proof needs, takes #fvz_execute.min to #fvz_execute.max of tt-metal's time (median #fvz_execute.median): less on deep narrow networks, which tt-zkml runs as one program where tt-metal dispatches an operation per layer, and about twice as long on the widest ones.
-  - *The proof is the cost.* A float forward pass takes 50 µs to 20 ms and a proof 40 ms to 141 s: execution and proof together are #fvz_total.min to #fvz_total.max of the float execution (median #fvz_total.median). The ratio grows with the number of parameters, and stays near 7,000 to 8,000 over the depth suite, where both times grow with the depth.
+  - *Run as one command, the float network is faster than tt-zkml on every network.* tt-zkml's forward pass, with the trace a proof needs, takes #fvz_execute.min to #fvz_execute.max of tt-metal's time (median #fvz_execute.median): 1.2 to 2 times on the sweep and the trained MNIST networks, 2 to 6 times on the Modulus suites, the most on the deepest (500 layers: 22 ms against 3.7 ms).
+  - *What the calls per layer cost.* tt-metal layer by layer takes #fvz_trace.min to #fvz_trace.max of its own time as one command (median #fvz_trace.median), #fvz_trace.deepest for #fvz_trace.deepest_layers layers. Against that way of running it, which the first version of this section had, tt-zkml is the faster one on 51 of the 53 networks; that was the host talking to the device for every layer, not the float arithmetic.
+  - *The proof is the cost.* A float forward pass takes 67 µs to 4.7 ms and a proof 53 ms to 70 s: execution and proof together are #fvz_total.min to #fvz_total.max of the float execution (median #fvz_total.median). The ratio grows with the number of parameters; over the depth suite it is between 4,000 and 11,000.
   - *Power.* tt-zkml draws #fvz_power.min to #fvz_power.max of the power of the float execution (median #fvz_power.median): the same chip, and a CPU that is busy on most of its cores while it proves, where a float execution keeps one or two busy. It draws that for thousands of times longer.
   - *Precision.* With 7-bit activations tt-zkml is 0.5 to 6 points further from the float network than bfloat16 on most networks, and far further with a softmax over many outputs (@softmax). With 10-bit activations it is slightly closer than bfloat16. In very deep trained networks (512 and 1000 layers) both have lost the float network.
 ]
@@ -418,7 +428,7 @@ The names are the numbers of parameters.
   [*CPU*], [The network tt-zkml runs, not a float one (`tt-zkml-bench/src/cpu.rs`): weights quantized once to 7 bits and a sign, int32 accumulators, the matrix products with `VPDPBUSD` (`VPDPWSSD` with 10-bit activations), the rows of the batch on the threads; the scalers, the rounding, ReLU and the softmax are the library's own code. With 1 thread and with all 16 (8 cores).],
   [*The same integers*], [Every run compares the CPU's result with the device's trace: the scalers, the accumulators of every layer, the output. They are equal on all #cvz_same of the #cvz_networks networks that the card runs. So the error against the float network is the same, and a proof can be made from either execution: proving is the same work on the CPU for both and is not run here.],
   [*Time*], [One forward pass from the floats to the output with the accumulators of every layer (the mean of a loop of 4 seconds). The ratio is tt-zkml over the faster of the two CPU runs: below 1, the card is faster.],
-  [*Power*], [In watts. The CPU: an estimate, its busy cores at 11 W each, at most 88 W (as in @float: nothing measures it here). tt-zkml: the chip, read from the sensors of the cards, plus the host's CPU at the same estimate.],
+  [*Power*], [In watts. The CPU: an estimate, its busy cores at 11 W each, at most 88 W (nothing measures it; the package limit of the Ryzen 7 9700X this suite ran on, over its cores). tt-zkml: the chip, read from the sensors of the cards, plus the host's CPU at the same estimate.],
 )
 
 == The sweep
@@ -697,3 +707,34 @@ LuminAIR is the more general and the more precise framework. tt-zkml is the fast
 - The palette of the figures is a documented default (blue and orange); its checker could not be run on this machine.
 
 To reproduce: `benchmarks/README.md`. The tables and figures of this document: `python3 -I report.py && typst compile benchmarks.typ benchmarks.pdf` in `benchmarks/`.
+
+#pagebreak(weak: true)
+#import "results/trained_summary.typ": *
+= The networks with trained weights: the CPU against the card <trained>
+
+One place for the networks that have *trained* weights: the same quantized network on the CPU with AVX-512 VNNI and on the card, its time, its power and its error. Nothing here was measured again: the times and the power are those of @cpu (fully connected) and of @cnn and @vgg (convolutions), the errors and the accuracy with trained weights those of @accuracy. Generated from the result files of those sections (`trained_summary.py`).
+
+The CPU and the card compute the same integers on every network (compared on every run), so an error is the error of both: it is against the float network with the same weights.
+
+== Fully connected, trained on MNIST
+
+A batch of 32. Time and power: #trained_machine_fc, 2026-12-16. The power of the CPU is that of its faster run, an estimate (its busy cores at 11 W each, at most 88 W); the card's is read from its sensors, with the host's CPU added. Error: relative RMS error of the outputs against the network in 64-bit floats.
+#table_trained_fc
+
+== Convolutions, trained: time, power and accuracy
+
+One image per pass for the times. Time and power: #trained_machine_cnn (the CPU's power an estimate: its busy cores at 7.8 W each, at most 125 W), measured with generated weights: they depend on the shapes of the layers, not on the values. The error and the accuracy: with the trained weights, over the test set. ResNet-50 is the network with the 2 #sym.times 2 pooling of the card (in floats, as it was trained: 76.15 %).
+#table_trained_cnn
+
+== Trained, the accuracy only
+
+These networks were run for the accuracy (@accuracy) and never through the timing of the CPU against the card. On the validation set of ImageNet; the ResNets with the pooling of the card.
+#table_trained_accuracy_only
+
+== Timed, without trained weights
+
+For these there are no trained weights: the VGG networks and ResNet-18 of CIFAR-10 were not trained here, and VGG16 of CIFAR-10 is in both runs of @cnn and @vgg. The error is the one of a single image with generated weights, which says that the card computes the network and nothing about a trained one (@accuracy). The 26 networks of @modulus are not in this section either: that suite gives architectures, and their weights are generated.
+#table_trained_time_only
+
+#v(2pt)
+The two groups of times are of two machines and are not to be compared with each other. The power of the CPU is an estimate in both.

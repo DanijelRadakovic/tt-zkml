@@ -40,6 +40,7 @@ one() {
     fi
     if [ -f "$D/net/meta.txt" ]; then
         $PY float_vs_zk/ttnn_float.py "$D/net" "$POWER_SECS" > "$TMP" 2>&1
+        grep -a "^traced_failed\|^traced_differs" "$TMP" | sed "s/^\([a-z_]*\) \(.*\)$/failed {$tag,\"system\":\"tt-metal traced\",\"why\":\"\2\"}/; s/\"\([^\"]*\)\"}$/\"\1\"}/" >> "$OUT"
         if grep -aq "^bench" "$TMP"; then grep -a "^bench" "$TMP" | sed "s/^bench {/bench {$tag,/" >> "$OUT"; else
             echo "failed {$tag,\"system\":\"tt-metal\",\"why\":\"$(grep -a 'Error\|TT_FATAL\|TT_THROW' "$TMP" | head -1 | cut -c1-200 | sed 's/"//g')\"}" >> "$OUT"; fi
     fi

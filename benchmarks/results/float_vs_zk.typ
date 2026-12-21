@@ -3,115 +3,144 @@
 // The sweep (batch x widths)
 #let table_fvz_sweep = {
   show table: set text(size: 8pt, hyphenate: false)
-  table(columns: (2.7cm, auto, 1fr, 1fr, 0.9fr, 1fr, 1.1fr, 1fr, 0.9fr, 0.9fr, 1.2fr, 0.9fr, 0.9fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
-  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Execute*], [*Execute and prove*], [*Error*], [*Power*], [*Execute*], [*With proof*], [*Error*], [*Power*]),
-  [32 x 32-32], [1,024], [49~µs], [0.51~%], [96~W], [57~µs], [38~ms], [1.41~%], [146~W], [1.17~x], [*787~x*], [+0.90], [1.53~x],
-  [32 x 64-64-32], [6,144], [78~µs], [0.70~%], [96~W], [66~µs], [95~ms], [1.89~%], [143~W], [0.85~x], [*1,230~x*], [+1.18], [1.50~x],
-  [32 x 64-128-64-32], [18,432], [97~µs], [0.97~%], [97~W], [80~µs], [174~ms], [2.30~%], [156~W], [0.83~x], [*1,798~x*], [+1.34], [1.62~x],
-  [32 x 64, 8 layers], [32,768], [201~µs], [1.48~%], [98~W], [117~µs], [269~ms], [3.58~%], [155~W], [0.58~x], [*1,338~x*], [+2.09], [1.58~x],
-  [32 x 128-128-128-128], [49,152], [101~µs], [1.11~%], [96~W], [102~µs], [342~ms], [2.33~%], [161~W], [1.01~x], [*3,398~x*], [+1.22], [1.67~x],
-  [32 x 256-256-256], [131,072], [91~µs], [1.03~%], [95~W], [104~µs], [776~ms], [1.91~%], [165~W], [1.15~x], [*8,566~x*], [+0.89], [1.74~x],
-  [32 x 256-256-256-256], [196,608], [112~µs], [1.26~%], [96~W], [117~µs], [1.15~s], [2.25~%], [165~W], [1.04~x], [*10,000~x*], [+0.99], [1.72~x],
-  [32 x 512-512-512], [524,288], [123~µs], [1.10~%], [94~W], [151~µs], [2.93~s], [1.85~%], [165~W], [1.23~x], [*24,000~x*], [+0.76], [1.75~x],
-  [64 x 512-512-512-512], [786,432], [174~µs], [1.25~%], [94~W], [250~µs], [6.88~s], [2.20~%], [165~W], [1.44~x], [*40,000~x*], [+0.95], [1.76~x],
-  [128 x 1024-1024-1024], [2,097,152], [384~µs], [1.23~%], [91~W], [590~µs], [34.3~s], [1.95~%], [165~W], [1.54~x], [*89,000~x*], [+0.72], [1.82~x],
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
+  [*Model*], [*Parameters*], [*Layer #linebreak() by layer*], [*One com- #linebreak() mand*], [*Error*], [*Power*], [*Execute*], [*Execute #linebreak() and prove*], [*Error*], [*Power*], [*Execute*], [*With #linebreak() proof*], [*Error*], [*Power*]),
+  [32 x 32-32], [1,024], [144~µs], [69~µs], [0.51~%], [61~W], [115~µs], [53~ms], [1.41~%], [79~W], [1.66~x], [*763~x*], [+0.90], [1.31~x],
+  [32 x 64-64-32], [6,144], [204~µs], [67~µs], [0.70~%], [62~W], [123~µs], [89~ms], [1.89~%], [92~W], [1.83~x], [*1,329~x*], [+1.18], [1.49~x],
+  [32 x 64-128-64-32], [18,432], [259~µs], [74~µs], [0.97~%], [61~W], [130~µs], [140~ms], [2.30~%], [96~W], [1.77~x], [*1,900~x*], [+1.34], [1.57~x],
+  [32 x 64, 8 layers], [32,768], [498~µs], [100~µs], [1.48~%], [62~W], [163~µs], [194~ms], [3.58~%], [97~W], [1.64~x], [*1,951~x*], [+2.09], [1.56~x],
+  [32 x 128-128-128-128], [49,152], [262~µs], [83~µs], [1.11~%], [61~W], [172~µs], [247~ms], [2.33~%], [99~W], [2.06~x], [*2,961~x*], [+1.22], [1.63~x],
+  [32 x 256-256-256], [131,072], [220~µs], [90~µs], [1.03~%], [59~W], [159~µs], [518~ms], [1.91~%], [108~W], [1.76~x], [*5,732~x*], [+0.89], [1.84~x],
+  [32 x 256-256-256-256], [196,608], [270~µs], [98~µs], [1.26~%], [59~W], [164~µs], [697~ms], [2.25~%], [106~W], [1.68~x], [*7,148~x*], [+0.99], [1.79~x],
+  [32 x 512-512-512], [524,288], [243~µs], [123~µs], [1.10~%], [56~W], [191~µs], [1.77~s], [1.85~%], [115~W], [1.56~x], [*14,000~x*], [+0.76], [2.04~x],
+  [64 x 512-512-512-512], [786,432], [328~µs], [189~µs], [1.25~%], [55~W], [257~µs], [2.35~s], [2.20~%], [120~W], [1.36~x], [*12,000~x*], [+0.95], [2.16~x],
+  [128 x 1024-1024-1024], [2,097,152], [544~µs], [434~µs], [1.23~%], [52~W], [507~µs], [7.31~s], [1.95~%], [118~W], [1.17~x], [*17,000~x*], [+0.72], [2.28~x],
   )
 }
 
 // The sweep with a softmax at the end
 #let table_fvz_sweep_softmax = {
   show table: set text(size: 8pt, hyphenate: false)
-  table(columns: (2.7cm, auto, 1fr, 1fr, 0.9fr, 1fr, 1.1fr, 1fr, 0.9fr, 0.9fr, 1.2fr, 0.9fr, 0.9fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
-  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Execute*], [*Execute and prove*], [*Error*], [*Power*], [*Execute*], [*With proof*], [*Error*], [*Power*]),
-  [32 x 64-64-32], [6,144], [99~µs], [2.16~%], [96~W], [88~µs], [96~ms], [5.49~%], [147~W], [0.89~x], [*971~x*], [+3.33], [1.53~x],
-  [32 x 64-128-64-32], [18,432], [119~µs], [2.13~%], [97~W], [101~µs], [182~ms], [5.67~%], [152~W], [0.85~x], [*1,536~x*], [+3.54], [1.57~x],
-  [32 x 64, 8 layers], [32,768], [210~µs], [2.52~%], [98~W], [144~µs], [290~ms], [11.30~%], [155~W], [0.68~x], [*1,377~x*], [+8.79], [1.58~x],
-  [32 x 128-128-128-128], [49,152], [122~µs], [2.10~%], [96~W], [117~µs], [382~ms], [23.74~%], [156~W], [0.96~x], [*3,136~x*], [+21.64], [1.62~x],
-  [32 x 256-256-256], [131,072], [108~µs], [2.14~%], [95~W], [129~µs], [825~ms], [42.25~%], [164~W], [1.19~x], [*7,636~x*], [+40.12], [1.72~x],
-  [32 x 256-256-256-256], [196,608], [137~µs], [2.19~%], [96~W], [146~µs], [1.14~s], [42.39~%], [165~W], [1.06~x], [*8,328~x*], [+40.19], [1.72~x],
-  [32 x 512-512-512], [524,288], [133~µs], [2.17~%], [95~W], [173~µs], [2.98~s], [70.21~%], [165~W], [1.30~x], [*22,000~x*], [+68.03], [1.74~x],
-  [64 x 512-512-512-512], [786,432], [184~µs], [2.28~%], [94~W], [280~µs], [7.04~s], [68.47~%], [165~W], [1.52~x], [*38,000~x*], [+66.19], [1.75~x],
-  [128 x 1024-1024-1024], [2,097,152], [382~µs], [2.33~%], [91~W], [665~µs], [34.1~s], [86.62~%], [165~W], [1.74~x], [*89,000~x*], [+84.29], [1.81~x],
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
+  [*Model*], [*Parameters*], [*Layer #linebreak() by layer*], [*One com- #linebreak() mand*], [*Error*], [*Power*], [*Execute*], [*Execute #linebreak() and prove*], [*Error*], [*Power*], [*Execute*], [*With #linebreak() proof*], [*Error*], [*Power*]),
+  [32 x 64-64-32], [6,144], [237~µs], [71~µs], [2.16~%], [62~W], [140~µs], [107~ms], [5.49~%], [92~W], [1.97~x], [*1,515~x*], [+3.33], [1.47~x],
+  [32 x 64-128-64-32], [18,432], [288~µs], [77~µs], [2.13~%], [62~W], [151~µs], [165~ms], [5.67~%], [92~W], [1.95~x], [*2,134~x*], [+3.54], [1.48~x],
+  [32 x 64, 8 layers], [32,768], [530~µs], [103~µs], [2.52~%], [62~W], [192~µs], [209~ms], [11.30~%], [96~W], [1.87~x], [*2,040~x*], [+8.79], [1.54~x],
+  [32 x 128-128-128-128], [49,152], [289~µs], [86~µs], [2.10~%], [61~W], [168~µs], [290~ms], [23.74~%], [97~W], [1.95~x], [*3,375~x*], [+21.64], [1.59~x],
+  [32 x 256-256-256], [131,072], [250~µs], [97~µs], [2.14~%], [59~W], [175~µs], [561~ms], [42.25~%], [104~W], [1.81~x], [*5,803~x*], [+40.12], [1.77~x],
+  [32 x 256-256-256-256], [196,608], [298~µs], [102~µs], [2.19~%], [60~W], [195~µs], [732~ms], [42.39~%], [105~W], [1.91~x], [*7,181~x*], [+40.19], [1.76~x],
+  [32 x 512-512-512], [524,288], [269~µs], [134~µs], [2.17~%], [57~W], [216~µs], [1.91~s], [70.21~%], [112~W], [1.62~x], [*14,000~x*], [+68.03], [1.96~x],
+  [64 x 512-512-512-512], [786,432], [360~µs], [199~µs], [2.28~%], [56~W], [302~µs], [2.64~s], [68.47~%], [115~W], [1.52~x], [*13,000~x*], [+66.19], [2.05~x],
+  [128 x 1024-1024-1024], [2,097,152], [573~µs], [449~µs], [2.33~%], [52~W], [604~µs], [7.62~s], [86.62~%], [116~W], [1.35~x], [*17,000~x*], [+84.29], [2.23~x],
   )
 }
 
 // MNIST, trained
 #let table_fvz_mnist = {
   show table: set text(size: 8pt, hyphenate: false)
-  table(columns: (2.7cm, auto, 1fr, 1fr, 0.9fr, 1fr, 1.1fr, 1fr, 0.9fr, 0.9fr, 1.2fr, 0.9fr, 0.9fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
-  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Execute*], [*Execute and prove*], [*Error*], [*Power*], [*Execute*], [*With proof*], [*Error*], [*Power*]),
-  [mlp_128_64], [112,640], [151~µs], [0.29~%], [94~W], [157~µs], [888~ms], [0.81~%], [165~W], [1.04~x], [*5,888~x*], [+0.52], [1.75~x],
-  [mlp_256_128], [241,664], [148~µs], [0.13~%], [94~W], [216~µs], [1.67~s], [0.82~%], [165~W], [1.46~x], [*11,000~x*], [+0.69], [1.75~x],
-  [deep_8], [77,824], [238~µs], [0.17~%], [96~W], [171~µs], [658~ms], [0.88~%], [165~W], [0.72~x], [*2,760~x*], [+0.72], [1.71~x],
-  [deep_32], [176,128], [688~µs], [0.29~%], [99~W], [340~µs], [1.36~s], [0.79~%], [163~W], [0.49~x], [*1,984~x*], [+0.50], [1.65~x],
-  [deep_128], [569,344], [2.45~ms], [1.29~%], [100~W], [1.01~ms], [4.11~s], [1.75~%], [162~W], [0.41~x], [*1,675~x*], [+0.45], [1.63~x],
-  [deep_512], [2,142,208], [9.43~ms], [17.88~%], [100~W], [3.91~ms], [15.0~s], [37.30~%], [163~W], [0.41~x], [*1,592~x*], [+19.42], [1.63~x],
-  [deep_1000], [4,141,056], [19~ms], [73.48~%], [100~W], [8.83~ms], [28.9~s], [69.66~%], [164~W], [0.47~x], [*1,545~x*], [-3.82], [1.64~x],
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
+  [*Model*], [*Parameters*], [*Layer #linebreak() by layer*], [*One com- #linebreak() mand*], [*Error*], [*Power*], [*Execute*], [*Execute #linebreak() and prove*], [*Error*], [*Power*], [*Execute*], [*With #linebreak() proof*], [*Error*], [*Power*]),
+  [mlp_128_64], [112,640], [341~µs], [141~µs], [0.29~%], [56~W], [213~µs], [733~ms], [0.81~%], [109~W], [1.51~x], [*5,196~x*], [+0.52], [1.95~x],
+  [mlp_256_128], [241,664], [341~µs], [145~µs], [0.13~%], [55~W], [267~µs], [1.43~s], [0.82~%], [108~W], [1.84~x], [*9,852~x*], [+0.69], [1.95~x],
+  [deep_8], [77,824], [581~µs], [159~µs], [0.17~%], [56~W], [220~µs], [533~ms], [0.88~%], [104~W], [1.38~x], [*3,347~x*], [+0.72], [1.86~x],
+  [deep_32], [176,128], [1.77~ms], [266~µs], [0.29~%], [61~W], [363~µs], [980~ms], [0.79~%], [100~W], [1.37~x], [*3,687~x*], [+0.50], [1.65~x],
+  [deep_128], [569,344], [6.30~ms], [704~µs], [1.29~%], [66~W], [948~µs], [2.29~s], [1.75~%], [106~W], [1.35~x], [*3,259~x*], [+0.45], [1.61~x],
+  [deep_512], [2,142,208], [24~ms], [2.51~ms], [17.88~%], [67~W], [3.93~ms], [8.18~s], [37.30~%], [106~W], [1.57~x], [*3,262~x*], [+19.42], [1.58~x],
+  [deep_1000], [4,141,056], [47~ms], [4.72~ms], [73.48~%], [68~W], [7.75~ms], [15.8~s], [69.66~%], [106~W], [1.64~x], [*3,339~x*], [-3.82], [1.57~x],
   )
 }
 
 // MNIST of ZKML-Benchmark
 #let table_fvz_zkml_benchmark = {
   show table: set text(size: 8pt, hyphenate: false)
-  table(columns: (2.7cm, auto, 1fr, 1fr, 0.9fr, 1fr, 1.1fr, 1fr, 0.9fr, 0.9fr, 1.2fr, 0.9fr, 0.9fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
-  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Execute*], [*Execute and prove*], [*Error*], [*Power*], [*Execute*], [*With proof*], [*Error*], [*Power*]),
-  [196_25_10], [8,256], [89~µs], [0.75~%], [95~W], [73~µs], [112~ms], [2.45~%], [157~W], [0.82~x], [*1,264~x*], [+1.70], [1.65~x],
-  [784_56_10], [53,344], [123~µs], [0.71~%], [92~W], [109~µs], [504~ms], [1.83~%], [165~W], [0.89~x], [*4,107~x*], [+1.12], [1.79~x],
-  [196_24_14_10], [9,312], [108~µs], [0.89~%], [96~W], [79~µs], [134~ms], [3.90~%], [153~W], [0.73~x], [*1,235~x*], [+3.01], [1.60~x],
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
+  [*Model*], [*Parameters*], [*Layer #linebreak() by layer*], [*One com- #linebreak() mand*], [*Error*], [*Power*], [*Execute*], [*Execute #linebreak() and prove*], [*Error*], [*Power*], [*Execute*], [*With #linebreak() proof*], [*Error*], [*Power*]),
+  [196_25_10], [8,256], [226~µs], [79~µs], [0.75~%], [60~W], [126~µs], [118~ms], [2.45~%], [91~W], [1.59~x], [*1,483~x*], [+1.70], [1.51~x],
+  [784_56_10], [53,344], [261~µs], [135~µs], [0.71~%], [56~W], [164~µs], [395~ms], [1.83~%], [109~W], [1.22~x], [*2,932~x*], [+1.12], [1.97~x],
+  [196_24_14_10], [9,312], [274~µs], [85~µs], [0.89~%], [60~W], [134~µs], [117~ms], [3.90~%], [96~W], [1.57~x], [*1,370~x*], [+3.01], [1.60~x],
   )
 }
 
 // Modulus, parameter count suite
 #let table_fvz_modulus_params = {
   show table: set text(size: 8pt, hyphenate: false)
-  table(columns: (2.7cm, auto, 1fr, 1fr, 0.9fr, 1fr, 1.1fr, 1fr, 0.9fr, 0.9fr, 1.2fr, 0.9fr, 0.9fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
-  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Execute*], [*Execute and prove*], [*Error*], [*Power*], [*Execute*], [*With proof*], [*Error*], [*Power*]),
-  [0.05 M], [49,473], [506~µs], [2.79~%], [99~W], [280~µs], [697~ms], [7.30~%], [160~W], [0.55~x], [*1,376~x*], [+4.51], [1.62~x],
-  [0.09 M], [88,988], [473~µs], [2.88~%], [99~W], [328~µs], [940~ms], [5.41~%], [161~W], [0.69~x], [*1,989~x*], [+2.53], [1.63~x],
-  [0.18 M], [179,249], [494~µs], [3.27~%], [99~W], [431~µs], [1.89~s], [6.29~%], [165~W], [0.87~x], [*3,820~x*], [+3.01], [1.67~x],
-  [0.52 M], [520,892], [793~µs], [3.45~%], [99~W], [676~µs], [4.93~s], [9.14~%], [165~W], [0.85~x], [*6,209~x*], [+5.69], [1.67~x],
-  [0.68 M], [680,646], [769~µs], [4.29~%], [98~W], [737~µs], [6.58~s], [10.20~%], [165~W], [0.96~x], [*8,548~x*], [+5.91], [1.67~x],
-  [1.20 M], [1,200,801], [771~µs], [4.05~%], [98~W], [797~µs], [12.6~s], [8.52~%], [165~W], [1.03~x], [*16,000~x*], [+4.48], [1.67~x],
-  [2.24 M], [2,243,260], [774~µs], [3.70~%], [98~W], [997~µs], [20.5~s], [8.48~%], [165~W], [1.29~x], [*27,000~x*], [+4.78], [1.67~x],
-  [4.11 M], [4,116,558], [778~µs], [4.70~%], [99~W], [1.23~ms], [42.2~s], [9.78~%], [165~W], [1.58~x], [*54,000~x*], [+5.08], [1.67~x],
-  [7.77 M (10 bits)], [7,782,715], [784~µs], [4.25~%], [99~W], [1.65~ms], [71.6~s], [3.45~%], [165~W], [2.11~x], [*91,000~x*], [-0.80], [1.67~x],
-  [11.22 M (10 bits)], [11,231,754], [823~µs], [4.08~%], [100~W], [1.93~ms], [141.1~s], [3.46~%], [165~W], [2.35~x], [*171,000~x*], [-0.62], [1.66~x],
-  [14.77 M], [14,790,999], [832~µs], [4.21~%], [99~W], table.cell(colspan: 8, align: center)[does not run],
-  [18.25 M], [18,272,201], [849~µs], [3.50~%], [99~W], table.cell(colspan: 8, align: center)[does not run],
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
+  [*Model*], [*Parameters*], [*Layer #linebreak() by layer*], [*One com- #linebreak() mand*], [*Error*], [*Power*], [*Execute*], [*Execute #linebreak() and prove*], [*Error*], [*Power*], [*Execute*], [*With #linebreak() proof*], [*Error*], [*Power*]),
+  [0.05 M], [49,473], [1.26~ms], [163~µs], [2.79~%], [65~W], [316~µs], [480~ms], [7.30~%], [100~W], [1.94~x], [*2,943~x*], [+4.51], [1.55~x],
+  [0.09 M], [88,988], [1.26~ms], [167~µs], [2.88~%], [65~W], [359~µs], [566~ms], [5.41~%], [106~W], [2.14~x], [*3,384~x*], [+2.53], [1.63~x],
+  [0.18 M], [179,249], [1.26~ms], [180~µs], [3.27~%], [65~W], [448~µs], [1.08~s], [6.29~%], [111~W], [2.49~x], [*5,990~x*], [+3.01], [1.71~x],
+  [0.52 M], [520,892], [1.88~ms], [299~µs], [3.45~%], [61~W], [760~µs], [2.92~s], [9.14~%], [114~W], [2.54~x], [*9,784~x*], [+5.69], [1.86~x],
+  [0.68 M], [680,646], [1.92~ms], [312~µs], [4.29~%], [61~W], [715~µs], [4.38~s], [10.20~%], [115~W], [2.29~x], [*14,000~x*], [+5.91], [1.87~x],
+  [1.20 M], [1,200,801], [1.87~ms], [338~µs], [4.05~%], [62~W], [753~µs], [6.75~s], [8.52~%], [120~W], [2.22~x], [*20,000~x*], [+4.48], [1.93~x],
+  [2.24 M], [2,243,260], [1.92~ms], [379~µs], [3.70~%], [62~W], [928~µs], [11.8~s], [8.48~%], [120~W], [2.45~x], [*31,000~x*], [+4.78], [1.94~x],
+  [4.11 M], [4,116,558], [1.90~ms], [441~µs], [4.70~%], [62~W], [1.14~ms], [20.5~s], [9.78~%], [123~W], [2.58~x], [*47,000~x*], [+5.08], [1.98~x],
+  [7.77 M (10 bits)], [7,782,715], [1.91~ms], [489~µs], [4.25~%], [63~W], [2.09~ms], [37.0~s], [3.45~%], [120~W], [4.28~x], [*76,000~x*], [-0.80], [1.91~x],
+  [11.22 M (10 bits)], [11,231,754], [1.90~ms], [583~µs], [4.08~%], [64~W], [1.76~ms], [69.5~s], [3.46~%], [123~W], [3.03~x], [*119,000~x*], [-0.62], [1.93~x],
+  [14.77 M], [14,790,999], [1.92~ms], [579~µs], [4.21~%], [63~W], table.cell(colspan: 8, align: center)[does not run],
+  [18.25 M], [18,272,201], [1.94~ms], [637~µs], [3.50~%], [63~W], table.cell(colspan: 8, align: center)[does not run],
   )
 }
 
 // Modulus, depth suite
 #let table_fvz_modulus_depth = {
   show table: set text(size: 8pt, hyphenate: false)
-  table(columns: (2.7cm, auto, 1fr, 1fr, 0.9fr, 1fr, 1.1fr, 1fr, 0.9fr, 0.9fr, 1.2fr, 0.9fr, 0.9fr), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
-  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
-  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Execute*], [*Execute and prove*], [*Error*], [*Power*], [*Execute*], [*With proof*], [*Error*], [*Power*]),
-  [3 layers], [43,600], [115~µs], [1.01~%], [96~W], [142~µs], [438~ms], [2.33~%], [165~W], [1.24~x], [*3,814~x*], [+1.32], [1.72~x],
-  [5 layers], [83,900], [158~µs], [1.33~%], [97~W], [208~µs], [790~ms], [2.93~%], [164~W], [1.32~x], [*5,004~x*], [+1.60], [1.69~x],
-  [10 layers], [174,600], [260~µs], [1.95~%], [98~W], [365~µs], [1.56~s], [4.33~%], [165~W], [1.40~x], [*5,982~x*], [+2.38], [1.68~x],
-  [15 layers], [285,400], [377~µs], [2.87~%], [99~W], [534~µs], [2.47~s], [6.48~%], [165~W], [1.42~x], [*6,542~x*], [+3.60], [1.67~x],
-  [20 layers], [376,100], [509~µs], [3.79~%], [99~W], [751~µs], [3.69~s], [8.15~%], [159~W], [1.48~x], [*7,253~x*], [+4.37], [1.61~x],
-  [30 layers], [577,600], [706~µs], [4.42~%], [99~W], [1.01~ms], [4.94~s], [7.67~%], [165~W], [1.43~x], [*6,995~x*], [+3.26], [1.66~x],
-  [40 layers], [779,100], [909~µs], [4.92~%], [99~W], [1.32~ms], [6.56~s], [7.71~%], [165~W], [1.45~x], [*7,214~x*], [+2.80], [1.66~x],
-  [50 layers], [1,146,700], [1.21~ms], [4.93~%], [99~W], [1.95~ms], [9.59~s], [7.27~%], [164~W], [1.60~x], [*7,904~x*], [+2.35], [1.67~x],
-  [75 layers], [1,750,500], [1.72~ms], [8.48~%], [99~W], [1.42~ms], [15.1~s], [12.25~%], [164~W], [0.82~x], [*8,786~x*], [+3.77], [1.66~x],
-  [100 layers], [2,154,200], [2.24~ms], [6.59~%], [99~W], [3.61~ms], [17.8~s], [7.92~%], [164~W], [1.61~x], [*7,945~x*], [+1.33], [1.66~x],
-  [150 layers], [3,161,700], [3.27~ms], [3.94~%], [99~W], [5.20~ms], [26.7~s], [4.93~%], [164~W], [1.59~x], [*8,178~x*], [+0.98], [1.65~x],
-  [200 layers], [4,169,200], [4.40~ms], [5.12~%], [99~W], [7.40~ms], [35.0~s], [8.40~%], [164~W], [1.68~x], [*7,945~x*], [+3.28], [1.65~x],
-  [350 layers], [7,191,700], [7.44~ms], [14.59~%], [100~W], [15~ms], [61.2~s], [11.36~%], [164~W], [1.97~x], [*8,231~x*], [-3.24], [1.65~x],
-  [500 layers], [10,214,200], [11~ms], [8.28~%], [100~W], [21~ms], [86.1~s], [10.38~%], [165~W], [1.96~x], [*7,956~x*], [+2.10], [1.65~x],
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.2pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-metal (bfloat16)*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml*], table.cell(colspan: 4, align: center, fill: luma(235))[*tt-zkml over tt-metal*],
+  [*Model*], [*Parameters*], [*Layer #linebreak() by layer*], [*One com- #linebreak() mand*], [*Error*], [*Power*], [*Execute*], [*Execute #linebreak() and prove*], [*Error*], [*Power*], [*Execute*], [*With #linebreak() proof*], [*Error*], [*Power*]),
+  [3 layers], [43,600], [282~µs], [83~µs], [1.01~%], [61~W], [186~µs], [348~ms], [2.33~%], [101~W], [2.23~x], [*4,168~x*], [+1.32], [1.65~x],
+  [5 layers], [83,900], [399~µs], [99~µs], [1.33~%], [62~W], [299~µs], [503~ms], [2.93~%], [104~W], [3.03~x], [*5,103~x*], [+1.60], [1.69~x],
+  [10 layers], [174,600], [683~µs], [133~µs], [1.95~%], [64~W], [386~µs], [829~ms], [4.33~%], [112~W], [2.90~x], [*6,216~x*], [+2.38], [1.75~x],
+  [15 layers], [285,400], [971~µs], [170~µs], [2.87~%], [65~W], [542~µs], [1.24~s], [6.48~%], [113~W], [3.19~x], [*7,263~x*], [+3.60], [1.76~x],
+  [20 layers], [376,100], [1.24~ms], [202~µs], [3.79~%], [65~W], [867~µs], [1.59~s], [8.15~%], [114~W], [4.29~x], [*7,893~x*], [+4.37], [1.74~x],
+  [30 layers], [577,600], [1.83~ms], [275~µs], [4.42~%], [66~W], [966~µs], [2.36~s], [7.67~%], [115~W], [3.51~x], [*8,568~x*], [+3.26], [1.74~x],
+  [40 layers], [779,100], [2.41~ms], [344~µs], [4.92~%], [66~W], [1.27~ms], [3.07~s], [7.71~%], [116~W], [3.68~x], [*8,905~x*], [+2.80], [1.76~x],
+  [50 layers], [1,146,700], [3.02~ms], [507~µs], [4.93~%], [63~W], [1.94~ms], [4.60~s], [7.27~%], [117~W], [3.82~x], [*9,086~x*], [+2.35], [1.86~x],
+  [75 layers], [1,750,500], [4.46~ms], [680~µs], [8.48~%], [65~W], [1.30~ms], [7.22~s], [12.25~%], [116~W], [1.91~x], [*11,000~x*], [+3.77], [1.80~x],
+  [100 layers], [2,154,200], [5.91~ms], [858~µs], [6.59~%], [65~W], [3.32~ms], [8.38~s], [7.92~%], [118~W], [3.87~x], [*9,766~x*], [+1.33], [1.81~x],
+  [150 layers], [3,161,700], [8.69~ms], [1.21~ms], [3.94~%], [66~W], [5.03~ms], [12.2~s], [4.93~%], [119~W], [4.15~x], [*10,000~x*], [+0.98], [1.80~x],
+  [200 layers], [4,169,200], [12~ms], [1.58~ms], [5.12~%], [66~W], [6.95~ms], [15.9~s], [8.40~%], [119~W], [4.39~x], [*10,000~x*], [+3.28], [1.80~x],
+  [350 layers], [7,191,700], [20~ms], [2.70~ms], [14.59~%], [66~W], [14~ms], [27.8~s], [11.36~%], [119~W], [5.04~x], [*10,000~x*], [-3.24], [1.79~x],
+  [500 layers], [10,214,200], [28~ms], [3.72~ms], [8.28~%], [67~W], [22~ms], [38.6~s], [10.38~%], [119~W], [5.93~x], [*10,000~x*], [+2.10], [1.78~x],
   )
 }
 
-#let fvz_execute = (min: [0.41~x], max: [2.35~x], median: [1.15~x])
-#let fvz_total = (min: [787~x], max: [171,000~x], median: [6,995~x])
-#let fvz_power = (min: [1.50~x], max: [1.82~x], median: [1.67~x])
+#let table_fvz_trained_steps = {
+  show table: set text(size: 8pt, hyphenate: false)
+  show table: set par(justify: false)
+  table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto), inset: 3.5pt, stroke: 0.4pt + luma(170), align: (x, y) => if x == 0 { left } else { right },
+  table.header(table.cell(colspan: 2)[], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-metal (bfloat16), one command*], table.cell(colspan: 3, align: center, fill: luma(235))[*tt-zkml: forward pass*], table.cell(colspan: 2, align: center, fill: luma(235))[*tt-zkml: proof*],
+  [*Model*], [*Parameters*], [*Time*], [*Error*], [*Power*], [*Time*], [*Error*], [*Power*], [*Time*], [*Power*]),
+  [mlp_128_64], [112,640], [141~µs], [0.29~%], [56~W], [213~µs], [0.81~%], [53~W], [733~ms], [*109~W*],
+  [mlp_256_128], [241,664], [145~µs], [0.13~%], [55~W], [267~µs], [0.82~%], [52~W], [1.43~s], [*108~W*],
+  [deep_8], [77,824], [159~µs], [0.17~%], [56~W], [220~µs], [0.88~%], [53~W], [533~ms], [*104~W*],
+  [deep_32], [176,128], [266~µs], [0.29~%], [61~W], [363~µs], [0.79~%], [51~W], [980~ms], [*100~W*],
+  [deep_128], [569,344], [704~µs], [1.29~%], [66~W], [948~µs], [1.75~%], [49~W], [2.29~s], [*106~W*],
+  [deep_512], [2,142,208], [2.51~ms], [17.88~%], [67~W], [3.93~ms], [37.30~%], [48~W], [8.18~s], [*106~W*],
+  [deep_1000], [4,141,056], [4.72~ms], [73.48~%], [68~W], [7.75~ms], [69.66~%], [50~W], [15.8~s], [*106~W*],
+  [196_25_10 (ZKML-Benchmark)], [8,256], [79~µs], [0.75~%], [60~W], [126~µs], [2.45~%], [56~W], [118~ms], [*91~W*],
+  [784_56_10 (ZKML-Benchmark)], [53,344], [135~µs], [0.71~%], [56~W], [164~µs], [1.83~%], [55~W], [395~ms], [*109~W*],
+  [196_24_14_10 (ZKML-Benchmark)], [9,312], [85~µs], [0.89~%], [60~W], [134~µs], [3.90~%], [56~W], [116~ms], [*96~W*],
+  )
+}
+
+#let fvz_steps_w = (float: [55 to 68~W], zk: [48 to 56~W], proof: [91 to 109~W])
+#let fvz_execute = (min: [1.17~x], max: [5.93~x], median: [1.94~x])
+#let fvz_total = (min: [763~x], max: [119,000~x], median: [7,148~x])
+#let fvz_power = (min: [1.31~x], max: [2.28~x], median: [1.77~x])
 #let fvz_networks = 53
-#let fvz_chip_w = [76 to 78~W]
-#let fvz_machine = [AMD Ryzen 7 9700X 8-Core Processor, 16 threads, load 2.91 4.57 4.09, 2026-12-16T14:43Z]
+#let fvz_trace = (min: [1.25~x], max: [9.98~x], median: [3.91~x], deepest: [9.98~x], deepest_layers: [1000])
+#let fvz_zk_faster = 0
+#let fvz_cpu_watt = [12.5 W each, at most 100 W]
+#let fvz_chip_w = [34 to 35~W]
+#let fvz_machine = [AMD EPYC 9124 16-Core Processor, 8 threads, load 7.56 7.72 5.77, 2026-12-21T03:25Z]

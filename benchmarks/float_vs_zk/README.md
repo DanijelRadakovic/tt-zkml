@@ -15,6 +15,11 @@ SUITES=modulus ONLY="FC_3_layers FC_5_layers" float_vs_zk/run.sh
   `zkml_benchmark/`, and the two suites of `modulus/`. One batch of 32 (64 and 128 where the name of a sweep network says so).
 - **tt-metal** (`ttnn_float.py`): `ttnn.linear` in bfloat16 with the weights on the device, ReLU on every layer but the last, a
   softmax at the end where the network has one. The widths are the network's own (no padding).
+  Run two ways, two lines in the raw file. *Layer by layer* (`tt-metal bf16`): an operation per layer, each started from
+  Python. *One command* (`tt-metal bf16 traced`): the same operations recorded once as a trace of tt-metal
+  (`ttnn.begin_trace_capture`) and replayed by one command (`ttnn.execute_trace`), the device running the layers one after the
+  other without the host; the outputs are checked to be the same. The ratios of the tables are against the second, which is the
+  fair one against a network that tt-zkml runs as one program; the first says what the calls per layer cost (2 to 10 times).
 - **tt-zkml** (`../tt-zkml-bench` with `POWER_SECS` and `DUMP_NET`): f32 input, 7-bit activations, `Model::forward` (the quantized
   network and its execution trace), then `proof::prove` on the CPU. The widths are padded as tt-zkml needs them (`modulus/run.sh`
   found the padding of each Modulus network); the two Modulus networks that do not run with 7 bits run with 10 and are marked.
@@ -40,7 +45,8 @@ SUITES=modulus ONLY="FC_3_layers FC_5_layers" float_vs_zk/run.sh
 
 ## Limits of the comparison
 
-- tt-metal is driven from Python, one operation per layer; tt-zkml runs the whole network as one program. A forward pass of
-  either is tens of microseconds per layer, and the host's share of it is a large part.
+- A trace of tt-metal is still a program per layer, started by the dispatcher of the device; it is not one kernel for the whole
+  network, as tt-zkml's program is. The host's share of a pass (the input, the output, and for tt-zkml the trace) is a large part.
+- The power of the CPU is estimated from the processor of the run (`summarize.py` has the package limit and the cores).
 - The MNIST models of the repository are stored with padded widths (800 inputs, 32 outputs); tt-metal runs them as stored.
 - One run per network.
